@@ -3,37 +3,69 @@ import ast
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-MODULES = ('timestamps', 'logio', 'preprocess', 'fit', 'qc', 'indices')
+MODULES = ('timestamps', 'logio', 'preprocess', 'fit', 'qc', 'calibration', 'indices')
 OUTPUT = ROOT / 'standalone' / 'indexcal.py'
 
 CLI = '''
 # Command-line interface (no web server, database or graph output).
 FIELDS = (
     'filename', 'serial', 'channel', 'observed_start', 'alpha',
+    'alpha_mode', 'calibration_n', 'calibration_sd',
     'index_original', 'index_t50', 'index_auc', 't50_test', 't50_ref',
     'raw_delta_t50', 'net_delta_t50', 'raw_delta_auc', 'net_delta_auc',
     'min_r2', 'timestamp_repairs', 'warnings', 'status', 'error',
 )
 
 
+def load_no_tip_calibrations(paths):
+    """Use exactly the production per-device/channel calibration calculation."""
+    members = {}
+    for path in paths:
+        try:
+            log = parse_log(path.name, path.read_bytes())
+            member = calibration_member(log)
+        except (OSError, ValueError) as exc:
+            raise ValueError(f'No-Tip calibration failed for {path}: {exc}') from exc
+        members.setdefault((log.serial, log.channel), []).append(member)
+    return {key: group_calibration(group) for key, group in members.items()}
+
+
 def main():
     parser = argparse.ArgumentParser(description='Calculate IndexCal indices from LOG CSV files.')
     parser.add_argument('files', nargs='+', type=Path, help='One or more original LOG CSV files')
-    parser.add_argument('--alpha', type=float, default=None, help='Explicit time calibration multiplier; defaults to 1 (unregistered)')
+    calibration = parser.add_mutually_exclusive_group()
+    calibration.add_argument('--alpha', type=float, default=None, help='Explicit time calibration multiplier; defaults to 1 (unregistered)')
+    calibration.add_argument('--no-tip', nargs='+', action='extend', type=Path, default=[],
+                             help='No-Tip LOG CSV files; calibrate each device/channel separately. Place after measurement filenames.')
     args = parser.parse_args()
     if args.alpha is not None and (not math.isfinite(args.alpha) or args.alpha <= 0):
         parser.error('--alpha must be a positive finite number')
-    alpha = 1.0 if args.alpha is None else args.alpha
+    try:
+        calibrations = load_no_tip_calibrations(args.no_tip)
+    except ValueError as exc:
+        parser.error(str(exc))
+    for (serial, channel), group in sorted(calibrations.items()):
+        print(f'No-Tip {serial}/{channel}: alpha={group["alpha"]}, n={group["n"]}, SD={group["sd"]}', file=sys.stderr)
     writer = csv.DictWriter(sys.stdout, fieldnames=FIELDS)
     writer.writeheader()
     errors = False
     for path in args.files:
-        row = {'filename': path.name, 'alpha': alpha}
+        row = {'filename': path.name}
         try:
             log = parse_log(path.name, path.read_bytes())
             row.update(serial=log.serial, channel=log.channel, observed_start=log.observed_start,
                        timestamp_repairs=json.dumps(log.repairs, ensure_ascii=False, allow_nan=False))
-            result = analyze(log, alpha=alpha, calibrated=args.alpha is not None)
+            group = calibrations.get((log.serial, log.channel))
+            if group is not None:
+                alpha = group['alpha']
+                row.update(alpha=alpha, alpha_mode='no_tip', calibration_n=group['n'], calibration_sd=group['sd'])
+            elif args.alpha is not None:
+                alpha = args.alpha
+                row.update(alpha=alpha, alpha_mode='manual')
+            else:
+                alpha = 1.0
+                row.update(alpha=alpha, alpha_mode='unregistered')
+            result = analyze(log, alpha=alpha, calibrated=row['alpha_mode'] != 'unregistered')
             row.update({key: result[key] for key in FIELDS if key in result})
             row['warnings'] = '; '.join(result['warnings'])
             row['status'] = 'succeeded'

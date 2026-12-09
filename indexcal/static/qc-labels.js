@@ -9,7 +9,7 @@
     PEAK_NOT_REACHED: ['최대 신호 미도달 의심', '측정 종료 시 신호가 충분히 안정화되지 않았을 수 있습니다.'],
     FIT_R2_LOW: ['피팅 적합도 낮음', 'TEST 또는 Ref의 4PL 피팅 R²가 0.999 미만이거나 유효하지 않습니다.'],
     CALIBRATION_MISSING: ['채널 보정치 없음', '등록된 채널 보정치가 없어 α=1로 계산했습니다.'],
-    NONMONOTONIC_SIGNAL: ['신호 증가 불규칙', '최대 신호 도달 전 일부 측정값이 감소했습니다. 원본 곡선을 확인하세요.'],
+    NONMONOTONIC_SIGNAL: ['Peak 이전 신호 감소 (참고)', '최대 신호 도달 전 연속 측정점 사이에 감소가 한 번 이상 있습니다. 크기나 횟수 기준은 없어 미세 지터도 포함합니다. 분석 실패를 의미하지 않으며, 상세 화면에서 위치와 크기를 확인할 수 있습니다.'],
   };
   function badge(code) {
     const known = Object.hasOwn(labels, code);

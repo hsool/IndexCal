@@ -5,7 +5,7 @@ import numpy as np
 from .preprocess import Well, preprocess
 
 
-def _t50(well: Well, name: str) -> float:
+def _calibration_t50(well: Well, name: str) -> float:
     value = float(np.interp(0.5, well.normalized, well.t))
     if not math.isfinite(value) or value <= 0.0:
         raise ValueError(f"{name} T50 must be a positive finite number")
@@ -15,8 +15,8 @@ def _t50(well: Well, name: str) -> float:
 def calibration_member(log: object) -> dict[str, float]:
     """Calculate one report-v6 no-tip calibration record."""
     test, ref = preprocess(log)
-    t50_test = _t50(test, "test")
-    t50_ref = _t50(ref, "ref")
+    t50_test = _calibration_t50(test, "test")
+    t50_ref = _calibration_t50(ref, "ref")
     alpha = t50_ref / t50_test
     if not math.isfinite(alpha) or alpha <= 0.0:
         raise ValueError("calibration ratio must be a positive finite number")

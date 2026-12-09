@@ -149,19 +149,21 @@
   function lod(rows, metric, regressionResult) {
     if (!METRICS.includes(metric)) return null;
     const slope = regressionResult && regressionResult.slope;
+    const intercept = regressionResult && regressionResult.intercept;
     const levels = regressionResult && regressionResult.levels;
-    if (!finiteNumber(slope) || slope <= 0 || !Number.isInteger(levels) || levels < 3) return null;
+    if (!finiteNumber(slope) || slope <= 0 || !finiteNumber(intercept) || !Number.isInteger(levels) || levels < 3) return null;
 
-    const blankValues = (Array.isArray(rows) ? rows : [])
-      .filter(row => row && row.blank === true && row.concentration === 0)
+    const negativeValues = (Array.isArray(rows) ? rows : [])
+      .filter(row => row && row.concentration === 0)
       .map(row => row[metric]);
-    const blank = summarize(blankValues);
-    if (blank.n < 3 || !finiteNumber(blank.sd) || blank.sd <= 0) return null;
+    const negative = summarize(negativeValues);
+    if (negative.n < 3 || !finiteNumber(negative.sd) || negative.sd <= 0) return null;
 
     const factor = 3.3;
-    const value = factor * blank.sd / slope;
-    if (!finiteNumber(value) || value < 0) return null;
-    return {value, blankN: blank.n, blankSd: blank.sd, factor};
+    const threshold = negative.mean + factor * negative.sd;
+    const value = (threshold - intercept) / slope;
+    if (!finiteNumber(value) || value <= 0 || !finiteNumber(threshold)) return null;
+    return {value, negativeN: negative.n, negativeMean: negative.mean, negativeSd: negative.sd, threshold, factor};
   }
 
   const api = Object.freeze({METRICS, finiteNumber, summarize, group, regression, lod});

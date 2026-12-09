@@ -63,7 +63,8 @@ def test_browser_actual_samples(server):
         concentration(page,0,0);concentration(page,1,1);concentration(page,2,2)
         page.locator('#new-batch-memo').fill('첫 실험 메모')
         page.locator('#analysis-submit').click()
-        expect(page.locator('#result-rows tr')).to_have_count(4,timeout=30000)
+        expect(page.locator('#result-rows tr[data-item-id]')).to_have_count(4,timeout=30000)
+        expect(page.locator('.result-batch-header')).to_have_text('배치 #1 · 4개 결과')
         expect(page.locator('#saved-memo')).to_have_value('첫 실험 메모')
         expect(page.locator('#batch-history option:checked')).to_contain_text(' · ')
         assert len(page.locator('#batch-history option:checked').inner_text().split(' · ')[1].strip()) == 16
@@ -80,12 +81,13 @@ def test_browser_actual_samples(server):
         expect(page.locator('#regression-n')).to_have_text('3')
         expect(page.locator('#regression-levels')).to_have_text('3')
         expect(page.locator('#regression-replicates')).to_have_text('1')
-        expect(page.locator('#result-rows .blank-column [data-blank]')).to_have_count(1)
-        assert page.locator('#result-rows tr').first.locator('td').count() == 11
-        expect(page.locator('#result-rows tr').first.locator('td').nth(3)).to_have_text('0')
+        expect(page.locator('#result-rows [data-blank]')).to_have_count(0)
+        expect(page.locator('#lod-note')).to_contain_text('Negative n=1')
+        assert page.locator('#result-rows tr[data-item-id]').first.locator('td').count() == 10
+        expect(page.locator('#result-rows tr[data-item-id]').first.locator('td').nth(3)).to_have_text('0')
         assert page.locator('#result-rows .qc-help').count() > 0
         assert page.locator('#result-rows .qc-help').first.get_attribute('title')
-        for heading in page.locator('.statistics-table .metric-heading').all():
+        for heading in page.locator('.statistics-table .metric-heading, .statistics-table th.num, .statistics-table tbody td').all():
             assert heading.evaluate("el => getComputedStyle(el).textAlign") == 'center'
         assert page.locator('.results-panel').evaluate('el => {const p=el.getBoundingClientRect(), h=el.querySelector(".panel-head").getBoundingClientRect(), t=el.querySelector(".table-wrap").getBoundingClientRect();return h.top>=p.top && t.top>=h.bottom && t.bottom<=p.bottom+1;}')
         page.locator('#concentration-scale').select_option('log')
@@ -122,23 +124,30 @@ def test_browser_actual_samples(server):
         page.goto(server+'/companies/1/comparison')
         assert_charts(page)
         expect(page.locator('#result-rows .measurement-time')).to_have_count(4)
-        expect(page.locator('#result-rows .blank-column [data-blank]')).to_have_count(1)
+        expect(page.locator('#result-rows [data-blank]')).to_have_count(0)
+        expect(page.locator('#lod-note')).to_contain_text('Negative n=1')
+        page.get_by_role('link',name=logs[1].name,exact=True).click()
+        expect(page.locator('#signal-dip-summary')).to_contain_text('TEST: 7회')
+        expect(page.locator('#signal-dip-summary')).to_contain_text('482→484 s')
+        expect(page.locator('#signal-dip-summary')).to_contain_text('Ref: 0회')
+        expect(page.locator('#normalized-plot .plotly')).to_be_visible()
+        assert page.locator('#normalized-plot').evaluate("el => el.data.some(t => t.name === 'TEST 최대 감소' && t.x[0]===482 && t.x[1]===484)")
         assert js_errors == []
         browser.close()
 
 
-def synthetic_log():
+def synthetic_log(test_mid=170):
     start=datetime(2026,12,8,17)
     lines=['DATE,TIME,SEQ_NUM,TEST,RET']
     for i in range(405):
-        t=start+timedelta(seconds=i); a=2000+48000/(1+math.exp(-.03*(i-170))); b=2000+48000/(1+math.exp(-.03*(i-180)))
+        t=start+timedelta(seconds=i); a=2000+48000/(1+math.exp(-.03*(i-test_mid))); b=2000+48000/(1+math.exp(-.03*(i-180)))
         lines.append(f'{t:%Y-%m-%d},{t:%H:%M:%S},1,{a:.8f},{b:.8f}')
     return ('\n'.join(lines)+'\n').encode()
 
 
 def test_browser_bulk_64_retry_and_selected_stats(server):
-    data=synthetic_log()
-    files=[{'name':f'LOG_{i+1:011d}_CH1_20261208_170000.csv','mimeType':'text/csv','buffer': b'invalid CSV' if i in (22,47) else data} for i in range(64)]
+    data=[synthetic_log(170-(i%4)*4+(i//4)%3) for i in range(64)]
+    files=[{'name':f'LOG_{i+1:011d}_CH1_20261208_170000.csv','mimeType':'text/csv','buffer': b'invalid CSV' if i in (22,47) else data[i]} for i in range(64)]
     with sync_playwright() as p:
         browser=p.chromium.launch();page=browser.new_page(accept_downloads=True);errors=[];page.on('pageerror',lambda e: errors.append(str(e)))
         register(page,server,'대량 테스트')
@@ -146,16 +155,16 @@ def test_browser_bulk_64_retry_and_selected_stats(server):
         expect(page.locator('#file-options tr')).to_have_count(64)
         for i in range(64):concentration(page,i,i%4)
         page.locator('#analysis-submit').click()
-        expect(page.locator('#result-rows tr')).to_have_count(64,timeout=60000)
+        expect(page.locator('#result-rows tr[data-item-id]')).to_have_count(64,timeout=60000)
         expect(page.locator('#upload-status')).to_contain_text('성공 62개',timeout=60000)
         assert_charts(page)
         for i in (22,47):
             with page.expect_file_chooser() as chooser:
                 page.locator('#file-options tr').nth(i).locator('[data-remove]').click()
-            chooser.value.set_files(dict(files[i],buffer=data))
+            chooser.value.set_files(dict(files[i],buffer=data[i]))
         page.locator('#retry-failed').click()
         expect(page.locator('#upload-status')).to_contain_text('성공 64개',timeout=30000)
-        expect(page.locator('#result-rows tr')).to_have_count(64)
+        expect(page.locator('#result-rows tr[data-item-id]')).to_have_count(64)
         batch_url=page.url
         response=page.request.get(batch_url+'/items').json()
         assert len(response['rows'])==64 and all(r['status']=='succeeded' for r in response['rows'])
@@ -163,14 +172,36 @@ def test_browser_bulk_64_retry_and_selected_stats(server):
         assert page.locator('#stats-rows').inner_text().count('16')>=4
         expect(page.locator('#regression-n')).to_have_text('64')
         expect(page.locator('#regression-replicates')).to_have_text('16')
+        expect(page.locator('#lod-note')).to_contain_text('Negative n=16')
+        assert page.locator('#lod').inner_text() != '—'
+        page.locator('#result-rows [data-select]').nth(0).uncheck()
+        expect(page.locator('#lod-note')).to_contain_text('Negative n=15')
         page.locator('#clear-results').click()
         for index in (0,4,8):page.locator('#result-rows [data-select]').nth(index).check()
         expect(page.locator('#stats-rows tr')).to_have_count(1)
         assert page.locator('#r2').inner_text()=='—'
         with page.expect_download() as dl:page.locator('#export-selected-csv').click()
         with open(dl.value.path(),encoding='utf-8-sig',newline='') as f:assert len(list(csv.DictReader(f)))==3
-        page.reload();expect(page.locator('#result-rows tr')).to_have_count(64)
+        page.reload();expect(page.locator('#result-rows tr[data-item-id]')).to_have_count(64)
         assert_charts(page)
-        page.goto(server+'/companies/1/comparison?version=latest');expect(page.locator('#result-rows tr')).to_have_count(64)
+        page.goto(server+'/companies/1/comparison?version=latest');expect(page.locator('#result-rows tr[data-item-id]')).to_have_count(64)
+        expect(page.locator('.result-batch-header')).to_have_text('배치 #1 · 64개 결과')
+        page.goto(server+'/companies/1/analysis')
+        expect(page.locator('#upload-form')).to_have_attribute('data-ready','true')
+        page.locator('#log-files').set_input_files([dict(files[0],name='LOG_999_CH1_20261208_180000.csv')])
+        concentration(page,0,1)
+        page.locator('#analysis-submit').click()
+        expect(page.locator('.result-batch-header')).to_have_text('배치 #2 · 1개 결과')
+        csrf=page.locator('#dashboard-csrf').input_value()
+        old_run=response['rows'][0]['run_id']
+        reanalyzed=page.request.post(server+f'/runs/{old_run}/reanalyze',form={'csrf_token':csrf,'alpha_mode':'previous'})
+        assert reanalyzed.ok
+        page.goto(server+'/companies/1/comparison?version=latest')
+        expect(page.locator('.result-batch-header')).to_have_text(['배치 #2 · 1개 결과','배치 #1 · 64개 결과'])
+        assert page.locator('#result-rows tr[data-batch-id]').evaluate_all('rows=>rows.map(row=>row.dataset.batchId)') == ['2']+['1']*64
+        page.locator('#clear-results').click()
+        page.locator('#result-rows tr[data-batch-id="2"] [data-select]').check()
+        expect(page.locator('#selected-count')).to_have_text('1개 선택')
+        assert page.evaluate('IndexCalDashboard.selectedRows()[0].batch_id')==2
         assert not errors,errors
         browser.close()

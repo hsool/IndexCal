@@ -15,7 +15,6 @@
   const state = {
     rows: [],
     selected: new Set(),
-    blanks: new Set(),
     metric: 'index_t50',
     concentrationScale: 'linear',
     initialized: false,
@@ -34,14 +33,6 @@
     return Boolean(row) && row.status === 'succeeded';
   }
 
-  function isZeroConcentration(row) {
-    return Boolean(row) && row.concentration === 0;
-  }
-
-  function publicRow(row, index) {
-    return Object.assign({}, row, {blank: state.blanks.has(rowKey(row, index))});
-  }
-
   function allRows() {
     return state.rows.map(row => Object.assign({}, row));
   }
@@ -50,7 +41,7 @@
     return state.rows
       .map((row, index) => ({row, index, key: rowKey(row, index)}))
       .filter(entry => isSucceeded(entry.row) && state.selected.has(entry.key))
-      .map(entry => publicRow(entry.row, entry.index));
+      .map(entry => Object.assign({}, entry.row));
   }
 
   function setRows(candidates) {
@@ -59,21 +50,16 @@
       if (isSucceeded(row)) previousEligible.add(rowKey(row, index));
     });
     const previousSelected = new Set(state.selected);
-    const previousBlanks = new Set(state.blanks);
 
     state.rows = (Array.isArray(candidates) ? candidates : []).map(row => (
       row && typeof row === 'object' ? Object.assign({}, row) : {}
     ));
     state.selected.clear();
-    state.blanks.clear();
 
     state.rows.forEach((row, index) => {
       const key = rowKey(row, index);
       if (isSucceeded(row) && (!previousEligible.has(key) || previousSelected.has(key))) {
         state.selected.add(key);
-      }
-      if (isZeroConcentration(row) && (previousBlanks.has(key) || row.blank === true)) {
-        state.blanks.add(key);
       }
     });
   }
@@ -168,11 +154,33 @@
     if (!elements.resultRows) return;
     const fragment = document.createDocumentFragment();
 
+    const batches = new Map();
     state.rows.forEach((row, index) => {
+      const batchId = row.batch_id ?? null;
+      if (!batches.has(batchId)) batches.set(batchId, []);
+      batches.get(batchId).push({row, index});
+    });
+    // Keep reanalysis results with their original batch, even when their run
+    // IDs are newer than the other batches displayed on this screen.
+    const groups = [...batches.entries()].sort(([a], [b]) => (b ?? -1) - (a ?? -1));
+    let previousBatch = undefined;
+    for (const {row, index} of groups.flatMap(([, entries]) => entries)) {
+      const batchId = row.batch_id ?? null;
+      if (batchId !== previousBatch) {
+        const header = document.createElement('tr');
+        header.className = 'result-batch-header';
+        const label = document.createElement('th');
+        label.colSpan = 10;
+        label.textContent = `${batchId === null ? '배치 정보 없음' : `배치 #${batchId}`} · ${batches.get(batchId).length}개 결과`;
+        header.appendChild(label);
+        fragment.appendChild(header);
+        previousBatch = batchId;
+      }
       const key = rowKey(row, index);
       const result = isSucceeded(row);
       const tableRow = document.createElement('tr');
       tableRow.dataset.itemId = row.item_id === undefined || row.item_id === null ? '' : String(row.item_id);
+      tableRow.dataset.batchId = batchId === null ? '' : String(batchId);
       if (!result) tableRow.classList.add('result-failed');
 
       const selectCell = document.createElement('td');
@@ -203,28 +211,12 @@
       tableRow.appendChild(makeCell(device));
 
       tableRow.appendChild(makeCell(formatConcentration(row.concentration), 'num'));
-      const blankCell = makeCell('', 'blank-column');
-      if (result && isZeroConcentration(row)) {
-        const blankLabel = document.createElement('label');
-        blankLabel.className = 'blank-designation';
-        const blank = document.createElement('input');
-        blank.type = 'checkbox';
-        blank.dataset.blank = '';
-        blank.dataset.index = String(index);
-        blank.checked = state.blanks.has(key);
-        blank.disabled = !result;
-        blank.setAttribute('aria-label', `${row.filename || `결과 ${index + 1}`} Blank 지정`);
-        blankLabel.appendChild(blank);
-        blankLabel.title = '실제 Blank 시료로 지정';
-        blankCell.appendChild(blankLabel);
-      } else blankCell.textContent = '—';
 
       tableRow.appendChild(makeCell(formatNumber(row.alpha, 6), 'num'));
       tableRow.appendChild(makeCell(formatNumber(row.index_original, 4), 'num'));
       tableRow.appendChild(makeCell(formatNumber(row.index_t50, 4), 'num'));
       tableRow.appendChild(makeCell(formatNumber(row.index_auc, 4), 'num'));
 
-      tableRow.appendChild(blankCell);
       tableRow.appendChild(qcCell(row));
 
       const actionCell = document.createElement('td');
@@ -237,7 +229,7 @@
       tableRow.appendChild(actionCell);
 
       fragment.appendChild(tableRow);
-    });
+    }
 
     elements.resultRows.replaceChildren(fragment);
   }
@@ -472,9 +464,10 @@
     }
     if (elements.lod) elements.lod.textContent = lodResult ? `${formatNumber(lodResult.value, 4)} pg/mL` : '—';
     if (elements.lodNote) {
+      const count = selected.filter(row => row.concentration === 0 && stats.finiteNumber(row[state.metric])).length;
       elements.lodNote.textContent = lodResult
-        ? `탐색적 계산값 · Blank n=${lodResult.blankN} · 검증된 LOD가 아닙니다.`
-        : '탐색적 계산값은 명시적으로 지정한 0 농도 Blank 반복 3개와 양의 회귀 기울기가 있을 때만 표시됩니다.';
+        ? `0 농도 Negative n=${lodResult.negativeN} · 기준 Index ${formatNumber(lodResult.threshold, 4)} (평균+3.3 SD) · 검증된 LOD가 아닙니다.`
+        : `선택된 0 농도 Negative n=${count} · 반복 3개 이상, SD > 0 및 유효한 양의 회귀 기울기가 필요합니다.`;
     }
   }
 
@@ -505,10 +498,6 @@
       if (!isSucceeded(row)) return;
       if (control.checked) state.selected.add(key);
       else state.selected.delete(key);
-    } else if (control.matches('[data-blank]')) {
-      if (!isSucceeded(row) || !isZeroConcentration(row)) return;
-      if (control.checked) state.blanks.add(key);
-      else state.blanks.delete(key);
     } else {
       return;
     }

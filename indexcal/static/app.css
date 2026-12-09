@@ -819,6 +819,16 @@ summary {
   justify-content: space-between;
 }
 
+.results-table .result-batch-header th {
+  padding: 8px 12px;
+  border-top: 2px solid #bacbe0;
+  border-bottom: 1px solid #dbe4ef;
+  background: #eef3fa;
+  color: #294c7c;
+  font-size: 12px;
+  font-weight: 700;
+}
+
 .result-selection-controls {
   display: flex;
   align-items: center;
@@ -847,18 +857,6 @@ summary {
   accent-color: var(--accent);
 }
 
-.blank-column {
-  text-align: center;
-  white-space: nowrap;
-  min-width: 66px;
-}
-
-.blank-designation {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  margin: 0;
-}
 
 .qc-cell {
   min-width: 180px;
@@ -921,7 +919,8 @@ summary {
 .statistics-table .t50-heading { color: var(--t50); background: #eaf2fd; }
 .statistics-table .auc-heading { color: var(--auc); background: #e7f5f2; }
 .statistics-table th[rowspan] { vertical-align: middle; text-align: center; }
-.statistics-table tbody td:nth-child(-n+2) { text-align: center; }
+.statistics-table th.num,
+.statistics-table tbody td { text-align: center; }
 .statistics-table thead tr:nth-child(2) th:nth-child(3n+1),
 .statistics-table tbody td:nth-child(3n+3) { border-left: 1px solid #dbe2ea; }
 

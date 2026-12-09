@@ -187,13 +187,13 @@ return stats.regression(stats.group(input), 'index_original');
     assert result == {'slope': None, 'intercept': None, 'r2': None, 'n': 2, 'levels': 2}
 
 
-def test_lod_uses_only_explicit_numeric_zero_blanks_and_positive_regression():
+def test_lod_uses_all_selected_numeric_zero_negative_controls():
     rows = [
-        {'concentration': 0, 'blank': True, 'index_original': 1},
-        {'concentration': 0, 'blank': True, 'index_original': 2},
-        {'concentration': 0, 'blank': True, 'index_original': 3},
-        {'concentration': 0, 'blank': False, 'index_original': 2},
-        {'concentration': '0', 'blank': True, 'index_original': 100},
+        {'concentration': 0, 'index_original': 1},
+        {'concentration': 0, 'index_original': 2},
+        {'concentration': 0, 'index_original': 3},
+        {'concentration': 0, 'index_original': 2},
+        {'concentration': '0', 'index_original': 100},
         {'concentration': 1, 'index_original': 3},
         {'concentration': 1, 'index_original': 4},
         {'concentration': 1, 'index_original': 5},
@@ -207,29 +207,40 @@ return {regression, lod: stats.lod(input, 'index_original', regression)};
 """, rows)
 
     assert result['regression']['slope'] == pytest.approx(2)
-    assert result['lod']['value'] == pytest.approx(1.65)
-    assert result['lod']['blankN'] == 3
-    assert result['lod']['blankSd'] == pytest.approx(1)
+    assert result['lod']['value'] == pytest.approx(3.3 * (2/3)**0.5 / 2)
+    assert result['lod']['negativeN'] == 4
+    assert result['lod']['negativeSd'] == pytest.approx((2/3)**0.5)
+    assert result['lod']['threshold'] == pytest.approx(2 + 3.3 * (2/3)**0.5)
     assert result['lod']['factor'] == pytest.approx(3.3)
 
 
 def test_lod_is_unavailable_without_repeats_variation_or_positive_slope():
     result = run_statistics("""
 const twoBlanks = [
-  {concentration: 0, blank: true, index_t50: 1},
-  {concentration: 0, blank: true, index_t50: 2},
+  {concentration: 0, index_t50: 1},
+  {concentration: 0, index_t50: 2},
 ];
 const flatBlanks = [
-  {concentration: 0, blank: true, index_t50: 1},
-  {concentration: 0, blank: true, index_t50: 1},
-  {concentration: 0, blank: true, index_t50: 1},
+  {concentration: 0, index_t50: 1},
+  {concentration: 0, index_t50: 1},
+  {concentration: 0, index_t50: 1},
 ];
 return {
-  repeats: stats.lod(twoBlanks, 'index_t50', {slope: 1, levels: 3}),
-  variation: stats.lod(flatBlanks, 'index_t50', {slope: 1, levels: 3}),
-  negative: stats.lod(flatBlanks.concat(twoBlanks), 'index_t50', {slope: -1, levels: 3}),
-  levels: stats.lod(flatBlanks.concat(twoBlanks), 'index_t50', {slope: 1, levels: 2}),
+  repeats: stats.lod(twoBlanks, 'index_t50', {slope: 1, intercept: 1, levels: 3}),
+  variation: stats.lod(flatBlanks, 'index_t50', {slope: 1, intercept: 1, levels: 3}),
+  negative: stats.lod(flatBlanks.concat(twoBlanks), 'index_t50', {slope: -1, intercept: 1, levels: 3}),
+  levels: stats.lod(flatBlanks.concat(twoBlanks), 'index_t50', {slope: 1, intercept: 1, levels: 2}),
+  nonpositive: stats.lod(flatBlanks.concat(twoBlanks), 'index_t50', {slope: 1, intercept: 10, levels: 3}),
 };
 """)
 
-    assert result == {'repeats': None, 'variation': None, 'negative': None, 'levels': None}
+    assert result == {'repeats': None, 'variation': None, 'negative': None, 'levels': None, 'nonpositive': None}
+
+
+def test_lod_accounts_for_difference_between_negative_mean_and_intercept():
+    result = run_statistics("""
+const rows = [1,2,3].map(index_t50=>({concentration:0,index_t50}));
+return stats.lod(rows, 'index_t50', {slope: 2, intercept: 2.5, levels: 3});
+""")
+    assert result['threshold'] == pytest.approx(5.3)
+    assert result['value'] == pytest.approx((5.3-2.5)/2)
