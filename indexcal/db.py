@@ -1,0 +1,130 @@
+from __future__ import annotations
+
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
+
+from flask import Flask, current_app
+from sqlalchemy import CheckConstraint, Column, Integer, String, Table, create_engine, event, inspect, select
+from sqlalchemy.engine import Engine, URL
+from sqlalchemy.orm import Session
+
+from .models import Base, utc_now
+
+SCHEMA_VERSION = 1
+
+schema_version = Table(
+    "indexcal_schema_version",
+    Base.metadata,
+    Column("singleton", Integer, primary_key=True),
+    Column("version", Integer, nullable=False),
+    Column("applied_at", String(40), nullable=False),
+    CheckConstraint("singleton = 1", name="ck_indexcal_schema_version_singleton"),
+)
+
+
+def init_db(app: Flask) -> Engine:
+    """Initialize and register the application's versioned SQLite database."""
+    existing = app.extensions.get("indexcal_engine")
+    if existing is not None:
+        return existing
+
+    data_dir = Path(app.config["DATA_DIR"])
+    database_path = Path(
+        app.config.get("DATABASE_PATH", data_dir / "indexcal.sqlite3")
+    ).expanduser()
+    if not database_path.is_absolute():
+        database_path = database_path.resolve()
+    database_path.parent.mkdir(parents=True, exist_ok=True)
+
+    busy_timeout_ms = int(app.config.get("DATABASE_BUSY_TIMEOUT_MS", 5000))
+    if busy_timeout_ms <= 0:
+        raise ValueError("DATABASE_BUSY_TIMEOUT_MS must be positive")
+
+    engine = create_engine(
+        URL.create("sqlite+pysqlite", database=str(database_path)),
+        connect_args={"timeout": busy_timeout_ms / 1000},
+    )
+
+    @event.listens_for(engine, "connect")
+    def configure_sqlite(dbapi_connection, _connection_record) -> None:
+        cursor = dbapi_connection.cursor()
+        try:
+            cursor.execute(f"PRAGMA busy_timeout = {busy_timeout_ms}")
+            cursor.execute("PRAGMA foreign_keys = ON")
+            cursor.execute("PRAGMA journal_mode = WAL")
+            journal_mode = cursor.fetchone()[0]
+            if str(journal_mode).lower() != "wal":
+                raise RuntimeError("SQLite database could not enable WAL mode")
+        finally:
+            cursor.close()
+
+    try:
+        with engine.connect() as connection:
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
+            try:
+                tables = set(inspect(connection).get_table_names())
+                expected_tables = set(Base.metadata.tables)
+                if not tables:
+                    Base.metadata.create_all(connection)
+                    connection.execute(
+                        schema_version.insert().values(
+                            singleton=1,
+                            version=SCHEMA_VERSION,
+                            applied_at=utc_now(),
+                        )
+                    )
+                else:
+                    missing = expected_tables - tables
+                    if missing:
+                        missing_names = ", ".join(sorted(missing))
+                        raise RuntimeError(
+                            f"IndexCal database schema is incomplete; missing: {missing_names}"
+                        )
+                    version = connection.execute(
+                        select(schema_version.c.version).where(
+                            schema_version.c.singleton == 1
+                        )
+                    ).scalar_one_or_none()
+                    if version != SCHEMA_VERSION:
+                        raise RuntimeError(
+                            "Unsupported IndexCal database schema version "
+                            f"{version!r}; expected {SCHEMA_VERSION}"
+                        )
+                connection.commit()
+            except BaseException:
+                connection.rollback()
+                raise
+    except BaseException:
+        engine.dispose()
+        raise
+
+    app.extensions["indexcal_engine"] = engine
+    return engine
+
+
+def _engine() -> Engine:
+    try:
+        return current_app.extensions["indexcal_engine"]
+    except KeyError as exc:
+        raise RuntimeError("IndexCal database has not been initialized") from exc
+
+
+def db_session() -> Session:
+    """Return a read-oriented Session that closes when used in a with block."""
+    return Session(_engine(), expire_on_commit=False)
+
+
+@contextmanager
+def write_session() -> Iterator[Session]:
+    """Yield a serialized writer and atomically commit or roll back its work."""
+    db = Session(_engine(), expire_on_commit=False)
+    try:
+        db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+        yield db
+        db.commit()
+    except BaseException:
+        db.rollback()
+        raise
+    finally:
+        db.close()

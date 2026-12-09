@@ -1,0 +1,7 @@
+{% extends 'base.html' %}
+{% block content %}
+<div class="hero compact"><div class="eyebrow">BATCH #{{ batch.id }}</div><h1>분석 결과</h1><p>{{ rows|length }}개 파일 · 성공 {{ rows|selectattr('0.status','equalto','succeeded')|list|length }} · 계산된 기존 지표와 신규 Index 비교</p><div class="actions"><a class="button secondary" href="{{ url_for('web.export_results',batch_id=batch.id,format='csv') }}">CSV</a><a class="button secondary" href="{{ url_for('web.export_results',batch_id=batch.id,format='xlsx') }}">Excel</a></div></div>
+<section class="panel"><div class="table-wrap"><table><thead><tr><th>파일 / 결과</th><th>상태</th><th>α</th><th>NormRSF</th><th>ΔT50</th><th>ΔAUC</th><th>시간 보정</th><th>메시지</th></tr></thead><tbody>
+{% for item,run in rows %}<tr><td>{% if run %}<a href="{{ url_for('web.run',run_id=run.id) }}">{{ item.filename }}</a>{% else %}{{ item.filename }}{% if item.source_id %}<br><a href="{{ url_for('web.raw_download',source_id=item.source_id) }}">원본 CSV</a>{% endif %}{% endif %}</td><td><span class="badge {{ 'ok' if item.status=='succeeded' else '' }}">{{ item.status }}</span></td>
+{% if run and run.result %}<td>{{ '%.5f'|format(run.alpha) }}</td><td>{{ '%.4f'|format(run.result.index_original) }}</td><td class="accent">{{ '%.4f'|format(run.result.index_t50) }}</td><td>{{ '%.4f'|format(run.result.index_auc) }}</td><td>{{ run.repairs|length }}</td><td>{{ run.result.warnings|join(', ') }}</td>{% else %}<td colspan="5">—</td><td>{{ item.error or (run.error if run else '') or '' }}</td>{% endif %}</tr>{% endfor %}</tbody></table></div></section>
+{% endblock %}

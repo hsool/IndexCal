@@ -1,0 +1,16 @@
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.coverage
+.gjc/
+data/
+instance/
+.env
+*.sqlite*
+*.db
+*.secret
+LOG_*.csv
+FIT_*.csv
+*.docx

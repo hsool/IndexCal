@@ -1,0 +1,815 @@
+from __future__ import annotations
+
+import hashlib
+import math
+import re
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any
+
+from flask import current_app
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+from werkzeug.exceptions import Forbidden
+
+from .auth import require_write
+from .calc.calibration import calibration_member, group_calibration
+from .calc.indices import analyze
+from .calc.logio import ParsedLog, parse_log
+from .db import write_session
+from .models import (
+    AnalysisRun,
+    Batch,
+    BatchItem,
+    CalibrationMember,
+    CalibrationRevision,
+    Company,
+    Profile,
+    SourceLog,
+)
+
+PRODUCER_VERSION = "0.1.0"
+_INTERRUPTED_ERROR = "processing was interrupted by an application restart"
+_AUTHORIZATION_INTERRUPTED_ERROR = (
+    "processing was interrupted because write authorization changed"
+)
+_FILENAME_RE = re.compile(
+    r"\ALOG_(?P<serial>\d+)_(?P<channel>CH\d+)_"
+    r"(?P<date>\d{8})_(?P<time>\d{6})\.csv\Z"
+)
+_ALLOWED_ANALYSIS_MODES = {"latest", "history", "manual"}
+_ALLOWED_REANALYSIS_MODES = _ALLOWED_ANALYSIS_MODES | {"previous"}
+
+
+@dataclass(slots=True)
+class _PreparedEntry:
+    filename: str
+    raw: bytes
+    concentration: float | None
+    alpha_mode: str
+    revision_id: int | None
+    alpha: float | None
+    serial: str | None
+    channel: str | None
+    parsed: ParsedLog | None
+    error: str | None
+    options_valid: bool = True
+
+
+@dataclass(slots=True)
+class _AnalysisWork:
+    run_id: int
+    item_id: int | None
+    log: ParsedLog
+    alpha: float
+    calibrated: bool
+
+
+def _positive_id(value: object, name: str) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a positive integer")
+    try:
+        converted = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a positive integer") from exc
+    if converted <= 0 or converted > (1 << 63) - 1 or (not isinstance(value, str) and converted != value):
+        raise ValueError(f"{name} must be a positive integer")
+    return converted
+
+
+def _optional_positive_id(value: object, name: str) -> int | None:
+    if value is None:
+        return None
+    return _positive_id(value, name)
+
+
+def _positive_number(value: object, name: str) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a positive finite number")
+    try:
+        converted = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a positive finite number") from exc
+    if not math.isfinite(converted) or converted <= 0.0:
+        raise ValueError(f"{name} must be a positive finite number")
+    return converted
+
+
+def _concentration(value: object) -> float | None:
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool):
+        raise ValueError("concentration must be a finite non-negative number")
+    try:
+        converted = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            "concentration must be a finite non-negative number"
+        ) from exc
+    if not math.isfinite(converted) or converted < 0.0:
+        raise ValueError("concentration must be a finite non-negative number")
+    return converted
+
+
+def _bounded_entries(entries: object) -> list[dict[str, Any]]:
+    if not isinstance(entries, list) or not entries:
+        raise ValueError("at least one upload entry is required")
+
+    max_files = int(current_app.config["MAX_FILES"])
+    max_file_bytes = int(current_app.config["MAX_FILE_BYTES"])
+    max_batch_bytes = int(current_app.config["MAX_BATCH_BYTES"])
+    if len(entries) > max_files:
+        raise ValueError(f"a batch may contain at most {max_files} files")
+
+    checked: list[dict[str, Any]] = []
+    total_bytes = 0
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise ValueError("each upload entry must be an object")
+        filename = entry.get("filename")
+        raw = entry.get("raw")
+        if not isinstance(filename, str) or not filename:
+            raise ValueError("each upload entry requires a filename")
+        if not isinstance(raw, bytes):
+            raise ValueError("uploaded log data must be bytes")
+        if len(raw) > max_file_bytes:
+            raise ValueError(
+                f"{_display_filename(filename)} exceeds the per-file upload limit"
+            )
+        total_bytes += len(raw)
+        if total_bytes > max_batch_bytes:
+            raise ValueError("the upload batch exceeds the total size limit")
+        checked.append(entry)
+    return checked
+
+
+def _display_filename(filename: str) -> str:
+    basename = filename.replace("\\", "/").rsplit("/", 1)[-1]
+    return basename[:255] or "invalid-upload"
+
+
+def _filename_identity(filename: str) -> tuple[str, str, str]:
+    basename = filename.replace("\\", "/").rsplit("/", 1)[-1]
+    if len(basename) > 255:
+        raise ValueError("filename is too long")
+    match = _FILENAME_RE.fullmatch(basename)
+    if match is None:
+        raise ValueError(
+            "invalid filename; expected LOG_<serial>_CH<channel>_YYYYMMDD_HHMMSS.csv"
+        )
+    return basename, match.group("serial"), match.group("channel")
+
+
+def _safe_error(exc: Exception) -> str:
+    if isinstance(exc, ValueError):
+        message = str(exc).strip()
+        if message:
+            return message[:500]
+    return "analysis failed for this log"
+
+
+def _prepare_analysis_entries(entries: object) -> list[_PreparedEntry]:
+    checked = _bounded_entries(entries)
+    max_rows = int(current_app.config["MAX_ROWS"])
+    prepared: list[_PreparedEntry] = []
+
+    for entry in checked:
+        filename = entry["filename"]
+        raw = entry["raw"]
+        concentration = revision_id = alpha = None
+        alpha_mode = entry.get("alpha_mode", "latest")
+        option_error = None
+        try:
+            concentration = _concentration(entry.get("concentration"))
+            if not isinstance(alpha_mode, str) or alpha_mode not in _ALLOWED_ANALYSIS_MODES:
+                raise ValueError("alpha_mode must be latest, history, or manual")
+            revision_id = _optional_positive_id(entry.get("revision_id") or None, "revision_id")
+            alpha = _positive_number(entry.get("alpha"), "alpha") if entry.get("alpha") is not None else None
+            if alpha_mode == "history" and revision_id is None:
+                raise ValueError("history mode requires revision_id")
+            if alpha_mode == "manual" and alpha is None:
+                raise ValueError("manual mode requires alpha")
+            if alpha_mode != "history" and revision_id is not None:
+                raise ValueError("revision_id is only valid in history mode")
+            if alpha_mode != "manual" and alpha is not None:
+                raise ValueError("alpha is only valid in manual mode")
+        except ValueError as exc:
+            option_error = str(exc)
+
+        try:
+            basename, serial, channel = _filename_identity(filename)
+        except ValueError as exc:
+            prepared.append(
+                _PreparedEntry(
+                    filename=_display_filename(filename),
+                    raw=raw,
+                    concentration=concentration,
+                    alpha_mode=alpha_mode,
+                    revision_id=revision_id,
+                    alpha=alpha,
+                    serial=None,
+                    channel=None,
+                    parsed=None,
+                    error=str(exc),
+                )
+            )
+            continue
+
+        try:
+            parsed = parse_log(basename, raw, max_rows=max_rows)
+            error = None
+        except Exception as exc:
+            parsed = None
+            error = _safe_error(exc)
+        prepared.append(
+            _PreparedEntry(
+                filename=basename,
+                raw=raw,
+                concentration=concentration,
+                alpha_mode=alpha_mode,
+                revision_id=revision_id,
+                alpha=alpha,
+                serial=serial,
+                channel=channel,
+                parsed=parsed,
+                error=option_error or error,
+                options_valid=option_error is None,
+            )
+        )
+    return prepared
+
+
+def _validate_company_profile(
+    db: Session, company_id: int, profile_id: int | None
+) -> str | None:
+    if db.get(Company, company_id) is None:
+        raise ValueError("company not found")
+    if profile_id is None:
+        return None
+    profile = db.get(Profile, profile_id)
+    if profile is None or profile.company_id != company_id:
+        raise ValueError("profile does not belong to the company")
+    return profile.name
+
+
+def _resolve_calibration(
+    db: Session,
+    *,
+    company_id: int,
+    serial: str,
+    channel: str,
+    alpha_mode: str,
+    revision_id: int | None,
+    alpha: float | None,
+    previous: AnalysisRun | None = None,
+) -> tuple[float, int | None, bool]:
+    if alpha_mode == "previous":
+        if previous is None:
+            raise ValueError("previous mode requires an existing analysis run")
+        calibrated = None
+        if isinstance(previous.result, dict):
+            result_calibrated = previous.result.get("calibrated")
+            if isinstance(result_calibrated, bool):
+                calibrated = result_calibrated
+        origin = previous
+        while (
+            calibrated is None
+            and origin.alpha_mode == "previous"
+            and origin.parent_id is not None
+        ):
+            parent = db.get(AnalysisRun, origin.parent_id)
+            if parent is None:
+                break
+            origin = parent
+        if calibrated is None:
+            calibrated = (
+                origin.revision_id is not None or origin.alpha_mode == "manual"
+            )
+        return previous.alpha, previous.revision_id, calibrated
+    if alpha_mode == "manual":
+        if alpha is None:
+            raise ValueError("manual mode requires alpha")
+        return alpha, None, True
+    if alpha_mode == "history":
+        if revision_id is None:
+            raise ValueError("history mode requires revision_id")
+        revision = db.get(CalibrationRevision, revision_id)
+        if (
+            revision is None
+            or revision.company_id != company_id
+            or revision.serial != serial
+            or revision.channel != channel
+        ):
+            raise ValueError(
+                "calibration revision does not match the company and device channel"
+            )
+        return revision.alpha, revision.id, True
+    if alpha_mode != "latest":
+        raise ValueError("invalid alpha mode")
+
+    revision = db.scalar(
+        select(CalibrationRevision)
+        .where(
+            CalibrationRevision.company_id == company_id,
+            CalibrationRevision.serial == serial,
+            CalibrationRevision.channel == channel,
+        )
+        .order_by(CalibrationRevision.revision.desc())
+        .limit(1)
+    )
+    if revision is None:
+        return 1.0, None, False
+    return revision.alpha, revision.id, True
+
+
+def _new_source(
+    *,
+    company_id: int,
+    profile_id: int | None,
+    entry: _PreparedEntry,
+) -> SourceLog:
+    parsed = entry.parsed
+    return SourceLog(
+        company_id=company_id,
+        filename=entry.filename,
+        serial=entry.serial,
+        channel=entry.channel,
+        raw_bytes=entry.raw,
+        sha256=hashlib.sha256(entry.raw).hexdigest(),
+        observed_start=parsed.observed_start if parsed is not None else None,
+        observed_end=parsed.observed_end if parsed is not None else None,
+        concentration=entry.concentration,
+        profile_id=profile_id,
+    )
+
+
+def _complete_analysis(
+    work: _AnalysisWork,
+    *,
+    result: dict[str, object] | None,
+    error: str | None,
+) -> None:
+    with write_session() as db:
+        run = db.get(AnalysisRun, work.run_id)
+        if run is None:
+            raise RuntimeError("analysis run disappeared during processing")
+        require_write(db, run.company_id)
+        if run.status not in {"pending", "running"}:
+            raise RuntimeError("analysis run is no longer pending")
+        run.status = "succeeded" if error is None else "failed"
+        run.result = result
+        run.error = error
+
+        if work.item_id is not None:
+            item = db.get(BatchItem, work.item_id)
+            if item is None or item.run_id != run.id:
+                raise RuntimeError("batch item disappeared during processing")
+            item.status = run.status
+            item.error = error
+
+
+def _interrupt_analysis(run_id: int, item_id: int | None) -> None:
+    """Finish internal lifecycle bookkeeping after a grant is revoked."""
+    with write_session() as db:
+        run = db.get(AnalysisRun, run_id)
+        if run is None:
+            raise RuntimeError("analysis run disappeared during processing")
+        if run.status in {"pending", "running"}:
+            run.status = "interrupted"
+            run.result = None
+            run.error = _AUTHORIZATION_INTERRUPTED_ERROR
+
+        if item_id is not None:
+            item = db.get(BatchItem, item_id)
+            if item is None or item.run_id != run.id:
+                raise RuntimeError("batch item disappeared during processing")
+            if item.status in {"pending", "running"}:
+                item.status = "interrupted"
+                item.error = _AUTHORIZATION_INTERRUPTED_ERROR
+
+
+def _execute_analysis(work: _AnalysisWork) -> None:
+    try:
+        try:
+            result = analyze(
+                work.log, alpha=work.alpha, calibrated=work.calibrated
+            )
+        except Exception as exc:
+            _complete_analysis(work, result=None, error=_safe_error(exc))
+        else:
+            _complete_analysis(work, result=result, error=None)
+    except Forbidden:
+        _interrupt_analysis(work.run_id, work.item_id)
+
+
+def upload_analysis(
+    company_id: int, profile_id: int | None, entries: list[dict[str, Any]]
+) -> int:
+    """Admit a bounded batch, freeze calibration inputs, and analyze each log."""
+    company_id = _positive_id(company_id, "company_id")
+    profile_id = _optional_positive_id(profile_id, "profile_id")
+    prepared = _prepare_analysis_entries(entries)
+    work_items: list[_AnalysisWork] = []
+
+    with write_session() as db:
+        require_write(db, company_id)
+        profile_name = _validate_company_profile(db, company_id, profile_id)
+        batch = Batch(company_id=company_id)
+        db.add(batch)
+        db.flush()
+        batch_id = batch.id
+
+        for entry in prepared:
+            if entry.serial is None or entry.channel is None:
+                db.add(
+                    BatchItem(
+                        batch_id=batch_id,
+                        filename=entry.filename,
+                        source_id=None,
+                        run_id=None,
+                        status="failed",
+                        error=entry.error,
+                    )
+                )
+                continue
+
+            source = _new_source(
+                company_id=company_id, profile_id=profile_id, entry=entry
+            )
+            db.add(source)
+            db.flush()
+            option_error = entry.error if not entry.options_valid else None
+            try:
+                if option_error is not None:
+                    raise ValueError(option_error)
+                effective_alpha, effective_revision_id, calibrated = _resolve_calibration(
+                    db,
+                    company_id=company_id,
+                    serial=entry.serial,
+                    channel=entry.channel,
+                    alpha_mode=entry.alpha_mode,
+                    revision_id=entry.revision_id,
+                    alpha=entry.alpha,
+                )
+            except ValueError as exc:
+                db.add(BatchItem(batch_id=batch_id, filename=entry.filename, source_id=source.id,
+                                 run_id=None, status="failed", error=str(exc)))
+                continue
+            initial_status = "failed" if entry.error is not None else "pending"
+            run = AnalysisRun(
+                source_id=source.id,
+                company_id=company_id,
+                parent_id=None,
+                profile_id=profile_id,
+                profile_name=profile_name,
+                alpha=effective_alpha,
+                alpha_mode=entry.alpha_mode,
+                revision_id=effective_revision_id,
+                concentration=entry.concentration,
+                version=PRODUCER_VERSION,
+                repairs=entry.parsed.repairs if entry.parsed is not None else [],
+                result=None,
+                status=initial_status,
+                error=entry.error,
+            )
+            db.add(run)
+            db.flush()
+            item = BatchItem(
+                batch_id=batch_id,
+                filename=entry.filename,
+                source_id=source.id,
+                run_id=run.id,
+                status=initial_status,
+                error=entry.error,
+            )
+            db.add(item)
+            db.flush()
+            if entry.parsed is not None:
+                work_items.append(
+                    _AnalysisWork(
+                        run_id=run.id,
+                        item_id=item.id,
+                        log=entry.parsed,
+                        alpha=effective_alpha,
+                        calibrated=calibrated,
+                    )
+                )
+
+    for work in work_items:
+        _execute_analysis(work)
+    return batch_id
+
+
+def reanalyze(
+    run_id: int,
+    profile_id: int | None,
+    alpha_mode: str = "latest",
+    revision_id: int | None = None,
+    alpha: float | None = None,
+) -> int:
+    """Create an immutable child run from the same stored source bytes."""
+    run_id = _positive_id(run_id, "run_id")
+    profile_id = _optional_positive_id(profile_id, "profile_id")
+    if alpha_mode not in _ALLOWED_REANALYSIS_MODES:
+        raise ValueError("alpha_mode must be latest, history, manual, or previous")
+    revision_id = _optional_positive_id(revision_id, "revision_id")
+    effective_manual_alpha = (
+        _positive_number(alpha, "alpha") if alpha is not None else None
+    )
+    if alpha_mode == "history" and revision_id is None:
+        raise ValueError("history mode requires revision_id")
+    if alpha_mode == "manual" and effective_manual_alpha is None:
+        raise ValueError("manual mode requires alpha")
+    if alpha_mode != "history" and revision_id is not None:
+        raise ValueError("revision_id is only valid in history mode")
+    if alpha_mode != "manual" and effective_manual_alpha is not None:
+        raise ValueError("alpha is only valid in manual mode")
+
+    with write_session() as db:
+        parent = db.get(AnalysisRun, run_id)
+        if parent is None:
+            raise ValueError("analysis run not found")
+        require_write(db, parent.company_id)
+        source = db.get(SourceLog, parent.source_id)
+        if source is None or source.company_id != parent.company_id:
+            raise ValueError("analysis source is unavailable")
+        profile_name = _validate_company_profile(
+            db, parent.company_id, profile_id
+        )
+        effective_alpha, effective_revision_id, calibrated = _resolve_calibration(
+            db,
+            company_id=parent.company_id,
+            serial=source.serial,
+            channel=source.channel,
+            alpha_mode=alpha_mode,
+            revision_id=revision_id,
+            alpha=effective_manual_alpha,
+            previous=parent,
+        )
+        child = AnalysisRun(
+            source_id=source.id,
+            company_id=parent.company_id,
+            parent_id=parent.id,
+            profile_id=profile_id,
+            profile_name=profile_name,
+            alpha=effective_alpha,
+            alpha_mode=alpha_mode,
+            revision_id=effective_revision_id,
+            concentration=source.concentration,
+            version=PRODUCER_VERSION,
+            repairs=[],
+            result=None,
+            status="pending",
+            error=None,
+        )
+        db.add(child)
+        db.flush()
+        child_id = child.id
+        filename = source.filename
+        raw = source.raw_bytes
+
+    try:
+        parsed = parse_log(
+            filename, raw, max_rows=int(current_app.config["MAX_ROWS"])
+        )
+    except Exception as exc:
+        try:
+            with write_session() as db:
+                child = db.get(AnalysisRun, child_id)
+                if child is None:
+                    raise RuntimeError(
+                        "analysis run disappeared during processing"
+                    )
+                require_write(db, child.company_id)
+                child.status = "failed"
+                child.error = _safe_error(exc)
+        except Forbidden:
+            _interrupt_analysis(child_id, None)
+        return child_id
+
+    try:
+        with write_session() as db:
+            child = db.get(AnalysisRun, child_id)
+            if child is None:
+                raise RuntimeError("analysis run disappeared during processing")
+            require_write(db, child.company_id)
+            child.repairs = parsed.repairs
+    except Forbidden:
+        _interrupt_analysis(child_id, None)
+        return child_id
+
+    _execute_analysis(
+        _AnalysisWork(
+            run_id=child_id,
+            item_id=None,
+            log=parsed,
+            alpha=effective_alpha,
+            calibrated=calibrated,
+        )
+    )
+    return child_id
+
+
+def _validate_device_key(serial: object, channel: object) -> tuple[str, str]:
+    if (
+        not isinstance(serial, str)
+        or len(serial) > 120
+        or re.fullmatch(r"\d+", serial) is None
+    ):
+        raise ValueError("serial must contain digits only")
+    if (
+        not isinstance(channel, str)
+        or len(channel) > 120
+        or re.fullmatch(r"CH\d+", channel) is None
+    ):
+        raise ValueError("channel must use the CH<number> format")
+    return serial, channel
+
+
+def _next_revision(
+    db: Session, *, company_id: int, serial: str, channel: str
+) -> int:
+    current = db.scalar(
+        select(func.max(CalibrationRevision.revision)).where(
+            CalibrationRevision.company_id == company_id,
+            CalibrationRevision.serial == serial,
+            CalibrationRevision.channel == channel,
+        )
+    )
+    return int(current or 0) + 1
+
+
+def publish_manual(
+    company_id: int,
+    profile_id: int | None,
+    serial: str,
+    channel: str,
+    alpha: float,
+    reason: str = "",
+) -> int:
+    """Append a manual calibration revision for one device channel."""
+    company_id = _positive_id(company_id, "company_id")
+    profile_id = _optional_positive_id(profile_id, "profile_id")
+    serial, channel = _validate_device_key(serial, channel)
+    alpha = _positive_number(alpha, "alpha")
+    if not isinstance(reason, str):
+        raise ValueError("reason must be text")
+    reason = reason.strip()
+
+    with write_session() as db:
+        require_write(db, company_id)
+        _validate_company_profile(db, company_id, profile_id)
+        record = CalibrationRevision(
+            company_id=company_id,
+            serial=serial,
+            channel=channel,
+            revision=_next_revision(
+                db, company_id=company_id, serial=serial, channel=channel
+            ),
+            alpha=alpha,
+            mode="manual",
+            n=0,
+            sd=None,
+            reason=reason,
+            producer_version=PRODUCER_VERSION,
+            profile_id=profile_id,
+        )
+        db.add(record)
+        db.flush()
+        return record.id
+
+
+def publish_blank(
+    company_id: int,
+    profile_id: int | None,
+    entries: list[dict[str, Any]],
+) -> list[int]:
+    """Publish one calibration revision per device channel from blank logs."""
+    company_id = _positive_id(company_id, "company_id")
+    profile_id = _optional_positive_id(profile_id, "profile_id")
+    checked = _bounded_entries(entries)
+    max_rows = int(current_app.config["MAX_ROWS"])
+    grouped: dict[tuple[str, str], list[tuple[_PreparedEntry, dict[str, float]]]] = {}
+
+    for entry in checked:
+        filename, serial, channel = _filename_identity(entry["filename"])
+        try:
+            parsed = parse_log(filename, entry["raw"], max_rows=max_rows)
+            member_result = calibration_member(parsed)
+        except Exception as exc:
+            raise ValueError(
+                f"{filename} cannot be used for blank calibration: {_safe_error(exc)}"
+            ) from exc
+        prepared = _PreparedEntry(
+            filename=filename,
+            raw=entry["raw"],
+            concentration=None,
+            alpha_mode="latest",
+            revision_id=None,
+            alpha=None,
+            serial=serial,
+            channel=channel,
+            parsed=parsed,
+            error=None,
+        )
+        grouped.setdefault((serial, channel), []).append(
+            (prepared, member_result)
+        )
+
+    aggregates: dict[tuple[str, str], dict[str, float | int]] = {}
+    for key, members in grouped.items():
+        aggregates[key] = group_calibration([result for _, result in members])
+
+    revision_ids: list[int] = []
+    with write_session() as db:
+        require_write(db, company_id)
+        _validate_company_profile(db, company_id, profile_id)
+        for (serial, channel), members in grouped.items():
+            aggregate = aggregates[(serial, channel)]
+            revision = CalibrationRevision(
+                company_id=company_id,
+                serial=serial,
+                channel=channel,
+                revision=_next_revision(
+                    db,
+                    company_id=company_id,
+                    serial=serial,
+                    channel=channel,
+                ),
+                alpha=float(aggregate["alpha"]),
+                mode="blank",
+                n=int(aggregate["n"]),
+                sd=float(aggregate["sd"]),
+                reason="",
+                producer_version=PRODUCER_VERSION,
+                profile_id=profile_id,
+            )
+            db.add(revision)
+            db.flush()
+            revision_ids.append(revision.id)
+
+            for entry, result in members:
+                source = _new_source(
+                    company_id=company_id,
+                    profile_id=profile_id,
+                    entry=entry,
+                )
+                db.add(source)
+                db.flush()
+                provenance: dict[str, object] = dict(result)
+                provenance["repairs"] = entry.parsed.repairs
+                db.add(
+                    CalibrationMember(
+                        revision_id=revision.id,
+                        source_id=source.id,
+                        result=provenance,
+                    )
+                )
+    return revision_ids
+
+
+def set_concentration(source_id: int, value: float | None) -> None:
+    """Update only the source annotation; existing run snapshots stay immutable."""
+    source_id = _positive_id(source_id, "source_id")
+    concentration = _concentration(value)
+    with write_session() as db:
+        source = db.get(SourceLog, source_id)
+        if source is None:
+            raise ValueError("source log not found")
+        require_write(db, source.company_id)
+        source.concentration = concentration
+
+
+def recover_interrupted() -> None:
+    """Mark incomplete work interrupted without attempting it a second time."""
+    # Startup recovery is an internal operation: no request session exists from
+    # which require_write could obtain a company grant.
+    with write_session() as db:
+        runs = db.scalars(
+            select(AnalysisRun).where(
+                AnalysisRun.status.in_(("pending", "running"))
+            )
+        ).all()
+        for run in runs:
+            run.status = "interrupted"
+            run.result = None
+            run.error = _INTERRUPTED_ERROR
+
+        items = db.scalars(
+            select(BatchItem).where(
+                BatchItem.status.in_(("pending", "running"))
+            )
+        ).all()
+        for item in items:
+            item.status = "interrupted"
+            item.error = _INTERRUPTED_ERROR
+
+
+__all__ = [
+    "publish_blank",
+    "publish_manual",
+    "reanalyze",
+    "recover_interrupted",
+    "set_concentration",
+    "upload_analysis",
+]

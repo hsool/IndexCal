@@ -1,0 +1,12 @@
+*
+!Dockerfile
+!pyproject.toml
+!requirements.lock
+!indexcal/
+!indexcal/**
+**/__pycache__/
+**/*.pyc
+**/*.db
+**/*.sqlite*
+**/*.csv
+**/*.docx

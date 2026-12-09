@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Container version="2">
+  <Name>IndexCal</Name>
+  <Repository>indexcal:local</Repository>
+  <Registry></Registry>
+  <Network>bridge</Network>
+  <MyIP></MyIP>
+  <Shell>sh</Shell>
+  <Privileged>false</Privileged>
+  <Overview>IndexCal LOG measurement comparison and calibration workspace. Build or load indexcal:local on the Unraid host before adding this container.</Overview>
+  <Category>Tools:</Category>
+  <WebUI>http://[IP]:[PORT:8000]/</WebUI>
+  <TemplateURL></TemplateURL>
+  <ExtraParams></ExtraParams>
+  <Config Name="Web Port" Target="8000" Default="8080" Mode="tcp" Description="Host port for IndexCal" Type="Port" Display="always" Required="true" Mask="false">8080</Config>
+  <Config Name="Appdata" Target="/data" Default="/mnt/user/appdata/indexcal" Mode="rw" Description="Persistent SQLite database and backups" Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/indexcal</Config>
+  <Config Name="Secret key" Target="SECRET_KEY" Default="" Mode="" Description="Generate a strong random secret and retain it across upgrades" Type="Variable" Display="always" Required="true" Mask="true"></Config>
+  <Config Name="Secure cookies" Target="COOKIE_SECURE" Default="0" Mode="" Description="0 for trusted LAN HTTP only; 1 for HTTPS reverse proxy" Type="Variable" Display="always" Required="true" Mask="false">0</Config>
+  <Config Name="Trusted hosts" Target="TRUSTED_HOSTS" Default="" Mode="" Description="Optional comma-separated accepted hosts; include 127.0.0.1 for health checks" Type="Variable" Display="advanced" Required="false" Mask="false"></Config>
+</Container>
