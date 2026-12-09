@@ -1,0 +1,496 @@
+from __future__ import annotations
+
+import copy
+import sqlite3
+from datetime import datetime, timedelta
+
+import numpy as np
+import pytest
+from sqlalchemy import func, select
+
+from indexcal import create_app
+from indexcal.auth import create_company, lock, unlock
+from indexcal.calc.indices import analyze
+from indexcal.calc.logio import parse_log
+from indexcal.db import db_session, write_session
+from indexcal.models import AnalysisRun, Batch, BatchItem, Scenario, SourceLog
+from indexcal.scenarios import (
+    build_scenario,
+    list_scenarios,
+    load_scenario,
+    save_scenario,
+    uncorrected_indices,
+)
+from indexcal.services import (
+    publish_manual,
+    reanalyze,
+    set_batch_visibility,
+    set_concentration,
+    upload_analysis,
+)
+
+
+@pytest.fixture
+def app(tmp_path):
+    return create_app(
+        {
+            "TESTING": True,
+            "SECRET_KEY": "scenario-test-secret",
+            "DATA_DIR": tmp_path,
+            "SESSION_COOKIE_SECURE": False,
+            "WTF_CSRF_ENABLED": False,
+        }
+    )
+
+
+def _cardiac_log(test_midpoint: float = 165.0, ref_midpoint: float = 190.0) -> bytes:
+    elapsed = np.arange(0.0, 405.0)
+    test = 1800.0 + 51000.0 / (1.0 + np.exp(-0.032 * (elapsed - test_midpoint)))
+    ref = 2100.0 + 48500.0 / (1.0 + np.exp(-0.029 * (elapsed - ref_midpoint)))
+    start = datetime(2026, 12, 8, 17, 0, 0)
+    rows = ["DATE,TIME,SEQ_NUM,TEST,RET"]
+    for offset, (test_value, ref_value) in enumerate(zip(test, ref, strict=True)):
+        observed = start + timedelta(seconds=offset)
+        rows.append(
+            f"{observed:%Y-%m-%d},{observed:%H:%M:%S},1,"
+            f"{test_value:.8f},{ref_value:.8f}"
+        )
+    return ("\n".join(rows) + "\n").encode()
+
+
+def _filename(serial: str, channel: str, second: int) -> str:
+    return f"LOG_{serial}_{channel}_20261208_1700{second:02d}.csv"
+
+
+def _create_company(name: str) -> int:
+    password = f"scenario-password-{name}"
+    company_id = create_company(name, password)
+    assert unlock(company_id, password)
+    return company_id
+
+
+def _upload_runs(
+    company_id: int,
+    entries: list[dict[str, object]],
+) -> tuple[int, list[int]]:
+    batch_id = upload_analysis(company_id, None, entries)
+    with db_session() as db:
+        run_ids = db.scalars(
+            select(BatchItem.run_id)
+            .where(BatchItem.batch_id == batch_id)
+            .order_by(BatchItem.id)
+        ).all()
+    assert all(run_id is not None for run_id in run_ids)
+    return batch_id, [int(run_id) for run_id in run_ids]
+
+
+def test_scenario_matches_production_analysis_and_save_is_immutable(app):
+    raw_one = _cardiac_log()
+    raw_two = _cardiac_log(175.0, 198.0)
+    filename_one = _filename("23003560002", "CH1", 0)
+    filename_two = _filename("23003560002", "CH2", 1)
+
+    with app.test_request_context("/"):
+        company_id = _create_company("numerical-parity")
+        _batch_id, run_ids = _upload_runs(
+            company_id,
+            [
+                {
+                    "filename": filename_one,
+                    "raw": raw_one,
+                    "concentration": 2.5,
+                },
+                {
+                    "filename": filename_two,
+                    "raw": raw_two,
+                    "concentration": 0,
+                },
+            ],
+        )
+        alpha = 1.137
+        payload = {
+            "name": "manual parity",
+            "mode": "manual",
+            "run_ids": run_ids,
+            "alpha": alpha,
+        }
+        with db_session() as db:
+            preview = build_scenario(db, company_id, payload)
+            base_run = db.get(AnalysisRun, run_ids[0])
+            base_result = copy.deepcopy(base_run.result)
+            source_id = base_run.source_id
+
+        expected = analyze(
+            parse_log(filename_one, raw_one), alpha=alpha, calibrated=True
+        )
+        first = preview["results"][0]
+        assert set(first) == {
+            "run_id",
+            "source_id",
+            "batch_id",
+            "filename",
+            "serial",
+            "channel",
+            "concentration",
+            "alpha",
+            "revision_id",
+            "index_original",
+            "index_t50",
+            "index_auc",
+            "alpha_mode",
+            "version",
+        }
+        assert first["index_original"] == pytest.approx(expected["index_original"])
+        assert first["index_t50"] == pytest.approx(expected["index_t50"])
+        assert first["index_auc"] == pytest.approx(expected["index_auc"])
+        assert first["concentration"] == 2.5
+        assert first["alpha_mode"] == "manual"
+        assert first["revision_id"] is None
+
+        expected_uncorrected = analyze(
+            parse_log(filename_one, raw_one), alpha=1.0, calibrated=False
+        )
+        recreated = uncorrected_indices(base_result)
+        assert recreated["index_t50"] == pytest.approx(
+            expected_uncorrected["index_t50"]
+        )
+        assert recreated["index_auc"] == pytest.approx(
+            expected_uncorrected["index_auc"]
+        )
+
+        saved = save_scenario(company_id, payload)
+        assert saved["id"] is not None
+        assert saved["results"] == preview["results"]
+        set_concentration(source_id, 99)
+        publish_manual(company_id, None, "23003560002", "CH1", 1.25)
+
+        with db_session() as db:
+            loaded = load_scenario(db, company_id, saved["id"])
+            assert loaded == saved
+            assert loaded["results"][0]["concentration"] == 2.5
+            assert db.get(AnalysisRun, run_ids[0]).result == base_result
+            assert db.scalar(select(func.count(Scenario.id))) == 1
+
+
+def test_modes_resolve_exact_channel_calibrations_and_reject_bad_mappings(app):
+    with app.test_request_context("/"):
+        company_id = _create_company("mode-resolution")
+        _batch_id, run_ids = _upload_runs(
+            company_id,
+            [
+                {
+                    "filename": _filename("11111111", "CH1", 0),
+                    "raw": _cardiac_log(),
+                },
+                {
+                    "filename": _filename("11111111", "CH2", 1),
+                    "raw": _cardiac_log(172.0, 194.0),
+                },
+            ],
+        )
+        ch1_old = publish_manual(company_id, None, "11111111", "CH1", 1.05)
+        ch1_latest = publish_manual(company_id, None, "11111111", "CH1", 1.15)
+
+        with db_session() as db:
+            latest = build_scenario(
+                db,
+                company_id,
+                {"mode": "latest", "run_ids": run_ids},
+            )
+        assert latest["name"] == "latest scenario"
+        by_channel = {row["channel"]: row for row in latest["results"]}
+        assert by_channel["CH1"]["alpha"] == 1.15
+        assert by_channel["CH1"]["revision_id"] == ch1_latest
+        assert by_channel["CH1"]["alpha_mode"] == "latest"
+        assert by_channel["CH2"]["alpha"] == 1.0
+        assert by_channel["CH2"]["revision_id"] is None
+        assert by_channel["CH2"]["alpha_mode"] == "unregistered"
+
+        ch2_revision = publish_manual(company_id, None, "11111111", "CH2", 0.95)
+        history_payload = {
+            "name": "historical",
+            "mode": "history",
+            "run_ids": run_ids,
+            "channels": [
+                {"serial": "11111111", "channel": "CH1", "revision_id": ch1_old},
+                {
+                    "serial": "11111111",
+                    "channel": "CH2",
+                    "revision_id": ch2_revision,
+                },
+            ],
+        }
+        per_channel_payload = {
+            "name": "per channel",
+            "mode": "per_channel",
+            "run_ids": run_ids,
+            "channels": [
+                {"serial": "11111111", "channel": "CH1", "alpha": 1.02},
+                {"serial": "11111111", "channel": "CH2", "alpha": 0.98},
+            ],
+        }
+        with db_session() as db:
+            history = build_scenario(db, company_id, history_payload)
+            per_channel = build_scenario(db, company_id, per_channel_payload)
+            unregistered = build_scenario(
+                db,
+                company_id,
+                {"name": "raw", "mode": "unregistered", "run_ids": run_ids},
+            )
+        assert [row["alpha"] for row in history["results"]] == [1.05, 0.95]
+        assert [row["revision_id"] for row in history["results"]] == [
+            ch1_old,
+            ch2_revision,
+        ]
+        assert [row["alpha"] for row in per_channel["results"]] == [1.02, 0.98]
+        assert all(row["alpha_mode"] == "per_channel" for row in per_channel["results"])
+        assert all(row["alpha"] == 1.0 for row in unregistered["results"])
+
+        invalid_payloads = [
+            {**history_payload, "channels": history_payload["channels"][:1]},
+            {
+                **history_payload,
+                "channels": [
+                    history_payload["channels"][0],
+                    history_payload["channels"][0],
+                ],
+            },
+            {
+                **history_payload,
+                "channels": [
+                    history_payload["channels"][0],
+                    {
+                        "serial": "11111111",
+                        "channel": "CH9",
+                        "revision_id": ch2_revision,
+                    },
+                ],
+            },
+            {
+                **history_payload,
+                "channels": [
+                    {
+                        "serial": "11111111",
+                        "channel": "CH1",
+                        "revision_id": ch2_revision,
+                    },
+                    history_payload["channels"][1],
+                ],
+            },
+            {
+                **per_channel_payload,
+                "channels": [
+                    per_channel_payload["channels"][0],
+                    {**per_channel_payload["channels"][1], "alpha": float("inf")},
+                ],
+            },
+        ]
+        for invalid in invalid_payloads:
+            with db_session() as db, pytest.raises(ValueError):
+                build_scenario(db, company_id, invalid)
+        for alpha, message in ((1e308, "corrected T50"), (8e305, "corrected test time")):
+            with db_session() as db, pytest.raises(ValueError, match=message):
+                build_scenario(
+                    db,
+                    company_id,
+                    {
+                        "name": "overflow",
+                        "mode": "manual",
+                        "run_ids": run_ids,
+                        "alpha": alpha,
+                    },
+                )
+
+
+def test_invalid_runs_and_batch_visibility_do_not_leak_saved_results(app):
+    with app.test_request_context("/"):
+        company_id = _create_company("visibility-owner")
+        batch_id, run_ids = _upload_runs(
+            company_id,
+            [
+                {
+                    "filename": _filename("22222222", "CH1", 0),
+                    "raw": _cardiac_log(),
+                }
+            ],
+        )
+        payload = {
+            "name": "protected",
+            "mode": "unregistered",
+            "run_ids": run_ids,
+        }
+        saved = save_scenario(company_id, payload)
+        child_id = reanalyze(run_ids[0], None, alpha_mode="manual", alpha=1.03)
+        with db_session() as db, pytest.raises(ValueError, match="same source"):
+            build_scenario(
+                db,
+                company_id,
+                {**payload, "run_ids": [run_ids[0], child_id]},
+            )
+
+        other_company = _create_company("visibility-other")
+        _other_batch, other_runs = _upload_runs(
+            other_company,
+            [
+                {
+                    "filename": _filename("33333333", "CH1", 2),
+                    "raw": _cardiac_log(),
+                }
+            ],
+        )
+        assert unlock(company_id, "scenario-password-visibility-owner")
+        with db_session() as db, pytest.raises(ValueError, match="does not belong"):
+            build_scenario(db, company_id, {**payload, "run_ids": other_runs})
+        with db_session() as db, pytest.raises(ValueError, match="duplicates"):
+            build_scenario(db, company_id, {**payload, "run_ids": run_ids * 2})
+        with db_session() as db, pytest.raises(ValueError, match="at most 500"):
+            build_scenario(db, company_id, {**payload, "run_ids": list(range(1, 502))})
+
+        set_batch_visibility(batch_id, "hidden")
+        lock()
+        with db_session() as db:
+            with pytest.raises(ValueError, match="not visible"):
+                build_scenario(db, company_id, payload)
+            assert list_scenarios(db, company_id) == []
+            assert load_scenario(db, company_id, saved["id"]) is None
+
+        assert unlock(company_id, "scenario-password-visibility-owner")
+        with db_session() as db:
+            assert build_scenario(db, company_id, payload)["results"]
+            assert [row["id"] for row in list_scenarios(db, company_id)] == [
+                saved["id"]
+            ]
+            assert load_scenario(db, company_id, saved["id"]) == saved
+        set_batch_visibility(batch_id, "deleted")
+        with db_session() as db:
+            with pytest.raises(ValueError, match="not visible"):
+                build_scenario(db, company_id, payload)
+            assert list_scenarios(db, company_id) == []
+            assert load_scenario(db, company_id, saved["id"]) is None
+
+
+def test_failed_and_missing_runs_are_rejected(app):
+    with app.test_request_context("/"):
+        company_id = _create_company("invalid-runs")
+        _batch_id, run_ids = _upload_runs(
+            company_id,
+            [
+                {
+                    "filename": _filename("44444444", "CH1", 0),
+                    "raw": _cardiac_log(),
+                }
+            ],
+        )
+        payload = {"name": "invalid", "mode": "latest", "run_ids": run_ids}
+        with db_session() as db, pytest.raises(ValueError, match="not found"):
+            build_scenario(db, company_id, {**payload, "run_ids": [2**62]})
+        with db_session() as db, pytest.raises(ValueError, match="positive integer"):
+            build_scenario(db, company_id, {**payload, "run_ids": [float("inf")]})
+        with write_session() as db:
+            db.get(AnalysisRun, run_ids[0]).status = "failed"
+        with db_session() as db, pytest.raises(ValueError, match="must have succeeded"):
+            build_scenario(db, company_id, payload)
+
+
+def test_list_filters_visibility_before_applying_newest_fifty_cap(app):
+    with app.test_request_context("/"):
+        company_id = _create_company("scenario-cap")
+        public_batch, public_runs = _upload_runs(
+            company_id,
+            [
+                {
+                    "filename": _filename("55555555", "CH1", 0),
+                    "raw": _cardiac_log(),
+                }
+            ],
+        )
+        hidden_batch, hidden_runs = _upload_runs(
+            company_id,
+            [
+                {
+                    "filename": _filename("66666666", "CH1", 1),
+                    "raw": _cardiac_log(),
+                }
+            ],
+        )
+        with db_session() as db:
+            public_result = build_scenario(
+                db,
+                company_id,
+                {"name": "public", "mode": "unregistered", "run_ids": public_runs},
+            )["results"]
+            hidden_result = build_scenario(
+                db,
+                company_id,
+                {"name": "hidden", "mode": "unregistered", "run_ids": hidden_runs},
+            )["results"]
+        with write_session() as db:
+            for number in range(2):
+                db.add(
+                    Scenario(
+                        company_id=company_id,
+                        name=f"public {number}",
+                        mode="unregistered",
+                        results=public_result,
+                    )
+                )
+            for number in range(50):
+                db.add(
+                    Scenario(
+                        company_id=company_id,
+                        name=f"hidden {number}",
+                        mode="unregistered",
+                        results=hidden_result,
+                    )
+                )
+        set_batch_visibility(hidden_batch, "hidden")
+        lock()
+        with db_session() as db:
+            visible = list_scenarios(db, company_id)
+        assert [scenario["name"] for scenario in visible] == [
+            "public 1",
+            "public 0",
+        ]
+        assert all(
+            result["batch_id"] == public_batch
+            for scenario in visible
+            for result in scenario["results"]
+        )
+
+
+def test_v3_migrates_only_the_scenario_table_and_corrupt_v4_is_not_repaired(app):
+    database_path = app.config["DATA_DIR"] / "indexcal.sqlite3"
+    app.extensions["indexcal_engine"].dispose()
+    with sqlite3.connect(database_path) as connection:
+        connection.execute("DROP TABLE calibration_scenarios")
+        connection.execute("UPDATE indexcal_schema_version SET version = 3")
+
+    upgraded = create_app(
+        {
+            "TESTING": True,
+            "SECRET_KEY": "scenario-test-secret",
+            "DATA_DIR": app.config["DATA_DIR"],
+            "SESSION_COOKIE_SECURE": False,
+        }
+    )
+    with sqlite3.connect(database_path) as connection:
+        assert connection.execute(
+            "SELECT version FROM indexcal_schema_version"
+        ).fetchone() == (4,)
+        assert connection.execute(
+            "SELECT name FROM sqlite_master "
+            "WHERE type = 'table' AND name = 'calibration_scenarios'"
+        ).fetchone() == ("calibration_scenarios",)
+
+    upgraded.extensions["indexcal_engine"].dispose()
+    with sqlite3.connect(database_path) as connection:
+        connection.execute("DROP TABLE calibration_scenarios")
+    with pytest.raises(RuntimeError, match="schema is incomplete"):
+        create_app(
+            {
+                "TESTING": True,
+                "SECRET_KEY": "scenario-test-secret",
+                "DATA_DIR": app.config["DATA_DIR"],
+                "SESSION_COOKIE_SECURE": False,
+            }
+        )

@@ -1,9 +1,11 @@
 import csv
 import hashlib
 import io
+import os
 import re
 import sqlite3
 from datetime import datetime, timedelta
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -13,6 +15,8 @@ from indexcal.models import AnalysisRun, BatchItem, Batch, CalibrationMember, So
 from sqlalchemy import select
 
 from indexcal import create_app
+from indexcal.calc.indices import analyze
+from indexcal.calc.logio import parse_log
 
 
 FILENAME = 'LOG_00000002_CH1_20261208_170000.csv'
@@ -237,7 +241,63 @@ def test_read_session_keeps_consistent_batch_snapshot(app):
         assert reader.scalar(select(Batch.memo).where(Batch.id==bid))=='after'
 
 
-@pytest.mark.parametrize('old_version',[1,2])
+def test_scenario_routes_preview_save_and_visibility(app):
+    owner, reader = app.test_client(), app.test_client()
+    cid = create(owner, 'scenario-company')
+    other = create(reader, 'scenario-reader')
+    bid = post(owner,f'/companies/{cid}/batches').json['batch_id']
+    path=f'/batches/{bid}/items'
+    original = post(owner,path,{'files':(io.BytesIO(make_log()),FILENAME),'alpha_mode_0':'manual','alpha_0':'1.025','concentration_0':'0'}).json['rows'][0]
+    assert original['uncorrected_t50'] == pytest.approx(1)
+    assert original['uncorrected_auc'] == pytest.approx(1)
+    before = owner.get(f'/exports?run_id={original["run_id"]}').data
+    url=f'/companies/{cid}/scenarios'
+    payload={'name':'미보정 확인','mode':'manual','run_ids':[original['run_id']],'alpha':1.0}
+    assert owner.post(url,json=payload).status_code == 400
+    preview=reader.post(url,json=payload,headers={'X-CSRFToken':token(reader)})
+    assert preview.status_code == 200 and preview.json['id'] is None
+    assert preview.json['results'][0]['index_t50'] == pytest.approx(original['uncorrected_t50'])
+    assert reader.post(url,json={**payload,'save':True},headers={'X-CSRFToken':token(reader)}).status_code == 403
+    assert reader.get(url).json['scenarios'] == []
+    saved=owner.post(url,json={**payload,'save':True},headers={'X-CSRFToken':token(owner)})
+    assert saved.status_code == 201
+    scenario_id=saved.json['id']
+    detail=f'{url}/{scenario_id}'
+    assert reader.get(detail).json == saved.json
+    assert reader.get(url).json['scenarios'][0]['id']==scenario_id
+    assert reader.get(f'/companies/{other}/scenarios/{scenario_id}').status_code==404
+    assert owner.get(f'/exports?run_id={original["run_id"]}').data == before
+    assert owner.get(path).json['rows'][0] == original
+    post(owner,f'/batches/{bid}/visibility',{'visibility':'hidden'})
+    assert reader.get(detail).status_code==404 and reader.get(url).json['scenarios']==[]
+    assert owner.get(detail).json==saved.json
+    post(owner,f'/batches/{bid}/visibility',{'visibility':'deleted'})
+    assert owner.get(detail).status_code==404 and owner.get(url).json['scenarios']==[]
+
+
+def test_scenario_actual_samples_match_full_analysis(app):
+    sample_dir = os.getenv('INDEXCAL_SAMPLE_DIR')
+    if not sample_dir:
+        pytest.skip('Set INDEXCAL_SAMPLE_DIR to approved local fixtures')
+    logs = sorted(Path(sample_dir).glob('LOG_*.csv'))
+    assert len(logs)==4
+    client=app.test_client()
+    cid=create(client,'sample-scenarios')
+    bid=post(client,f'/companies/{cid}/batches').json['batch_id']
+    batch=post(client,f'/batches/{bid}/items',{'files':[(io.BytesIO(path.read_bytes()),path.name) for path in logs]}).json
+    ids=[row['run_id'] for row in batch['rows']]
+    url=f'/companies/{cid}/scenarios'
+    for alpha in (1, 1.025, .975):
+        preview=client.post(url,json={'name':f'alpha {alpha}','mode':'manual','alpha':alpha,'run_ids':ids},headers={'X-CSRFToken':token(client)})
+        assert preview.status_code==200
+        for path,row in zip(logs,preview.json['results'],strict=True):
+            expected=analyze(parse_log(path.name,path.read_bytes()),alpha=alpha,calibrated=True)
+            assert row['filename']==path.name
+            for key in ('index_original','index_t50','index_auc'):
+                assert row[key]==pytest.approx(expected[key],rel=1e-12)
+
+
+@pytest.mark.parametrize('old_version',[1,2,3])
 def test_existing_database_upgrades_without_losing_results(app, old_version):
     client = app.test_client()
     cid = create(client, 'migration-company')
@@ -252,27 +312,31 @@ def test_existing_database_upgrades_without_losing_results(app, old_version):
         calibration_source = db.scalar(select(CalibrationMember.source_id))
     app.extensions['indexcal_engine'].dispose()
     with sqlite3.connect(app.config['DATA_DIR'] / 'indexcal.sqlite3') as db:
+        db.execute('DROP TABLE calibration_scenarios')
+        if old_version == 3:
+            db.execute('UPDATE indexcal_schema_version SET version=3')
+        else:
         # Recreate the old tables without v3 columns or their constraints.
-        memo_column = ', memo TEXT NOT NULL DEFAULT \'\'' if old_version == 2 else ''
-        memo_select = ', memo' if old_version == 2 else ''
-        db.execute(f'CREATE TABLE legacy_batches (id INTEGER PRIMARY KEY, company_id INTEGER NOT NULL REFERENCES companies(id), created_at VARCHAR(40) NOT NULL{memo_column})')
-        db.execute(f'INSERT INTO legacy_batches SELECT id, company_id, created_at{memo_select} FROM batches')
-        db.execute('DROP TABLE batches')
-        db.execute('ALTER TABLE legacy_batches RENAME TO batches')
-        db.execute('''CREATE TABLE legacy_sources (id INTEGER PRIMARY KEY, company_id INTEGER NOT NULL REFERENCES companies(id), filename VARCHAR(255) NOT NULL, serial VARCHAR(120) NOT NULL, channel VARCHAR(120) NOT NULL, raw_bytes BLOB NOT NULL, sha256 VARCHAR(64) NOT NULL, observed_start VARCHAR(40), observed_end VARCHAR(40), concentration FLOAT, profile_id INTEGER REFERENCES profiles(id), created_at VARCHAR(40) NOT NULL)''')
-        columns='id,company_id,filename,serial,channel,raw_bytes,sha256,observed_start,observed_end,concentration,profile_id,created_at'
-        db.execute(f'INSERT INTO legacy_sources SELECT {columns} FROM source_logs')
-        db.execute('DROP TABLE source_logs')
-        db.execute('ALTER TABLE legacy_sources RENAME TO source_logs')
-        db.execute('UPDATE indexcal_schema_version SET version=?',(old_version,))
+            memo_column = ', memo TEXT NOT NULL DEFAULT \'\'' if old_version == 2 else ''
+            memo_select = ', memo' if old_version == 2 else ''
+            db.execute(f'CREATE TABLE legacy_batches (id INTEGER PRIMARY KEY, company_id INTEGER NOT NULL REFERENCES companies(id), created_at VARCHAR(40) NOT NULL{memo_column})')
+            db.execute(f'INSERT INTO legacy_batches SELECT id, company_id, created_at{memo_select} FROM batches')
+            db.execute('DROP TABLE batches')
+            db.execute('ALTER TABLE legacy_batches RENAME TO batches')
+            db.execute('''CREATE TABLE legacy_sources (id INTEGER PRIMARY KEY, company_id INTEGER NOT NULL REFERENCES companies(id), filename VARCHAR(255) NOT NULL, serial VARCHAR(120) NOT NULL, channel VARCHAR(120) NOT NULL, raw_bytes BLOB NOT NULL, sha256 VARCHAR(64) NOT NULL, observed_start VARCHAR(40), observed_end VARCHAR(40), concentration FLOAT, profile_id INTEGER REFERENCES profiles(id), created_at VARCHAR(40) NOT NULL)''')
+            columns='id,company_id,filename,serial,channel,raw_bytes,sha256,observed_start,observed_end,concentration,profile_id,created_at'
+            db.execute(f'INSERT INTO legacy_sources SELECT {columns} FROM source_logs')
+            db.execute('DROP TABLE source_logs')
+            db.execute('ALTER TABLE legacy_sources RENAME TO source_logs')
+            db.execute('UPDATE indexcal_schema_version SET version=?',(old_version,))
     upgraded = create_app(dict(DATA_DIR=app.config['DATA_DIR'], SECRET_KEY='test-key', TESTING=True, SESSION_COOKIE_SECURE=False))
     with upgraded.app_context(), db_session() as db:
         assert db.get(Batch,bid).memo == ''
     reader = upgraded.test_client()
     assert reader.get(path).json['rows'] == before
     assert reader.get(before[0]['raw_url']).data == raw
-    assert reader.get(old_attempt['raw_url']).status_code==404
-    assert reader.get(old_attempt['detail_url']).status_code==404
+    assert reader.get(old_attempt['raw_url']).status_code==(200 if old_version == 3 else 404)
+    assert reader.get(old_attempt['detail_url']).status_code==(200 if old_version == 3 else 404)
     assert reader.get(f'/logs/{calibration_source}/download').data == raw
     with sqlite3.connect(app.config['DATA_DIR'] / 'indexcal.sqlite3') as db:
-        assert db.execute('SELECT version FROM indexcal_schema_version').fetchone() == (3,)
+        assert db.execute('SELECT version FROM indexcal_schema_version').fetchone() == (4,)

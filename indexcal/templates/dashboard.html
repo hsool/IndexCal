@@ -1,6 +1,8 @@
 <section id="dashboard"
          class="dashboard"
          data-company-id="{{ company.id }}"
+         data-scenario-url="{{ url_for('web.scenarios', company_id=company.id) }}"
+         data-scenario-writable="{{ 'true' if writable else 'false' }}"
          data-export-url="{{ url_for('web.export_results') }}">
   <input type="hidden" id="dashboard-csrf" value="{{ csrf_token() }}">
   <script type="application/json" id="dashboard-data">{{ dashboard_rows|default([])|tojson }}</script>
@@ -39,6 +41,8 @@
     {% else %}<p class="memo-text">{{ batch.memo or '등록된 메모 없음' if batch else '' }}</p>{% endif %}
   </section>
   {% endif %}
+
+  {% include 'scenario_panel.html' %}
 
   <div class="grid dashboard-grid">
     <section class="panel">
@@ -125,6 +129,7 @@
       <h2>파일별 결과</h2>
       <span class="muted">배치별 묶음</span>
       <div class="result-selection-controls">
+        <button type="button" id="open-scenarios" class="mini secondary">보정 조건 비교</button>
         <label class="result-sort-control" for="result-sort">배치 내 정렬
           <select id="result-sort">
             <option value="original">기존 순서</option>
@@ -167,3 +172,4 @@
 <script src="{{ url_for('static', filename='qc-labels.js') }}" defer></script>
 <script src="{{ url_for('static', filename='dashboard.js') }}" defer></script>
 <script src="{{ url_for('static', filename='dashboard-export.js') }}" defer></script>
+<script src="{{ url_for('static', filename='scenarios.js') }}" defer></script>

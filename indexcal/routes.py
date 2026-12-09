@@ -10,6 +10,7 @@ from .models import Company, SourceLog, Batch, BatchItem, CalibrationRevision, C
 from .auth import create_company, unlock, lock, rotate_password, can_write
 from .services import create_analysis_batch, set_batch_memo, set_batch_visibility, upload_analysis, reanalyze, publish_manual, publish_blank, set_concentration
 from .exports import export, record
+from .scenarios import build_scenario, save_scenario, list_scenarios, load_scenario, uncorrected_indices
 
 bp = Blueprint('web', __name__)
 
@@ -166,9 +167,12 @@ def _summary_columns():
     r, s = AnalysisRun, SourceLog
     return (r.id.label('run_id'), s.id.label('source_id'), s.serial.label('serial'), s.channel.label('channel'), s.observed_start.label('observed_start'),
             case((r.id.is_(None), s.concentration), else_=r.concentration).label('concentration'), r.alpha.label('alpha'), r.created_at.label('created_at'),
-            r.alpha_mode.label('alpha_mode'), r.revision_id.label('revision_id'),
+            r.alpha_mode.label('alpha_mode'), r.revision_id.label('revision_id'), r.version.label('version'),
             r.result['index_original'].as_float().label('index_original'),
             r.result['index_t50'].as_float().label('index_t50'), r.result['index_auc'].as_float().label('index_auc'),
+            r.result['raw_delta_t50'].as_float().label('raw_delta_t50'),
+            r.result['raw_delta_auc'].as_float().label('raw_delta_auc'),
+            r.result['fit_ref']['NormRSF'].as_float().label('ref_norm_rsf'), r.result['fit_ref']['K'].as_float().label('ref_k'),
             r.result['warnings'].label('warnings'), func.coalesce(func.json_array_length(r.repairs), 0).label('repair_count'))
 
 
@@ -176,6 +180,17 @@ def _serialize_rows(db, query):
     rows = []
     for result in db.execute(query).mappings():
         row = dict(result)
+        numeric = {'raw_delta_t50': row.pop('raw_delta_t50'), 'raw_delta_auc': row.pop('raw_delta_auc'),
+                   'fit_ref': {'NormRSF': row.pop('ref_norm_rsf'), 'K': row.pop('ref_k')}}
+        row['uncorrected_t50'] = row['uncorrected_auc'] = None
+        if row['status'] == 'succeeded':
+            try:
+                uncorrected = uncorrected_indices(numeric)
+                row['uncorrected_t50'] = uncorrected['index_t50']
+                row['uncorrected_auc'] = uncorrected['index_auc']
+            except (ValueError, TypeError, KeyError, OverflowError):
+                # Old/incomplete snapshots remain readable; do not invent values.
+                pass
         row['warnings'] = row.get('warnings') or []
         row['measurement_time'] = instrument_time(row['observed_start'])
         row['detail_url'] = url_for('web.run', run_id=row['run_id']) if row['run_id'] else None
@@ -352,6 +367,40 @@ def comparison(company_id):
         channels = db.scalars(select(s.channel).join(Batch, Batch.id == s.batch_id).where(s.company_id == company_id, *_visible_batches(db, company_id)).distinct().order_by(s.channel)).all()
         return render_template('comparison.html', **ctx, active_tab='comparison', dashboard_rows=rows, filter_values=filters,
                                batches=_recent_batches(db, company_id), serials=serials, channels=channels)
+
+
+@bp.route('/companies/<int:company_id>/scenarios', methods=['GET', 'POST'])
+def scenarios(company_id):
+    if request.method == 'POST':
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict) or type(payload.get('save', False)) is not bool:
+            return jsonify(error='비교 조건을 확인하세요.'), 400
+        try:
+            if payload.get('save', False):
+                result = save_scenario(company_id, payload)
+            else:
+                with db_session() as db:
+                    get_or_404(db, Company, company_id)
+                    result = build_scenario(db, company_id, payload)
+        except ValueError as exc:
+            return jsonify(error=str(exc)), 400
+        return jsonify(result), 201 if payload.get('save', False) else 200
+    with db_session() as db:
+        get_or_404(db, Company, company_id)
+        revisions = db.scalars(select(CalibrationRevision).where(CalibrationRevision.company_id == company_id)
+                               .order_by(CalibrationRevision.serial, CalibrationRevision.channel, CalibrationRevision.revision.desc())).all()
+        saved = [{key: scenario[key] for key in ('id', 'name', 'mode', 'created_at')}
+                 for scenario in list_scenarios(db, company_id)]
+        return jsonify(scenarios=saved, revisions=[{key: getattr(revision, key) for key in ('id', 'serial', 'channel', 'revision', 'alpha')} for revision in revisions])
+
+
+@bp.get('/companies/<int:company_id>/scenarios/<int:scenario_id>')
+def scenario(company_id, scenario_id):
+    with db_session() as db:
+        found = load_scenario(db, company_id, scenario_id)
+        if found is None:
+            abort(404)
+        return jsonify(found)
 
 
 @bp.get('/logs/<int:source_id>/download')

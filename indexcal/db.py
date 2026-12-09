@@ -5,13 +5,23 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from flask import Flask, current_app
-from sqlalchemy import CheckConstraint, Column, Integer, String, Table, create_engine, event, inspect, select
+from sqlalchemy import (
+    CheckConstraint,
+    Column,
+    Integer,
+    String,
+    Table,
+    create_engine,
+    event,
+    inspect,
+    select,
+)
 from sqlalchemy.engine import Engine, URL
 from sqlalchemy.orm import Session
 
-from .models import Base, utc_now
+from .models import Base, Scenario, utc_now
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 schema_version = Table(
     "indexcal_schema_version",
@@ -76,8 +86,9 @@ def init_db(app: Flask) -> Engine:
                     )
                 else:
                     missing = expected_tables - tables
-                    if missing:
-                        missing_names = ", ".join(sorted(missing))
+                    unexpected_missing = missing - {Scenario.__tablename__}
+                    if unexpected_missing:
+                        missing_names = ", ".join(sorted(unexpected_missing))
                         raise RuntimeError(
                             f"IndexCal database schema is incomplete; missing: {missing_names}"
                         )
@@ -86,6 +97,14 @@ def init_db(app: Flask) -> Engine:
                             schema_version.c.singleton == 1
                         )
                     ).scalar_one_or_none()
+                    if (
+                        Scenario.__tablename__ in missing
+                        and version not in (1, 2, 3)
+                    ):
+                        raise RuntimeError(
+                            "IndexCal database schema is incomplete; missing: "
+                            f"{Scenario.__tablename__}"
+                        )
                     if version == 1:
                         connection.exec_driver_sql("ALTER TABLE batches ADD COLUMN memo TEXT NOT NULL DEFAULT ''")
                         connection.execute(schema_version.update().where(schema_version.c.singleton == 1).values(version=2, applied_at=utc_now()))
@@ -133,6 +152,15 @@ def init_db(app: Flask) -> Engine:
                             .values(version=3, applied_at=utc_now())
                         )
                         version = 3
+                    if version == 3:
+                        if Scenario.__tablename__ in missing:
+                            Scenario.__table__.create(connection)
+                        connection.execute(
+                            schema_version.update()
+                            .where(schema_version.c.singleton == 1)
+                            .values(version=4, applied_at=utc_now())
+                        )
+                        version = 4
                     if version != SCHEMA_VERSION:
                         raise RuntimeError(
                             "Unsupported IndexCal database schema version "

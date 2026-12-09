@@ -542,6 +542,13 @@
 
   function bindEvents() {
     if (elements.resultRows) elements.resultRows.addEventListener('change', onResultChange);
+    document.getElementById('open-scenarios')?.addEventListener('click', () => {
+      const panel = document.getElementById('scenario-panel');
+      if (panel) {
+        panel.open = true;
+        panel.scrollIntoView({block: 'start'});
+      }
+    });
     if (elements.resultSort) elements.resultSort.addEventListener('change', () => {
       state.resultSort = elements.resultSort.value;
       renderResultRows();

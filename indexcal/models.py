@@ -201,3 +201,16 @@ class AnalysisRun(Base):
     status: Mapped[str] = mapped_column(String(32), nullable=False)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[str] = mapped_column(String(40), nullable=False, default=utc_now)
+
+
+class Scenario(Base):
+    __tablename__ = "calibration_scenarios"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    company_id: Mapped[int] = mapped_column(
+        ForeignKey("companies.id"), nullable=False, index=True
+    )
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    mode: Mapped[str] = mapped_column(String(32), nullable=False)
+    created_at: Mapped[str] = mapped_column(String(40), nullable=False, default=utc_now)
+    results: Mapped[Any] = mapped_column(JSON(none_as_null=True), nullable=False)

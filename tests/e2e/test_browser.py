@@ -224,6 +224,98 @@ def test_browser_upload_and_result_sorting(server):
         browser.close()
 
 
+def test_browser_calibration_scenarios(server):
+    files = [{'name':f'LOG_{i+1:04d}_CH1_20261208_170000.csv', 'mimeType':'text/csv', 'buffer':synthetic_log(170-i*4)} for i in range(3)]
+    with sync_playwright() as p:
+        browser=p.chromium.launch()
+        page=browser.new_page(accept_downloads=True)
+        errors=[]
+        page.on('pageerror',lambda error:errors.append(str(error)))
+        register(page,server,'조건 비교 테스트')
+        page.locator('#log-files').set_input_files(files)
+        for i in range(3):
+            concentration(page,i,i)
+            row=page.locator('#file-options tr').nth(i)
+            row.locator('[data-option=alpha_mode]').select_option('manual')
+            row.locator('[data-option=alpha]').fill('1.025')
+        page.locator('#analysis-submit').click()
+        expect(page.locator('#upload-status')).to_contain_text('성공 3개')
+        batch_url=page.url
+        original=page.request.get(batch_url+'/items').json()['rows']
+        csrf=page.locator('#dashboard-csrf').input_value()
+        for serial,alpha in (('0001','1.02'),('0001','1.03'),('0002','0.99')):
+            result=page.request.post(server+'/companies/1/calibrations',form={'csrf_token':csrf,'kind':'manual','serial':serial,'channel':'CH1','alpha':alpha})
+            assert result.ok
+        page.locator('#open-scenarios').click()
+        expect(page.locator('#scenario-result-rows tr')).to_have_count(3)
+        expect(page.locator('#scenario-bar-chart .plotly')).to_be_visible()
+        expect(page.locator('#scenario-line-chart .plotly')).to_be_visible()
+        expect(page.locator('#scenario-condition-count')).to_have_text('2 / 5')
+        page.locator('#scenario-name').fill('최신값 확인')
+        page.locator('#scenario-preview').click()
+        expect(page.locator('#scenario-condition-count')).to_have_text('3 / 5')
+        expect(page.locator('#scenario-result-rows tr').last).to_contain_text('1 (미등록)')
+        page.get_by_role('button',name='최신값 확인 조건 제거').click()
+        page.locator('#result-rows [data-select]').last.uncheck()
+        page.locator('#scenario-mode').select_option('history')
+        choices=page.locator('#scenario-channel-fields select')
+        expect(choices).to_have_count(2)
+        expect(choices.first.locator('option')).to_have_count(3)
+        choices.first.select_option(index=2)
+        choices.last.select_option(index=1)
+        page.locator('#scenario-name').fill('과거값 확인')
+        page.locator('#scenario-preview').click()
+        expect(page.locator('#scenario-condition-count')).to_have_text('3 / 5')
+        expect(page.locator('#scenario-result-rows')).to_contain_text('1.02 · 보정 #')
+        page.locator('#result-rows [data-select]').last.check()
+        expect(page.locator('#scenario-common-count')).to_contain_text('제외 1개')
+        page.get_by_role('button',name='과거값 확인 조건 제거').click()
+        page.locator('#scenario-mode').select_option('per_channel')
+        for i,value in enumerate(('1.01','1.02','0.98')):
+            page.locator('#scenario-channel-fields input').nth(i).fill(value)
+        page.locator('#scenario-name').fill('채널별 확인')
+        page.locator('#scenario-preview').click()
+        expect(page.locator('#scenario-condition-count')).to_have_text('3 / 5')
+        expect(page.locator('#scenario-result-rows tr').last).to_contain_text('0.98')
+        page.get_by_role('button',name='채널별 확인 조건 제거').click()
+        page.locator('#scenario-mode').select_option('manual')
+        page.locator('#scenario-alpha').fill('1.01')
+        page.locator('#scenario-name').fill('비교용 1.01')
+        page.locator('#scenario-save').click()
+        expect(page.locator('#scenario-condition-count')).to_have_text('3 / 5')
+        expect(page.locator('#scenario-result-head')).to_contain_text('비교용 1.01')
+        assert page.request.get(batch_url+'/items').json()['rows']==original
+        page.locator('#result-rows [data-select]').first.uncheck()
+        expect(page.locator('#scenario-result-rows tr')).to_have_count(2)
+        with page.expect_download() as download:
+            page.locator('#scenario-export-csv').click()
+        with open(download.value.path(),encoding='utf-8-sig',newline='') as stream:
+            rows=list(csv.DictReader(stream))
+            assert len(rows)==6 and all(row['included_in_common_set']=='yes' for row in rows)
+            assert {row['alpha_mode'] for row in rows} >= {'manual','uncorrected'}
+        page.reload()
+        page.locator('#scenario-panel summary').click()
+        expect(page.locator('#scenario-saved option')).to_have_count(2)
+        page.locator('#scenario-saved').select_option(index=1)
+        page.locator('#scenario-load').click()
+        expect(page.locator('#scenario-condition-count')).to_have_text('3 / 5')
+        page.goto(server+'/companies/1/comparison')
+        page.locator('#scenario-panel summary').click()
+        expect(page.locator('#scenario-result-rows tr')).to_have_count(3)
+        expect(page.locator('#scenario-saved option')).to_have_count(2)
+        csrf=page.locator('#dashboard-csrf').input_value()
+        reanalyzed=page.request.post(server+f"/runs/{original[0]['run_id']}/reanalyze",form={'csrf_token':csrf,'alpha_mode':'previous'})
+        assert reanalyzed.ok
+        page.goto(server+'/companies/1/comparison?version=all')
+        page.locator('#scenario-panel summary').click()
+        expect(page.locator('#scenario-message')).to_contain_text('원본마다 비교할 버전을 하나만')
+        expect(page.locator('#scenario-common-count')).to_have_text('공통 0개 · 제외 4개')
+        page.locator('#result-rows tr[data-item-id]').filter(has_text=files[0]['name']).locator('[data-select]').first.uncheck()
+        expect(page.locator('#scenario-common-count')).to_have_text('공통 3개 · 제외 0개')
+        assert not errors,errors
+        browser.close()
+
+
 def test_browser_bulk_64_retry_and_selected_stats(server):
     data=[synthetic_log(170-(i%4)*4+(i//4)%3) for i in range(64)]
     files=[{'name':f'LOG_{i+1:011d}_CH1_20261208_170000.csv','mimeType':'text/csv','buffer': b'invalid CSV' if i in (22,47) else data[i]} for i in range(64)]

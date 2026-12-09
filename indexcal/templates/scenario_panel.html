@@ -1,0 +1,113 @@
+<details id="scenario-panel" class="panel scenario-panel">
+  <summary class="scenario-summary">
+    <span>보정 시나리오 비교</span>
+    <span class="muted">선택한 결과를 바꾸지 않고 α 조건을 비교합니다.</span>
+  </summary>
+  <div class="scenario-body">
+    <div class="scenario-controls">
+      <div class="scenario-saved-controls">
+        <label for="scenario-saved">저장된 조건
+          <select id="scenario-saved">
+            <option value="">저장된 조건 선택</option>
+          </select>
+        </label>
+        <button type="button" id="scenario-load" class="secondary">조건 추가</button>
+      </div>
+      <form id="scenario-form">
+        <div class="scenario-form-grid">
+          <label for="scenario-name">조건 이름 (선택)
+            <input id="scenario-name" name="name" maxlength="120" autocomplete="off">
+          </label>
+          <label for="scenario-mode">보정 방식
+            <select id="scenario-mode" name="mode">
+              <option value="latest">최신 보정</option>
+              <option value="history">이력 지정</option>
+              <option value="manual">공통 수동 α</option>
+              <option value="per_channel">채널별 수동 α</option>
+            </select>
+          </label>
+          <label id="scenario-manual-field" for="scenario-alpha" hidden>공통 α
+            <input id="scenario-alpha" name="alpha" type="number" min="0.000001" step="any" inputmode="decimal">
+          </label>
+        </div>
+        <div id="scenario-channel-fields" class="scenario-channel-fields" hidden></div>
+        <div class="scenario-form-actions">
+          <button type="submit" id="scenario-preview" class="secondary">미리보기 추가</button>
+          <button type="button" id="scenario-save" hidden>저장 후 추가</button>
+          <span id="scenario-request-status" class="muted" role="status" aria-live="polite"></span>
+        </div>
+      </form>
+    </div>
+
+    <div id="scenario-message" class="notice" role="status" aria-live="polite" hidden></div>
+
+    <section class="scenario-conditions" aria-labelledby="scenario-conditions-title">
+      <div class="panel-head">
+        <h3 id="scenario-conditions-title">활성 조건</h3>
+        <span id="scenario-condition-count" class="chip">2 / 5</span>
+      </div>
+      <div id="scenario-condition-list" class="scenario-condition-list"></div>
+    </section>
+
+    <section class="scenario-results" aria-labelledby="scenario-results-title">
+      <div class="panel-head">
+        <h3 id="scenario-results-title">선택 결과별 비교</h3>
+        <span id="scenario-common-count" class="muted"></span>
+        <span class="spacer"></span>
+        <button type="button" id="scenario-export-csv" class="secondary">시나리오 비교 CSV</button>
+      </div>
+      <div class="table-wrap scenario-result-table">
+        <table>
+          <thead id="scenario-result-head"></thead>
+          <tbody id="scenario-result-rows"></tbody>
+        </table>
+      </div>
+      <p class="note">조건에 결과가 없거나 계산값이 유한하지 않으면 사용 불가로 표시하며 다른 값으로 대체하지 않습니다.</p>
+    </section>
+
+    <div class="scenario-analysis-grid">
+      <section class="scenario-chart-panel">
+        <div class="panel-head">
+          <h3>농도별 조건 비교</h3>
+          <div id="scenario-metric-picker" class="metric-picker" aria-label="시나리오 비교 지표">
+            <button type="button" data-scenario-metric="index_original">Norm. RSF</button>
+            <button type="button" data-scenario-metric="index_t50" class="active">ΔT50</button>
+            <button type="button" data-scenario-metric="index_auc">ΔAUC</button>
+          </div>
+        </div>
+        <div id="scenario-bar-chart" class="plot scenario-plot" role="img" aria-label="시나리오 농도별 평균과 표본 표준편차"></div>
+      </section>
+      <section class="scenario-chart-panel">
+        <div class="panel-head"><h3>조건별 선형 회귀</h3></div>
+        <div id="scenario-line-chart" class="plot scenario-plot" role="img" aria-label="시나리오 조건별 선형 회귀"></div>
+      </section>
+    </div>
+
+    <section class="scenario-statistics" aria-labelledby="scenario-statistics-title">
+      <div class="panel-head">
+        <h3 id="scenario-statistics-title">공통 결과 통계</h3>
+        <span class="muted">선택 지표의 평균 · 표본 SD · CV (%)</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>조건</th><th class="num">농도</th><th class="num">n</th><th class="num">평균</th><th class="num">SD</th><th class="num">CV</th></tr></thead>
+          <tbody id="scenario-stats-rows"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="scenario-statistics" aria-labelledby="scenario-summary-title">
+      <div class="panel-head">
+        <h3 id="scenario-summary-title">조건 요약</h3>
+        <span class="muted">농도별 평균 회귀 · 참고용 추정 LOD</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>조건</th><th class="num">공통 n</th><th class="num">R²</th><th class="num">Negative 평균</th><th class="num">추정 LOD</th></tr></thead>
+          <tbody id="scenario-summary-rows"></tbody>
+        </table>
+      </div>
+      <p class="note">추정 LOD는 0 농도 Negative 평균 + 3.3 표본 SD와 양의 회귀 기울기로 계산한 탐색값이며 검증된 검출한계가 아닙니다.</p>
+    </section>
+  </div>
+</details>

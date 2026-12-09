@@ -69,6 +69,15 @@ def main():
             page.locator('#analysis-submit').click()
             expect(page.locator('#upload-status')).to_contain_text('성공 1개')
             expect(page.locator('#bar-chart .plotly')).to_be_visible()
+            page.locator('#open-scenarios').click()
+            page.locator('#scenario-mode').select_option('manual')
+            page.locator('#scenario-alpha').fill('1.025')
+            page.locator('#scenario-name').fill('Docker scenario')
+            page.locator('#scenario-save').click()
+            expect(page.locator('#scenario-condition-count')).to_have_text('3 / 5')
+            catalog = page.request.get(url+'/companies/1/scenarios').json()
+            scenario_path = f"/companies/1/scenarios/{catalog['scenarios'][0]['id']}"
+            scenario_snapshot = page.request.get(url+scenario_path).json()
             page.get_by_role('link', name=sample.name,exact=True).click()
             run_path = page.url.removeprefix(url)
             raw_path = page.get_by_role('link', name='원본 CSV').get_attribute('href')
@@ -80,17 +89,20 @@ def main():
             docker('restart', tag)
             url = wait_ready(tag)
             assert page.request.get(url + export_path).body() == initial
+            assert page.request.get(url + scenario_path).json() == scenario_snapshot
             remove(tag)
             url = start(tag, volume)
             assert page.request.get(url + export_path).body() == initial
+            assert page.request.get(url + scenario_path).json() == scenario_snapshot
             docker('run', '--rm', '--user', '0:0', '-v', f'{volume}:/source:ro', '-v', f'{restored}:/data', '--entrypoint', 'sh', args.image, '-c', 'cp /source/smoke-backup.sqlite3 /data/indexcal.sqlite3 && chown 99:100 /data/indexcal.sqlite3')
             restored_url = start(tag + '-restore', restored)
             assert page.request.get(restored_url + export_path).body() == initial
+            assert page.request.get(restored_url + scenario_path).json() == scenario_snapshot
             assert hashlib.sha256(page.request.get(restored_url + raw_path).body()).hexdigest() == expected_hash
             page.goto(restored_url + run_path)
             expect(page.locator('#raw-plot .plotly')).to_be_visible(timeout=15000)
             browser.close()
-        print('PASS: Docker image, actual LOG upload, chart, raw hash, restart, recreate, online backup and new-volume restore')
+        print('PASS: Docker image, actual LOG upload, chart, raw hash, scenario snapshot, restart, recreate, online backup and new-volume restore')
     finally:
         for name in containers.copy():
             remove(name)
