@@ -1,68 +1,51 @@
 # IndexCal
 
-LOG CSV 기반 계측값 공동 검증 웹 애플리케이션. Python/Flask, SQLite, NumPy/SciPy, Jinja/Plotly.js. 기존 재계산 NormRSF, ΔT50 및 ΔAUC Index, 채널별 α, 원본/정규화 곡선, 농도 비교, CSV/XLSX를 제공한다. FIT는 개발 비교 전용이며 사용자 업로드 대상이 아니다.
+IndexCal은 기존 cTnI 분석기의 **Norm. RSF 차이 기반 Index**에서 나타날 수 있는 저농도 역전 현상을 보완하기 위해, Raw LOG 데이터로부터 ΔT50 및 ΔAUC 기반 Index를 계산하고 비교하는 웹 수치 변환 도구입니다.
 
-## 로컬 실행
+## 1. 기존 Norm. RSF 방식
 
-```bash
-python3 -m venv .venv
-.venv/bin/pip install -r requirements.lock
-.venv/bin/pip install --no-deps -e .
-SECRET_KEY=$(openssl rand -hex 32) COOKIE_SECURE=0 .venv/bin/flask --app 'indexcal:create_app()' run
-```
+TEST와 Ref(Reference) 반응곡선을 각각 4PL 피팅하여 초기 생성물 비율(Norm. RSF)을 구합니다.
 
-위 명령은 로컬 개발용이다. 운영 시에는 고정된 비밀키를 사용한다. 전체 자료 조회와 원본 다운로드는 접속자 모두에게 공개되며 수정은 회사별 패스워드로 제한된다. 식별정보나 공개해서는 안 되는 자료를 업로드하지 않는다. HTTPS 또는 접근이 제한된 신뢰 네트워크에서 사용한다.
+$$N = \frac{RSF}{AR+RSF}$$
 
-## Unraid Docker Manager
+$$Index_{RSF}=1+200(N_{Test}-N_{Ref})$$
 
-별도 Compose 서비스 없이 단일 이미지로 실행한다. Unraid 터미널에서 프로젝트를 준비하고 `docker build -t indexcal:local .`을 실행하거나 동일 태그의 빌드 이미지를 `docker save`/`docker load`로 이전한다. `deploy/unraid/indexcal.xml`을 사용자 템플릿으로 이용하거나 Docker Manager에서 다음 값을 직접 등록한다.
+Norm. RSF는 반응 속도와 반응 시간의 영향을 동시에 받습니다. 따라서 TEST의 반응이 빨라지더라도 반응 속도 상수 $K$가 증가하면 Index가 오히려 감소하는 역전 현상이 발생할 수 있습니다.
 
-| 항목 | 값 |
-|---|---|
-| Repository | `indexcal:local` (호스트에 빌드/로드한 이미지) |
-| Network | bridge |
-| Container port | 8000/TCP |
-| Host port | 8080 (사용 가능한 포트) |
-| Path | `/mnt/user/appdata/indexcal` → `/data` (RW) |
-| `SECRET_KEY` | `openssl rand -hex 32`로 만든 고유 값, 업그레이드 시 유지 |
-| `COOKIE_SECURE` | HTTPS `1`, 신뢰된 LAN HTTP에만 `0` |
-| `TRUSTED_HOSTS` | 필요 시 호스트 이름/IP 목록, 건강검진용 `127.0.0.1` 포함 |
+## 2. ΔT50 기반 Index
 
-이미지는 비루트 UID 99/GID 100으로 실행된다. 새 Appdata 폴더가 이 UID/GID로 쓰기 가능해야 한다. 기존 자료의 권한을 무분별하게 변경하지 않는다. WebUI는 `http://서버:8080/`. 실제 원격 이미지 공개/배포는 별도 작업이다.
+반응곡선의 최대 신호(Peak)까지 데이터를 사용하고, 각 곡선을 초기값과 최대값 기준으로 0–1 정규화합니다. 정규화 신호가 0.5에 도달하는 시간(T50)은 Raw 데이터에서 선형 보간으로 직접 구합니다.
 
-### Docker 명령으로 검증
+기기·채널별 시간 편차는 No-Tip 측정에서 얻은 보정 배율 $\alpha$로 보정합니다.
 
-```bash
-docker volume create indexcal-test-data
-docker run -d --name indexcal-test -p 127.0.0.1:8080:8000 \
-  -e SECRET_KEY="$(openssl rand -hex 32)" -e COOKIE_SECURE=0 \
-  -v indexcal-test-data:/data indexcal:local
-```
+$$\alpha=\frac{T50_{Ref,Blank}}{T50_{Test,Blank}}$$
 
-### 백업 및 복원
+$$\Delta T50_{net}=T50_{Ref}-\alpha T50_{Test}$$
 
-실행 중에도 SQLite backup API를 사용할 수 있다. 기존 백업 파일을 덮어쓰지 않는다.
+양수는 보정된 TEST 반응이 Ref보다 빠르다는 의미입니다. 시간 차이를 주 정량 지표로 사용하여 TEST의 4PL 외삽에 대한 의존도를 줄입니다.
 
-```bash
-docker exec IndexCal python -m indexcal.admin backup /data/backup-20261209.sqlite3
-```
+## 3. ΔAUC 기반 Index
 
-백업 및 비밀키를 제한된 별도 저장소에 복사한다. 복원은 서비스 종료 후 **새 Appdata 폴더/테스트 컨테이너**에서 먼저 검증한다. 백업 파일을 새 폴더의 `indexcal.sqlite3`로 복사하고 권한을 맞춘 후 기동한다. 원본 SHA-256, 보정 이력, 결과 재조회 및 재분석을 확인한다. SQLite는 스키마 버전 1로 초기화되며 예상하지 못한 스키마는 기동 오류로 처리한다. 이후 스키마 변경은 명시적으로 버전 마이그레이션을 추가해야 한다.
+정규화한 TEST 곡선의 시간축에 $\alpha$를 적용하고, Ref 곡선과 공통으로 존재하는 구간에서 각각 면적을 계산합니다. 현재 구현은 공통 시간축의 500개 보간점과 사다리꼴 적분을 사용합니다.
 
-분실한 회사 비밀번호는 운영자만 서버에서 재설정할 수 있다.
+$$\Delta AUC_{net}=AUC_{Test,corrected}-AUC_{Ref}$$
 
-```bash
-docker exec -it IndexCal python -m indexcal.admin reset-password COMPANY_ID
-```
+정규화된 면적 차이의 단위는 초(s)이며, 반응곡선 전체를 활용하므로 T50 부근의 국소 노이즈에 대한 교차검증 지표로 사용할 수 있습니다.
 
-## 검증
+## 4. Index 환산 및 비교
 
-```bash
-.venv/bin/pip install pytest playwright
-.venv/bin/playwright install chromium
-.venv/bin/pytest -q
-INDEXCAL_SAMPLE_DIR=/path/to/local/samples .venv/bin/pytest -q tests/e2e
-.venv/bin/python tools/reference/compare.py /path/to/local/samples --output data/verification.json
-```
+ΔT50과 ΔAUC는 동일한 환산식을 사용합니다. $N_{Ref}$와 $K_{Ref}$는 Ref의 4PL 피팅값이며, $\Delta$는 두 방식에서 각각 산출한 보정 차이입니다.
 
-실측 자료는 저장소에 포함하지 않는다. 비교 스크립트는 제공받은 4 LOG/FIT 쌍과 알려진 UTC 글리치 행을 대상으로 한다. v6와 실제 FIT의 차이는 원인과 값이 포함된 로컬 JSON 보고서에 기록된다. [수치 검증 및 처리 정책](docs/numerics.md) 참고.
+$$Index_{new}=1+200N_{Ref}\left(\exp(K_{Ref}\Delta)-1\right)$$
+
+| 비교 항목 | 기존 Norm. RSF | ΔT50 | ΔAUC |
+|---|---|---|---|
+| 핵심 변수 | 초기 생성물 비율 차이 | 50% 도달 시간 차이 | 정규화 곡선의 면적 차이 |
+| 저농도 역전 | 발생 가능 | 기존 역전 구조 보완 | 기존 역전 구조 보완 |
+| 국소 노이즈 | 피팅 품질에 의존 | T50 부근 노이즈에 민감 | 전체 적분으로 영향 분산 |
+| 기기·채널 편차 | 일부 상쇄 | α 보정 | α 보정 |
+| 주요 용도 | 기존 지표 비교 | 주 정량 지표 | 교차검증 |
+
+새로운 지표는 Peak 도달 여부와 분주 편차에도 영향을 받으므로 기존 지표, 반응곡선 및 품질 정보와 함께 비교합니다. 세 방식 모두 기준선은 Index 1.0입니다.
+
+자세한 내용: [수치 검증 정책](docs/numerics.md) · [설치 및 운영 문서](docs/operations.md)
