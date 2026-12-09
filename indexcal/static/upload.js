@@ -13,6 +13,8 @@
   const reset = document.querySelector('#new-upload');
   const csrf = form.querySelector('input[name=csrf_token]').value;
   const memoForm = document.querySelector('#batch-memo-form');
+  const visibilityForm = document.querySelector('#batch-visibility-form');
+  const visibilityToggle = document.querySelector('#batch-visibility-toggle');
   const newMemo = document.querySelector('#new-batch-memo');
   const savedMemo = document.querySelector('#saved-memo');
   const memoStatus = document.querySelector('#memo-status');
@@ -64,6 +66,7 @@
     newMemo.disabled = busy || activeBatchId !== null;
     savedMemo.readOnly = busy || savingMemo;
     memoForm.querySelector('button').disabled = busy || savingMemo;
+    visibilityForm.querySelectorAll('button').forEach(button => {button.disabled = busy || savingMemo || !displayedBatchId;});
     const hasRetry = queue.some(retryable) || (queue.length===0&&displayedBatchId&&window.IndexCalDashboard.rows().some(r=>['failed','interrupted'].includes(r.status)));
     retry.hidden = !hasRetry;
     retry.disabled = busy || uncertain || !hasRetry;
@@ -144,6 +147,9 @@
     const historySelect=document.querySelector('#batch-history');if(historySelect&&url){let option=[...historySelect.options].find(o=>o.value===String(bid));if(!option){option=document.createElement('option');option.value=String(bid);option.dataset.url=url;option.textContent=`배치 #${bid} · ${displayTime}`;historySelect.prepend(option);}historySelect.value=String(bid);}
     savedMemo.value=memo;
     memoForm.action=memoForm.dataset.urlTemplate.replace(/\/0\//,`/${bid}/`);
+    visibilityForm.action=visibilityForm.dataset.urlTemplate.replace(/\/0\//,`/${bid}/`);
+    visibilityToggle.value='hidden';visibilityToggle.textContent='배치 숨기기';
+    const visibilityStatus=document.querySelector('#batch-visibility-status');visibilityStatus.textContent='공개';visibilityStatus.classList.remove('warn');
     memoStatus.textContent='';
     document.querySelector('#batch-memo-panel').hidden=false;
     document.querySelectorAll('[data-batch-export]').forEach(link=>{const href=new URL(link.getAttribute('href'),location.href);href.searchParams.delete('company_id');href.searchParams.set('batch_id',bid);link.href=href.toString();link.hidden=false;});
@@ -205,6 +211,10 @@
       savedMemo.value=result.memo;memoStatus.textContent='저장되었습니다.';
     }catch(error){memoStatus.textContent=error.message;}
     finally{savingMemo=false;refresh();}
+  });
+  visibilityForm.addEventListener('submit',event=>{
+    if(busy||savingMemo||!displayedBatchId){event.preventDefault();return;}
+    if(event.submitter?.value==='deleted'&&!window.confirm('이 배치를 작업 이력에서 삭제할까요? 모든 조회 및 내보내기에서 제거되며 웹에서는 되돌릴 수 없습니다. 원본은 관리자 백업용으로 보존됩니다.'))event.preventDefault();
   });
   reset?.addEventListener('click',()=>{if(busy)return;queue.length=0;table.replaceChildren();activeBatchId=null;newMemo.value='';uncertain=false;setStatus('새 분석 작업 · LOG 파일을 추가하세요.');refresh();});
   refresh();

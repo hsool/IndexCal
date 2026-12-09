@@ -8,8 +8,8 @@ from datetime import datetime, timedelta
 import numpy as np
 import pytest
 from openpyxl import load_workbook
-from indexcal.db import db_session
-from indexcal.models import AnalysisRun, BatchItem, Batch
+from indexcal.db import db_session, write_session
+from indexcal.models import AnalysisRun, BatchItem, Batch, CalibrationMember, SourceLog
 from sqlalchemy import select
 
 from indexcal import create_app
@@ -154,28 +154,125 @@ def test_batch_memo_and_timezone_display(app):
     assert post(b, url+'/memo', {'memo':'no'}).status_code == 403
     assert a.post(url+'/memo', data={'memo':'csrf'}).status_code == 400
     assert post(a, url+'/memo', {'memo':'x'*4001}).status_code == 400
-    assert post(a, url+'/memo', {'memo':'changed'}).json['memo'] == 'changed'
+    memo = 'changed\n2차 실험 메모'
+    assert post(a, url+'/memo', {'memo':memo}).json['memo'] == memo
     assert b'changed' in b.get(url).data
     result = post(a, url+'/items', {'files':(io.BytesIO(make_log()), FILENAME)})
     assert result.json['rows'][0]['measurement_time'] == '2026-12-08 17:00'
+    for fmt in ('csv','xlsx'):
+        response=b.get(f'/exports?batch_id={bid}&format={fmt}')
+        if fmt=='csv':
+            row=next(csv.DictReader(io.StringIO(response.data.decode('utf-8-sig'))))
+            assert row['batch_id']==str(bid)
+        else:
+            wb=load_workbook(io.BytesIO(response.data),read_only=True)
+            columns,values=list(wb['Results'].values)
+            row=dict(zip(columns,values));wb.close()
+            assert row['batch_id']==bid
+        assert row['batch_memo']==memo
+    assert post(a,url+'/memo',{'memo':'=1+1'}).status_code==200
+    response=b.get(f'/exports?batch_id={bid}&format=xlsx')
+    wb=load_workbook(io.BytesIO(response.data),read_only=True)
+    header,values=list(wb['Results'].rows)
+    cell=values[[item.value for item in header].index('batch_memo')]
+    assert cell.data_type=='s' and cell.value=="'=1+1"
+    wb.close()
 
 
-def test_existing_v1_database_upgrades_without_losing_results(app):
+def test_hidden_and_deleted_batches_are_excluded_from_every_read(app):
+    owner, reader = app.test_client(), app.test_client()
+    cid = create(owner, 'visibility-company')
+    create(reader, 'other-visibility-company')
+    public = post(owner,f'/companies/{cid}/batches',{'memo':'public memo'}).json['batch_id']
+    hidden = post(owner,f'/companies/{cid}/batches',{'memo':'hidden memo'}).json['batch_id']
+    path = f'/batches/{hidden}'
+    public_row = post(owner,f'/batches/{public}/items',{'files':(io.BytesIO(make_log()),FILENAME)}).json['rows'][0]
+    hidden_filename = 'LOG_9999_CH8_20261208_170000.csv'
+    hidden_row = post(owner,path+'/items',{'files':(io.BytesIO(make_log()),hidden_filename)}).json['rows'][0]
+    # A retry retains the original failed source and run under the same batch.
+    failed = post(owner,path+'/items',{'files':(io.BytesIO(b'invalid'),hidden_filename)}).json['rows'][-1]
+    assert failed['status']=='failed'
+    post(owner,path+'/items',{'files':(io.BytesIO(make_log()),hidden_filename),'retry_item_id_0':str(failed['item_id'])})
+    reanalysis=post(owner,f"/runs/{hidden_row['run_id']}/reanalyze",{'alpha_mode':'previous'})
+    assert reanalysis.status_code==302
+    private_urls=[path,path+'/items',hidden_row['detail_url'],hidden_row['raw_url'],failed['detail_url'],failed['raw_url'],reanalysis.location,
+                  f'/exports?batch_id={hidden}',f"/exports?run_id={hidden_row['run_id']}"]
+    assert all(reader.get(url).status_code==200 for url in private_urls)
+    assert post(reader,path+'/visibility',{'visibility':'hidden'}).status_code==403
+    assert owner.post(path+'/visibility',data={'visibility':'hidden'}).status_code==400
+    assert post(owner,path+'/visibility',{'visibility':'hidden'}).status_code==302
+    assert all(reader.get(url).status_code==404 for url in private_urls)
+    assert all(owner.get(url).status_code==200 for url in private_urls)
+    assert reader.get(public_row['raw_url']).status_code==200
+    assert hidden_filename.encode() not in reader.get(f'/companies/{cid}/comparison?version=all').data
+    assert b'hidden memo' not in reader.get(f'/companies/{cid}/analysis').data
+    assert b'hidden memo' not in reader.get(f'/exports?company_id={cid}').data
+    assert b'hidden memo' in owner.get(f'/exports?company_id={cid}').data
+    assert post(reader,'/exports',{'company_id':str(cid),'run_ids':[str(hidden_row['run_id'])]}).status_code==404
+    assert post(reader,'/exports',{'company_id':str(cid),'item_ids':[str(hidden_row['item_id'])]}).status_code==404
+    assert post(owner,path+'/visibility',{'visibility':'public'}).status_code==302
+    assert reader.get(hidden_row['raw_url']).status_code==200
+    assert post(owner,path+'/visibility',{'visibility':'deleted'}).status_code==302
+    assert all(owner.get(url).status_code==404 for url in private_urls)
+    assert b'hidden memo' not in owner.get(f'/exports?company_id={cid}').data
+    assert post(owner,path+'/memo',{'memo':'no'}).status_code==404
+    with app.app_context(), db_session() as db:
+        assert db.get(Batch,hidden).visibility=='deleted'
+        assert db.get(SourceLog,hidden_row['source_id']).raw_bytes==make_log()
+
+
+def test_read_session_keeps_consistent_batch_snapshot(app):
+    client=app.test_client()
+    cid=create(client,'snapshot-company')
+    bid=post(client,f'/companies/{cid}/batches',{'memo':'before'}).json['batch_id']
+    with app.app_context(), db_session() as reader:
+        assert reader.scalar(select(Batch.visibility).where(Batch.id==bid))=='public'
+        with write_session() as writer:
+            batch=writer.get(Batch,bid)
+            batch.visibility='hidden'
+            batch.memo='after'
+        assert reader.scalar(select(Batch.memo).where(Batch.id==bid))=='before'
+    with app.app_context(), db_session() as reader:
+        assert reader.scalar(select(Batch.visibility).where(Batch.id==bid))=='hidden'
+        assert reader.scalar(select(Batch.memo).where(Batch.id==bid))=='after'
+
+
+@pytest.mark.parametrize('old_version',[1,2])
+def test_existing_database_upgrades_without_losing_results(app, old_version):
     client = app.test_client()
     cid = create(client, 'migration-company')
     bid = post(client, f'/companies/{cid}/batches').json['batch_id']
     path = f'/batches/{bid}/items'
     raw = make_log()
-    before = post(client,path,{'files':(io.BytesIO(raw),FILENAME)}).json['rows']
+    post(client,path,{'files':(io.BytesIO(raw),FILENAME)})
+    old_attempt = post(client,path,{'files':(io.BytesIO(b'invalid'),FILENAME)}).json['rows'][-1]
+    before = post(client,path,{'files':(io.BytesIO(raw),FILENAME),'retry_item_id_0':str(old_attempt['item_id'])}).json['rows']
+    assert post(client,f'/companies/{cid}/calibrations',{'kind':'blank','files':(io.BytesIO(raw),FILENAME)}).status_code==302
+    with app.app_context(), db_session() as db:
+        calibration_source = db.scalar(select(CalibrationMember.source_id))
     app.extensions['indexcal_engine'].dispose()
     with sqlite3.connect(app.config['DATA_DIR'] / 'indexcal.sqlite3') as db:
-        db.execute('ALTER TABLE batches DROP COLUMN memo')
-        db.execute('UPDATE indexcal_schema_version SET version=1')
+        # Recreate the old tables without v3 columns or their constraints.
+        memo_column = ', memo TEXT NOT NULL DEFAULT \'\'' if old_version == 2 else ''
+        memo_select = ', memo' if old_version == 2 else ''
+        db.execute(f'CREATE TABLE legacy_batches (id INTEGER PRIMARY KEY, company_id INTEGER NOT NULL REFERENCES companies(id), created_at VARCHAR(40) NOT NULL{memo_column})')
+        db.execute(f'INSERT INTO legacy_batches SELECT id, company_id, created_at{memo_select} FROM batches')
+        db.execute('DROP TABLE batches')
+        db.execute('ALTER TABLE legacy_batches RENAME TO batches')
+        db.execute('''CREATE TABLE legacy_sources (id INTEGER PRIMARY KEY, company_id INTEGER NOT NULL REFERENCES companies(id), filename VARCHAR(255) NOT NULL, serial VARCHAR(120) NOT NULL, channel VARCHAR(120) NOT NULL, raw_bytes BLOB NOT NULL, sha256 VARCHAR(64) NOT NULL, observed_start VARCHAR(40), observed_end VARCHAR(40), concentration FLOAT, profile_id INTEGER REFERENCES profiles(id), created_at VARCHAR(40) NOT NULL)''')
+        columns='id,company_id,filename,serial,channel,raw_bytes,sha256,observed_start,observed_end,concentration,profile_id,created_at'
+        db.execute(f'INSERT INTO legacy_sources SELECT {columns} FROM source_logs')
+        db.execute('DROP TABLE source_logs')
+        db.execute('ALTER TABLE legacy_sources RENAME TO source_logs')
+        db.execute('UPDATE indexcal_schema_version SET version=?',(old_version,))
     upgraded = create_app(dict(DATA_DIR=app.config['DATA_DIR'], SECRET_KEY='test-key', TESTING=True, SESSION_COOKIE_SECURE=False))
     with upgraded.app_context(), db_session() as db:
         assert db.get(Batch,bid).memo == ''
     reader = upgraded.test_client()
     assert reader.get(path).json['rows'] == before
     assert reader.get(before[0]['raw_url']).data == raw
+    assert reader.get(old_attempt['raw_url']).status_code==404
+    assert reader.get(old_attempt['detail_url']).status_code==404
+    assert reader.get(f'/logs/{calibration_source}/download').data == raw
     with sqlite3.connect(app.config['DATA_DIR'] / 'indexcal.sqlite3') as db:
-        assert db.execute('SELECT version FROM indexcal_schema_version').fetchone() == (2,)
+        assert db.execute('SELECT version FROM indexcal_schema_version').fetchone() == (3,)

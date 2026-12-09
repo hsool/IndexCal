@@ -6,15 +6,15 @@ from openpyxl import Workbook
 
 METRICS = ('index_original', 'index_t50', 'index_auc', 't50_test', 't50_ref', 'raw_delta_t50', 'net_delta_t50', 'raw_delta_auc', 'net_delta_auc', 'k_diff_percent', 'min_r2', 'peak_test', 'peak_ref')
 FIT = ('Bottom', 'AR', 'RSF', 'K', 'NormRSF', 'R2')
-COLUMNS = ('company', 'profile', 'source_id', 'run_id', 'parent_id', 'filename', 'sha256', 'serial', 'channel', 'observed_start', 'observed_end', 'concentration_pg_ml', 'alpha', 'alpha_mode', 'calibration_revision_id', 'calculation_version', 'status', 'error', 'timestamp_repair_count', 'timestamp_repairs', 'quality_flags', *METRICS, *(f'{well}_{k}' for well in ('test', 'ref') for k in FIT))
+COLUMNS = ('company', 'batch_id', 'batch_memo', 'profile', 'source_id', 'run_id', 'parent_id', 'filename', 'sha256', 'serial', 'channel', 'observed_start', 'observed_end', 'concentration_pg_ml', 'alpha', 'alpha_mode', 'calibration_revision_id', 'calculation_version', 'status', 'error', 'timestamp_repair_count', 'timestamp_repairs', 'quality_flags', *METRICS, *(f'{well}_{k}' for well in ('test', 'ref') for k in FIT))
 REPAIR_COLUMNS = ('run_id', 'source_id', 'filename', 'row', 'original', 'corrected', 'offset_seconds', 'reason')
 EXCEL_MAX_ROWS = 1_048_576
 
 
-def record(run, source, company, item=None):
+def record(run, source, company, item=None, *, batch=None):
     result = run.result or {} if run else {}
     repairs = run.repairs or [] if run else []
-    row = dict(company=company.name, profile=run.profile_name if run else None,
+    row = dict(company=company.name, batch_id=batch.id if batch else None, batch_memo=batch.memo if batch else None, profile=run.profile_name if run else None,
                source_id=source.id if source else None, run_id=run.id if run else None,
                parent_id=run.parent_id if run else None, filename=source.filename if source else item.filename,
                sha256=source.sha256 if source else None, serial=source.serial if source else None,
@@ -41,6 +41,14 @@ def safe_text(value):
     return value
 
 
+def excel_memo(value):
+    if not isinstance(value, str):
+        return value
+    # Historical memos may contain characters XML cannot represent. Preserve
+    # their visible escape notation rather than failing the entire export.
+    return ''.join(f'\\u{ord(c):04x}' if (ord(c) < 32 and c not in '\t\n\r') or ord(c) in (0xfffe, 0xffff) or 0xd800 <= ord(c) <= 0xdfff else c for c in value)
+
+
 def export(rows, format):
     if format == 'csv':
         target = io.StringIO(newline='')
@@ -64,7 +72,7 @@ def export(rows, format):
                 ws = wb.create_sheet(f'Results {result_page}')
                 ws.append(COLUMNS)
                 result_count = 1
-            summary = dict(row, timestamp_repairs='See Timestamp Repairs worksheets' if repairs else '')
+            summary = dict(row, timestamp_repairs='See Timestamp Repairs worksheets' if repairs else '', batch_memo=excel_memo(row.get('batch_memo')))
             ws.append([safe_text(summary.get(key)) for key in COLUMNS])
             result_count += 1
             for repair in repairs:

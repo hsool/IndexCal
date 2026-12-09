@@ -8,7 +8,7 @@ from sqlalchemy import case, func, select
 from .db import db_session
 from .models import Company, SourceLog, Batch, BatchItem, CalibrationRevision, CalibrationMember, AnalysisRun
 from .auth import create_company, unlock, lock, rotate_password, can_write
-from .services import create_analysis_batch, set_batch_memo, upload_analysis, reanalyze, publish_manual, publish_blank, set_concentration
+from .services import create_analysis_batch, set_batch_memo, set_batch_visibility, upload_analysis, reanalyze, publish_manual, publish_blank, set_concentration
 from .exports import export, record
 
 bp = Blueprint('web', __name__)
@@ -54,6 +54,36 @@ def _check_write(company_id):
     with db_session() as db:
         if not can_write(db, company_id):
             abort(403)
+
+
+def _visible_batches(db, company_id):
+    states = ('public', 'hidden') if can_write(db, company_id) else ('public',)
+    return (Batch.company_id == company_id, Batch.visibility.in_(states))
+
+
+def _read_batch(db, batch_id):
+    batch = get_or_404(db, Batch, batch_id)
+    if batch.visibility != 'public' and (batch.visibility != 'hidden' or not can_write(db, batch.company_id)):
+        abort(404)
+    return batch
+
+
+def _read_source_batch(db, source):
+    # Older superseded retry sources without a recoverable batch relation
+    # must not be exposed as unconditionally public results.
+    if source.batch_id is None:
+        abort(404)
+    batch = _read_batch(db, source.batch_id)
+    if batch.company_id != source.company_id:
+        abort(404)
+    return batch
+
+
+@bp.after_request
+def prevent_result_caching(response):
+    if request.endpoint != 'web.plotly_js':
+        response.headers['Cache-Control'] = 'no-store'
+    return response
 
 
 def _uploads(with_options=True):
@@ -129,7 +159,7 @@ def company_password(company_id):
 
 
 def _recent_batches(db, company_id):
-    return db.scalars(select(Batch).where(Batch.company_id == company_id).order_by(Batch.id.desc())).all()
+    return db.scalars(select(Batch).where(*_visible_batches(db, company_id)).order_by(Batch.id.desc())).all()
 
 
 def _summary_columns():
@@ -156,8 +186,8 @@ def _serialize_rows(db, query):
 
 def _batch_rows(db, batch_id):
     item, r, s = BatchItem, AnalysisRun, SourceLog
-    stmt = (select(item.id.label('item_id'), item.batch_id, item.filename, item.status, item.error, *_summary_columns())
-            .select_from(item).outerjoin(r, r.id == item.run_id).outerjoin(s, s.id == item.source_id)
+    stmt = (select(item.id.label('item_id'), item.batch_id, Batch.visibility.label('batch_visibility'), item.filename, item.status, item.error, *_summary_columns())
+            .select_from(item).join(Batch, Batch.id == item.batch_id).outerjoin(r, r.id == item.run_id).outerjoin(s, s.id == item.source_id)
             .where(item.batch_id == batch_id).order_by(item.id))
     return _serialize_rows(db, stmt)
 
@@ -177,7 +207,7 @@ def analysis(company_id):
         return redirect(url_for('web.batch', batch_id=bid))
     with db_session() as db:
         get_or_404(db, Company, company_id)
-        latest = db.scalar(select(Batch).where(Batch.company_id == company_id).order_by(Batch.id.desc()).limit(1))
+        latest = db.scalar(select(Batch).where(*_visible_batches(db, company_id)).order_by(Batch.id.desc()).limit(1))
         return _analysis_view(db, company_id, latest)
 
 
@@ -196,7 +226,7 @@ def create_batch(company_id):
 @bp.post('/batches/<int:batch_id>/memo')
 def batch_memo(batch_id):
     with db_session() as db:
-        get_or_404(db, Batch, batch_id)
+        _read_batch(db, batch_id)
     try:
         memo = request.form.get('memo', '')
         set_batch_memo(batch_id, memo)
@@ -205,10 +235,24 @@ def batch_memo(batch_id):
     return jsonify(batch_id=batch_id, memo=memo)
 
 
+@bp.post('/batches/<int:batch_id>/visibility')
+def batch_visibility(batch_id):
+    with db_session() as db:
+        company_id = _read_batch(db, batch_id).company_id
+    visibility = request.form.get('visibility', '')
+    try:
+        set_batch_visibility(batch_id, visibility)
+    except ValueError as exc:
+        flash(str(exc), 'error')
+        return redirect(url_for('web.batch', batch_id=batch_id))
+    flash({'public':'배치를 공개했습니다.', 'hidden':'배치를 숨겼습니다.', 'deleted':'배치를 작업 이력에서 삭제했습니다.'}[visibility])
+    return redirect(url_for('web.analysis', company_id=company_id) if visibility == 'deleted' else url_for('web.batch', batch_id=batch_id))
+
+
 @bp.route('/batches/<int:batch_id>/items', methods=['GET', 'POST'])
 def batch_items(batch_id):
     with db_session() as db:
-        cid = get_or_404(db, Batch, batch_id).company_id
+        cid = _read_batch(db, batch_id).company_id
     item_ids = []
     if request.method == 'POST':
         _check_write(cid)
@@ -217,6 +261,7 @@ def batch_items(batch_id):
         except ValueError as exc:
             return jsonify(error=str(exc)), 400
     with db_session() as db:
+        _read_batch(db, batch_id)
         rows = _batch_rows(db, batch_id)
     return jsonify(batch_id=batch_id, item_ids=item_ids, rows=rows)
 
@@ -224,7 +269,7 @@ def batch_items(batch_id):
 @bp.get('/batches/<int:batch_id>')
 def batch(batch_id):
     with db_session() as db:
-        b = get_or_404(db, Batch, batch_id)
+        b = _read_batch(db, batch_id)
         return _analysis_view(db, b.company_id, b)
 
 
@@ -233,6 +278,7 @@ def run(run_id):
     with db_session() as db:
         item = get_or_404(db, AnalysisRun, run_id)
         source = get_or_404(db, SourceLog, item.source_id)
+        _read_source_batch(db, source)
         ctx = _company_context(db, item.company_id)
         revisions = db.scalars(select(CalibrationRevision).where(CalibrationRevision.company_id == item.company_id, CalibrationRevision.serial == source.serial, CalibrationRevision.channel == source.channel).order_by(CalibrationRevision.id.desc())).all()
         history = db.scalars(select(AnalysisRun).where(AnalysisRun.source_id == source.id).order_by(AnalysisRun.id.desc())).all()
@@ -241,6 +287,9 @@ def run(run_id):
 
 @bp.post('/runs/<int:run_id>/reanalyze')
 def run_reanalyze(run_id):
+    with db_session() as db:
+        previous = get_or_404(db, AnalysisRun, run_id)
+        _read_source_batch(db, get_or_404(db, SourceLog, previous.source_id))
     rid = reanalyze(run_id, None, alpha_mode=request.form.get('alpha_mode', 'latest'),
                     revision_id=_int(request.form.get('revision_id')), alpha=request.form.get('alpha') or None)
     return redirect(url_for('web.run', run_id=rid))
@@ -248,6 +297,8 @@ def run_reanalyze(run_id):
 
 @bp.post('/logs/<int:source_id>/concentration')
 def concentration(source_id):
+    with db_session() as db:
+        _read_source_batch(db, get_or_404(db, SourceLog, source_id))
     set_concentration(source_id, request.form.get('concentration') or None)
     rid = _int(request.form.get('run_id'))
     return redirect(url_for('web.run', run_id=rid) if rid else url_for('web.home'))
@@ -274,12 +325,14 @@ def comparison(company_id):
     with db_session() as db:
         ctx = _company_context(db, company_id)
         r, s = AnalysisRun, SourceLog
-        batch_key = select(BatchItem.batch_id).where(BatchItem.source_id == s.id).limit(1).correlate(s).scalar_subquery()
+        batch_key = s.batch_id
         filters = {k:request.args.get(k, '') for k in ('batch_id','serial','channel','period','version')}
         filters['version'] = filters['version'] or 'latest'
         if filters['version'] not in ('latest','all') or filters['period'] not in ('','all','7','30','90'):
             abort(400)
-        stmt = select(batch_key.label('batch_id'), s.filename, r.status, r.error, *_summary_columns()).select_from(r).join(s, s.id == r.source_id).where(r.company_id == company_id)
+        stmt = (select(batch_key.label('batch_id'), Batch.visibility.label('batch_visibility'), s.filename, r.status, r.error, *_summary_columns())
+                .select_from(r).join(s, s.id == r.source_id).join(Batch, Batch.id == s.batch_id)
+                .where(r.company_id == company_id, s.company_id == company_id, *_visible_batches(db, company_id)))
         if filters['version'] == 'latest':
             latest = select(func.max(r.id)).where(r.company_id == company_id).group_by(r.source_id)
             stmt = stmt.where(r.id.in_(latest), r.status == 'succeeded')
@@ -295,8 +348,8 @@ def comparison(company_id):
         rows = _serialize_rows(db, stmt.order_by(r.id.desc()))
         for row in rows:
             row['item_id'] = None
-        serials = db.scalars(select(s.serial).where(s.company_id == company_id).distinct().order_by(s.serial)).all()
-        channels = db.scalars(select(s.channel).where(s.company_id == company_id).distinct().order_by(s.channel)).all()
+        serials = db.scalars(select(s.serial).join(Batch, Batch.id == s.batch_id).where(s.company_id == company_id, *_visible_batches(db, company_id)).distinct().order_by(s.serial)).all()
+        channels = db.scalars(select(s.channel).join(Batch, Batch.id == s.batch_id).where(s.company_id == company_id, *_visible_batches(db, company_id)).distinct().order_by(s.channel)).all()
         return render_template('comparison.html', **ctx, active_tab='comparison', dashboard_rows=rows, filter_values=filters,
                                batches=_recent_batches(db, company_id), serials=serials, channels=channels)
 
@@ -305,6 +358,10 @@ def comparison(company_id):
 def raw_download(source_id):
     with db_session() as db:
         source = get_or_404(db, SourceLog, source_id)
+        if source.batch_id is not None:
+            _read_source_batch(db, source)
+        elif db.scalar(select(CalibrationMember.id).join(CalibrationRevision, CalibrationRevision.id == CalibrationMember.revision_id).where(CalibrationMember.source_id == source.id, CalibrationRevision.company_id == source.company_id).limit(1)) is None:
+            abort(404)
         return send_file(BytesIO(source.raw_bytes), download_name=source.filename, as_attachment=True, mimetype='text/csv')
 
 
@@ -325,13 +382,16 @@ def _export_pairs(db, args):
         abort(400)
     key, ident = selectors[0]
     if key == 'batch_id':
-        b = get_or_404(db, Batch, ident)
+        b = _read_batch(db, ident)
         items = db.scalars(select(BatchItem).where(BatchItem.batch_id == ident).order_by(BatchItem.id)).all()
         return b.company_id, [(db.get(AnalysisRun, i.run_id) if i.run_id else None, i) for i in items], f'{key}-{ident}'
     if key == 'run_id':
         run = get_or_404(db, AnalysisRun, ident)
+        _read_source_batch(db, get_or_404(db, SourceLog, run.source_id))
         return run.company_id, [(run, None)], f'{key}-{ident}'
-    return ident, [(r, None) for r in db.scalars(select(AnalysisRun).where(AnalysisRun.company_id == ident).order_by(AnalysisRun.id)).all()], f'{key}-{ident}'
+    runs = db.scalars(select(AnalysisRun).join(SourceLog, SourceLog.id == AnalysisRun.source_id).join(Batch, Batch.id == SourceLog.batch_id)
+                      .where(AnalysisRun.company_id == ident, SourceLog.company_id == ident, *_visible_batches(db, ident)).order_by(AnalysisRun.id)).all()
+    return ident, [(r, None) for r in runs], f'{key}-{ident}'
 
 
 def _selected_export_pairs(db, args):
@@ -346,13 +406,14 @@ def _selected_export_pairs(db, args):
     pairs = []
     for ident in item_ids:
         item = get_or_404(db, BatchItem, ident)
-        if get_or_404(db, Batch, item.batch_id).company_id != cid:
+        if _read_batch(db, item.batch_id).company_id != cid:
             abort(400)
         pairs.append((db.get(AnalysisRun, item.run_id) if item.run_id else None, item))
     for ident in run_ids:
         run = get_or_404(db, AnalysisRun, ident)
         if run.company_id != cid:
             abort(400)
+        _read_source_batch(db, get_or_404(db, SourceLog, run.source_id))
         pairs.append((run, None))
     return cid, pairs, f'selected-{cid}'
 
@@ -370,6 +431,7 @@ def export_results():
         for run, item in pairs:
             source_id = run.source_id if run else item.source_id
             source = db.get(SourceLog, source_id) if source_id else None
-            rows.append(record(run, source, company, item))
+            batch = _read_batch(db, item.batch_id) if item else _read_source_batch(db, source)
+            rows.append(record(run, source, company, item, batch=batch))
         payload, mime = export(rows, fmt)
         return send_file(BytesIO(payload), mimetype=mime, as_attachment=True, download_name=f'indexcal-{label}.{fmt}')

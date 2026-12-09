@@ -75,6 +75,13 @@ def test_browser_actual_samples(server):
         expect(page.locator('#memo-status')).to_have_text('저장되었습니다.')
         page.reload()
         expect(page.locator('#saved-memo')).to_have_value('추가 메모')
+        assert page.locator('#batch-memo-panel').evaluate('el=>el.previousElementSibling.classList.contains("results-toolbar")')
+        page.get_by_role('button',name='배치 숨기기').click()
+        expect(page.locator('#batch-visibility-status')).to_contain_text('숨김')
+        expect(page.locator('.result-batch-header')).to_contain_text('숨김')
+        page.get_by_role('button',name='다시 공개').click()
+        expect(page.locator('#batch-visibility-status')).to_have_text('공개')
+        expect(page.locator('#saved-memo')).to_have_value('추가 메모')
         assert_charts(page)
         r2 = page.locator('#r2').inner_text()
         assert r2 not in ('—','')
@@ -203,5 +210,14 @@ def test_browser_bulk_64_retry_and_selected_stats(server):
         page.locator('#result-rows tr[data-batch-id="2"] [data-select]').check()
         expect(page.locator('#selected-count')).to_have_text('1개 선택')
         assert page.evaluate('IndexCalDashboard.selectedRows()[0].batch_id')==2
+        page.goto(server+'/batches/2')
+        expect(page.locator('#upload-form')).to_have_attribute('data-ready','true')
+        page.once('dialog',lambda dialog:dialog.dismiss())
+        page.get_by_role('button',name='배치 삭제').click()
+        assert page.url.endswith('/batches/2')
+        page.once('dialog',lambda dialog:dialog.accept())
+        page.get_by_role('button',name='배치 삭제').click()
+        expect(page.locator('.result-batch-header')).to_have_text('배치 #1 · 64개 결과')
+        assert page.request.get(server+'/batches/2').status==404
         assert not errors,errors
         browser.close()

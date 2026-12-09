@@ -151,6 +151,8 @@ def test_upload_freezes_latest_revision_and_isolates_item_failures(
             assert sources[0].sha256 == hashlib.sha256(good_one).hexdigest()
             assert sources[2].raw_bytes == broken
             assert sources[2].observed_start is None
+            assert {source.batch_id for source in sources} == {batch_id}
+            assert all(source.company_id == company_id for source in sources)
         assert len(published_during_fit) == 1
 
 
@@ -311,6 +313,7 @@ def test_retry_reuses_item_id_preserves_old_records_and_successful_sibling(
             old_source_id = failed_item.source_id
             old_run_id = failed_item.run_id
             assert failed_item.status == "failed"
+            assert db.get(SourceLog, old_source_id).batch_id == batch_id
 
         invalid_batch_id, invalid_item_ids = services.upload_analysis(
             company_id,
@@ -355,6 +358,7 @@ def test_retry_reuses_item_id_preserves_old_records_and_successful_sibling(
             item = db.get(BatchItem, retry_item_id)
             invalid_option_source_id = item.source_id
             assert invalid_option_source_id is not None
+            assert db.get(SourceLog, invalid_option_source_id).batch_id == batch_id
             assert item.run_id is None
             assert item.status == "failed"
             assert "concentration" in item.error
@@ -400,7 +404,10 @@ def test_retry_reuses_item_id_preserves_old_records_and_successful_sibling(
             }
             assert retried_item.run_id != old_run_id
             assert db.get(SourceLog, old_source_id).raw_bytes == _raw(1)
+            assert db.get(SourceLog, old_source_id).batch_id == batch_id
             assert db.get(SourceLog, invalid_option_source_id) is not None
+            assert db.get(SourceLog, invalid_option_source_id).batch_id == batch_id
+            assert db.get(SourceLog, retried_item.source_id).batch_id == batch_id
             assert db.get(AnalysisRun, old_run_id).status == "failed"
 
 
@@ -686,6 +693,10 @@ def test_blank_publication_groups_keys_and_keeps_member_provenance(
             assert len(members) == 3
             assert all(member.result["repairs"] == [] for member in members)
             assert all(db.get(SourceLog, member.source_id) is not None for member in members)
+            assert all(
+                db.get(SourceLog, member.source_id).batch_id is None
+                for member in members
+            )
             revision_count = db.scalar(select(func.count(CalibrationRevision.id)))
             source_count = db.scalar(select(func.count(SourceLog.id)))
 
@@ -731,6 +742,163 @@ def test_manual_validation_and_unauthorized_source_update(app, monkeypatch):
             services.set_concentration(source_id, 3)
         with db_session() as db:
             assert db.get(SourceLog, source_id).concentration is None
+
+
+def test_batch_memo_rejects_xlsx_invalid_characters(app):
+    with app.test_request_context("/"):
+        company_id, _profile_id = _company_and_profile("Memo validation")
+        batch_id = services.create_analysis_batch(
+            company_id, "탭\t줄바꿈\n캐리지\r리턴"
+        )
+
+        for invalid_character in (
+            chr(0),
+            chr(0x08),
+            chr(0x0B),
+            chr(0x0C),
+            chr(0x0E),
+            chr(0x1F),
+            chr(0xD800),
+            chr(0xFFFE),
+            chr(0xFFFF),
+        ):
+            with pytest.raises(ValueError, match="허용되지 않는 문자"):
+                services.set_batch_memo(
+                    batch_id, f"invalid{invalid_character}memo"
+                )
+
+        with db_session() as db:
+            batch = db.get(Batch, batch_id)
+            assert batch.memo == "탭\t줄바꿈\n캐리지\r리턴"
+            assert batch.visibility == "public"
+
+
+def test_batch_visibility_requires_grant_and_rejects_active_work(
+    app, monkeypatch
+):
+    monkeypatch.setattr(services, "analyze", _fake_result)
+    with app.test_request_context("/"):
+        company_id, profile_id = _company_and_profile(
+            "Visibility owner", "owner-password"
+        )
+        batch_id = services.upload_analysis(
+            company_id,
+            profile_id,
+            [{"filename": _filename(), "raw": _raw()}],
+        )
+        with db_session() as db:
+            item = db.scalar(
+                select(BatchItem).where(BatchItem.batch_id == batch_id)
+            )
+            item_id = item.id
+            run_id = item.run_id
+            source_id = item.source_id
+            assert db.get(SourceLog, source_id).batch_id == batch_id
+
+        _company_and_profile("Visibility intruder", "intruder-password")
+        with pytest.raises(Forbidden):
+            services.set_batch_visibility(batch_id, "hidden")
+        with db_session() as db:
+            assert db.get(Batch, batch_id).visibility == "public"
+
+        unlock(company_id, "owner-password")
+        with pytest.raises(ValueError, match="public, hidden, or deleted"):
+            services.set_batch_visibility(batch_id, "private")
+
+        with write_session() as db:
+            require_write(db, company_id)
+            db.get(AnalysisRun, run_id).status = "pending"
+        with pytest.raises(ValueError, match="pending or running"):
+            services.set_batch_visibility(batch_id, "hidden")
+
+        with write_session() as db:
+            require_write(db, company_id)
+            db.get(AnalysisRun, run_id).status = "succeeded"
+            db.get(BatchItem, item_id).status = "running"
+        with pytest.raises(ValueError, match="pending or running"):
+            services.set_batch_visibility(batch_id, "deleted")
+
+        with write_session() as db:
+            require_write(db, company_id)
+            db.get(BatchItem, item_id).status = "succeeded"
+        services.set_batch_visibility(batch_id, "hidden")
+        services.set_batch_memo(batch_id, "hidden remains editable")
+        services.set_concentration(source_id, 2)
+        child_id = services.reanalyze(run_id, profile_id)
+        services.upload_analysis(
+            company_id,
+            profile_id,
+            [{"filename": _filename(second=1), "raw": _raw(1)}],
+            batch_id=batch_id,
+        )
+        services.set_batch_visibility(batch_id, "public")
+
+        with db_session() as db:
+            assert db.get(Batch, batch_id).visibility == "public"
+            assert db.get(Batch, batch_id).memo == "hidden remains editable"
+            assert db.get(SourceLog, source_id).concentration == 2
+            assert db.get(AnalysisRun, child_id).source_id == source_id
+            assert db.get(SourceLog, source_id).batch_id == batch_id
+
+
+def test_deleted_batch_rejects_writes_without_deleting_history(
+    app, monkeypatch
+):
+    monkeypatch.setattr(services, "analyze", _fake_result)
+    with app.test_request_context("/"):
+        company_id, profile_id = _company_and_profile("Deleted batch")
+        batch_id, item_ids = services.upload_analysis(
+            company_id,
+            profile_id,
+            [{"filename": _filename(), "raw": _raw()}],
+            return_items=True,
+        )
+        with db_session() as db:
+            item = db.get(BatchItem, item_ids[0])
+            source_id = item.source_id
+            run_id = item.run_id
+            source_count = db.scalar(select(func.count(SourceLog.id)))
+            run_count = db.scalar(select(func.count(AnalysisRun.id)))
+            raw_bytes = db.get(SourceLog, source_id).raw_bytes
+
+        services.set_batch_visibility(batch_id, "deleted")
+
+        with pytest.raises(ValueError):
+            services.set_batch_memo(batch_id, "cannot change")
+        with pytest.raises(ValueError):
+            services.upload_analysis(
+                company_id,
+                profile_id,
+                [{"filename": _filename(second=1), "raw": _raw(1)}],
+                batch_id=batch_id,
+            )
+        with pytest.raises(ValueError):
+            services.upload_analysis(
+                company_id,
+                profile_id,
+                [
+                    {
+                        "filename": _filename(second=1),
+                        "raw": _raw(1),
+                        "retry_item_id": item_ids[0],
+                    }
+                ],
+                batch_id=batch_id,
+            )
+        with pytest.raises(ValueError):
+            services.reanalyze(run_id, profile_id)
+        with pytest.raises(ValueError):
+            services.set_concentration(source_id, 1)
+        with pytest.raises(ValueError, match="cannot be changed"):
+            services.set_batch_visibility(batch_id, "public")
+
+        with db_session() as db:
+            assert db.get(Batch, batch_id).visibility == "deleted"
+            assert db.get(BatchItem, item_ids[0]).source_id == source_id
+            assert db.get(SourceLog, source_id).raw_bytes == raw_bytes
+            assert db.get(SourceLog, source_id).batch_id == batch_id
+            assert db.scalar(select(func.count(SourceLog.id))) == source_count
+            assert db.scalar(select(func.count(AnalysisRun.id))) == run_count
 
 
 def test_credential_revocation_during_analysis_interrupts_without_result(

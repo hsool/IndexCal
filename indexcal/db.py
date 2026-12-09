@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 
 from .models import Base, utc_now
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 schema_version = Table(
     "indexcal_schema_version",
@@ -90,6 +90,49 @@ def init_db(app: Flask) -> Engine:
                         connection.exec_driver_sql("ALTER TABLE batches ADD COLUMN memo TEXT NOT NULL DEFAULT ''")
                         connection.execute(schema_version.update().where(schema_version.c.singleton == 1).values(version=2, applied_at=utc_now()))
                         version = 2
+                    if version == 2:
+                        connection.exec_driver_sql(
+                            "ALTER TABLE batches ADD COLUMN visibility "
+                            "VARCHAR(16) NOT NULL DEFAULT 'public' "
+                            "CONSTRAINT ck_batches_visibility "
+                            "CHECK (visibility IN ('public', 'hidden', 'deleted'))"
+                        )
+                        connection.exec_driver_sql(
+                            "ALTER TABLE source_logs ADD COLUMN batch_id "
+                            "INTEGER REFERENCES batches (id)"
+                        )
+                        connection.exec_driver_sql(
+                            """
+                            UPDATE source_logs
+                            SET batch_id = (
+                                SELECT MIN(batch_items.batch_id)
+                                FROM batch_items
+                                WHERE batch_items.source_id = source_logs.id
+                            )
+                            WHERE (
+                                SELECT COUNT(DISTINCT batch_items.batch_id)
+                                FROM batch_items
+                                WHERE batch_items.source_id = source_logs.id
+                            ) = 1
+                            AND source_logs.company_id = (
+                                SELECT batches.company_id
+                                FROM batch_items
+                                JOIN batches ON batches.id = batch_items.batch_id
+                                WHERE batch_items.source_id = source_logs.id
+                                LIMIT 1
+                            )
+                            """
+                        )
+                        connection.exec_driver_sql(
+                            "CREATE INDEX ix_source_logs_batch_id "
+                            "ON source_logs (batch_id)"
+                        )
+                        connection.execute(
+                            schema_version.update()
+                            .where(schema_version.c.singleton == 1)
+                            .values(version=3, applied_at=utc_now())
+                        )
+                        version = 3
                     if version != SCHEMA_VERSION:
                         raise RuntimeError(
                             "Unsupported IndexCal database schema version "
@@ -114,9 +157,14 @@ def _engine() -> Engine:
         raise RuntimeError("IndexCal database has not been initialized") from exc
 
 
-def db_session() -> Session:
-    """Return a read-oriented Session that closes when used in a with block."""
-    return Session(_engine(), expire_on_commit=False)
+@contextmanager
+def db_session() -> Iterator[Session]:
+    """Keep all read checks and queries in one SQLite snapshot."""
+    with Session(_engine(), expire_on_commit=False) as db:
+        # sqlite3 legacy transaction mode does not start a transaction for
+        # SELECT. Explicit BEGIN ensures later queries observe the same state.
+        db.connection().exec_driver_sql("BEGIN")
+        yield db
 
 
 @contextmanager

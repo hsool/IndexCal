@@ -20,6 +20,26 @@
     {% endif %}
   </div>
 
+  {% if active_tab|default('') == 'analysis' %}
+  <section class="panel batch-memo-panel" id="batch-memo-panel" {% if not batch %}hidden{% endif %}>
+    <div class="row"><h2>배치 메모</h2><span class="muted">실험 특이사항 및 기록</span><span class="spacer"></span>
+      <span id="batch-visibility-status" class="chip {{ 'warn' if batch and batch.visibility == 'hidden' else '' }}">{{ '숨김 · 수정 권한자만 조회' if batch and batch.visibility == 'hidden' else '공개' }}</span>
+    </div>
+    {% if writable %}
+      <form id="batch-memo-form" method="post" action="{{ url_for('web.batch_memo', batch_id=batch.id if batch else 0) }}" data-url-template="{{ url_for('web.batch_memo', batch_id=0) }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <textarea id="saved-memo" name="memo" rows="2" maxlength="4000" aria-label="배치 메모" placeholder="실험 중 특이사항을 기록하세요.">{{ batch.memo if batch else '' }}</textarea>
+        <div class="row"><button type="submit" class="secondary">메모 저장</button><span id="memo-status" role="status" class="muted"></span></div>
+      </form>
+      <form id="batch-visibility-form" class="row batch-actions" method="post" action="{{ url_for('web.batch_visibility', batch_id=batch.id if batch else 0) }}" data-url-template="{{ url_for('web.batch_visibility', batch_id=0) }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <button type="submit" class="mini secondary" id="batch-visibility-toggle" name="visibility" value="{{ 'public' if batch and batch.visibility == 'hidden' else 'hidden' }}">{{ '다시 공개' if batch and batch.visibility == 'hidden' else '배치 숨기기' }}</button>
+        <button type="submit" class="mini danger-button" name="visibility" value="deleted">배치 삭제</button>
+      </form>
+    {% else %}<p class="memo-text">{{ batch.memo or '등록된 메모 없음' if batch else '' }}</p>{% endif %}
+  </section>
+  {% endif %}
+
   <div class="grid dashboard-grid">
     <section class="panel">
       <div class="panel-head">

@@ -59,6 +59,9 @@ class SourceLog(Base):
     company_id: Mapped[int] = mapped_column(
         ForeignKey("companies.id"), nullable=False, index=True
     )
+    batch_id: Mapped[int | None] = mapped_column(
+        ForeignKey("batches.id"), nullable=True, index=True
+    )
     filename: Mapped[str] = mapped_column(String(255), nullable=False)
     serial: Mapped[str] = mapped_column(String(120), nullable=False, index=True)
     channel: Mapped[str] = mapped_column(String(120), nullable=False, index=True)
@@ -75,6 +78,12 @@ class SourceLog(Base):
 
 class Batch(Base):
     __tablename__ = "batches"
+    __table_args__ = (
+        CheckConstraint(
+            "visibility IN ('public', 'hidden', 'deleted')",
+            name="ck_batches_visibility",
+        ),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     company_id: Mapped[int] = mapped_column(
@@ -82,6 +91,9 @@ class Batch(Base):
     )
     created_at: Mapped[str] = mapped_column(String(40), nullable=False, default=utc_now)
     memo: Mapped[str] = mapped_column(Text, nullable=False, default="", server_default="")
+    visibility: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="public", server_default="public"
+    )
 
 
 class BatchItem(Base):

@@ -39,6 +39,7 @@ _FILENAME_RE = re.compile(
 )
 _ALLOWED_ANALYSIS_MODES = {"latest", "history", "manual"}
 _ALLOWED_REANALYSIS_MODES = _ALLOWED_ANALYSIS_MODES | {"previous"}
+_BATCH_VISIBILITIES = {"public", "hidden", "deleted"}
 
 
 @dataclass(slots=True)
@@ -340,12 +341,14 @@ def _resolve_calibration(
 def _new_source(
     *,
     company_id: int,
+    batch_id: int | None,
     profile_id: int | None,
     entry: _PreparedEntry,
 ) -> SourceLog:
     parsed = entry.parsed
     return SourceLog(
         company_id=company_id,
+        batch_id=batch_id,
         filename=entry.filename,
         serial=entry.serial,
         channel=entry.channel,
@@ -420,7 +423,38 @@ def _execute_analysis(work: _AnalysisWork) -> None:
 def _batch_memo(value: str) -> str:
     if not isinstance(value, str) or len(value) > 4000:
         raise ValueError("배치 메모는 4000자 이하여야 합니다.")
+    if any(
+        (ord(character) < 0x20 and character not in "\t\n\r")
+        or ord(character) in {0xFFFE, 0xFFFF}
+        or 0xD800 <= ord(character) <= 0xDFFF
+        for character in value
+    ):
+        raise ValueError("배치 메모에 허용되지 않는 문자가 포함되어 있습니다.")
     return value
+
+
+def _batch_has_active_work(db: Session, batch_id: int) -> bool:
+    active_statuses = ("pending", "running")
+    active_item_id = db.scalar(
+        select(BatchItem.id)
+        .where(
+            BatchItem.batch_id == batch_id,
+            BatchItem.status.in_(active_statuses),
+        )
+        .limit(1)
+    )
+    if active_item_id is not None:
+        return True
+    active_run_id = db.scalar(
+        select(AnalysisRun.id)
+        .join(SourceLog, SourceLog.id == AnalysisRun.source_id)
+        .where(
+            SourceLog.batch_id == batch_id,
+            AnalysisRun.status.in_(active_statuses),
+        )
+        .limit(1)
+    )
+    return active_run_id is not None
 
 
 def create_analysis_batch(company_id: int, memo: str = "") -> int:
@@ -438,10 +472,32 @@ def set_batch_memo(batch_id: int, memo: str) -> None:
     batch_id = _positive_id(batch_id, "batch_id")
     with write_session() as db:
         batch = db.get(Batch, batch_id)
-        if batch is None:
+        if batch is None or batch.visibility == "deleted":
             raise ValueError("배치를 찾을 수 없습니다.")
         require_write(db, batch.company_id)
         batch.memo = _batch_memo(memo)
+
+
+def set_batch_visibility(batch_id: int, visibility: str) -> None:
+    batch_id = _positive_id(batch_id, "batch_id")
+    if not isinstance(visibility, str) or visibility not in _BATCH_VISIBILITIES:
+        raise ValueError("visibility must be public, hidden, or deleted")
+    with write_session() as db:
+        batch = db.get(Batch, batch_id)
+        if batch is None:
+            raise ValueError("batch not found")
+        require_write(db, batch.company_id)
+        if batch.visibility == visibility:
+            return
+        if batch.visibility == "deleted":
+            raise ValueError("deleted batch visibility cannot be changed")
+        if visibility in {"hidden", "deleted"} and _batch_has_active_work(
+            db, batch.id
+        ):
+            raise ValueError(
+                "batch visibility cannot change while work is pending or running"
+            )
+        batch.visibility = visibility
 
 
 def _store_batch_item(
@@ -508,6 +564,8 @@ def upload_analysis(
             batch = db.get(Batch, batch_id)
             if batch is None or batch.company_id != company_id:
                 raise ValueError("batch does not belong to the company")
+            if batch.visibility == "deleted":
+                raise ValueError("batch not found")
 
         retry_items: dict[int, BatchItem] = {}
         for entry in prepared:
@@ -560,7 +618,10 @@ def upload_analysis(
                 continue
 
             source = _new_source(
-                company_id=company_id, profile_id=profile_id, entry=entry
+                company_id=company_id,
+                batch_id=batch_id,
+                profile_id=profile_id,
+                entry=entry,
             )
             db.add(source)
             db.flush()
@@ -671,6 +732,14 @@ def reanalyze(
         source = db.get(SourceLog, parent.source_id)
         if source is None or source.company_id != parent.company_id:
             raise ValueError("analysis source is unavailable")
+        if source.batch_id is not None:
+            batch = db.get(Batch, source.batch_id)
+            if (
+                batch is None
+                or batch.company_id != source.company_id
+                or batch.visibility == "deleted"
+            ):
+                raise ValueError("analysis source is unavailable")
         profile_name = _validate_company_profile(
             db, parent.company_id, profile_id
         )
@@ -890,6 +959,7 @@ def publish_blank(
             for entry, result in members:
                 source = _new_source(
                     company_id=company_id,
+                    batch_id=None,
                     profile_id=profile_id,
                     entry=entry,
                 )
@@ -916,6 +986,14 @@ def set_concentration(source_id: int, value: float | None) -> None:
         if source is None:
             raise ValueError("source log not found")
         require_write(db, source.company_id)
+        if source.batch_id is not None:
+            batch = db.get(Batch, source.batch_id)
+            if (
+                batch is None
+                or batch.company_id != source.company_id
+                or batch.visibility == "deleted"
+            ):
+                raise ValueError("source log not found")
         source.concentration = concentration
 
 
@@ -951,6 +1029,7 @@ __all__ = [
     "reanalyze",
     "recover_interrupted",
     "set_batch_memo",
+    "set_batch_visibility",
     "set_concentration",
     "upload_analysis",
 ]

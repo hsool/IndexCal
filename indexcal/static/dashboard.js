@@ -171,7 +171,7 @@
         header.className = 'result-batch-header';
         const label = document.createElement('th');
         label.colSpan = 10;
-        label.textContent = `${batchId === null ? '배치 정보 없음' : `배치 #${batchId}`} · ${batches.get(batchId).length}개 결과`;
+        label.textContent = `${batchId === null ? '배치 정보 없음' : `배치 #${batchId}`} · ${batches.get(batchId).length}개 결과${row.batch_visibility === 'hidden' ? ' · 숨김' : ''}`;
         header.appendChild(label);
         fragment.appendChild(header);
         previousBatch = batchId;

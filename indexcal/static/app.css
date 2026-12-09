@@ -935,6 +935,8 @@ summary {
 .axis-picker select { width: auto; margin: 0; padding: 4px 6px; font-size: 11px; }
 
 .batch-memo-panel h2 { margin: 0; font-size: 13px; }
+.batch-actions { justify-content: flex-end; margin-top: 8px; }
+.danger-button { color: #a62f2f; background: #fff0ee; border-color: #efc4c0; }
 .batch-memo-panel textarea, .new-batch-memo textarea {
   display: block;
   width: 100%;
