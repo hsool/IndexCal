@@ -61,10 +61,41 @@ def test_browser_actual_samples(server):
         page.locator('#log-files').set_input_files([str(f) for f in logs])
         expect(page.locator('#file-options tr')).to_have_count(4)
         concentration(page,0,0);concentration(page,1,1);concentration(page,2,2)
+        page.locator('#new-batch-memo').fill('첫 실험 메모')
         page.locator('#analysis-submit').click()
         expect(page.locator('#result-rows tr')).to_have_count(4,timeout=30000)
+        expect(page.locator('#saved-memo')).to_have_value('첫 실험 메모')
+        expect(page.locator('#batch-history option:checked')).to_contain_text(' · ')
+        assert len(page.locator('#batch-history option:checked').inner_text().split(' · ')[1].strip()) == 16
+        expect(page.locator('#result-rows .measurement-time')).to_have_count(4)
+        expect(page.locator('#result-rows .measurement-time').first).to_have_text('2026-12-08 17:16')
+        page.locator('#saved-memo').fill('추가 메모')
+        page.get_by_role('button',name='메모 저장').click()
+        expect(page.locator('#memo-status')).to_have_text('저장되었습니다.')
+        page.reload()
+        expect(page.locator('#saved-memo')).to_have_value('추가 메모')
         assert_charts(page)
-        assert page.locator('#r2').inner_text() not in ('—','')
+        r2 = page.locator('#r2').inner_text()
+        assert r2 not in ('—','')
+        expect(page.locator('#regression-n')).to_have_text('3')
+        expect(page.locator('#regression-levels')).to_have_text('3')
+        expect(page.locator('#regression-replicates')).to_have_text('1')
+        expect(page.locator('#result-rows .blank-column [data-blank]')).to_have_count(1)
+        assert page.locator('#result-rows tr').first.locator('td').count() == 11
+        expect(page.locator('#result-rows tr').first.locator('td').nth(3)).to_have_text('0')
+        assert page.locator('#result-rows .qc-help').count() > 0
+        assert page.locator('#result-rows .qc-help').first.get_attribute('title')
+        for heading in page.locator('.statistics-table .metric-heading').all():
+            assert heading.evaluate("el => getComputedStyle(el).textAlign") == 'center'
+        assert page.locator('.results-panel').evaluate('el => {const p=el.getBoundingClientRect(), h=el.querySelector(".panel-head").getBoundingClientRect(), t=el.querySelector(".table-wrap").getBoundingClientRect();return h.top>=p.top && t.top>=h.bottom && t.bottom<=p.bottom+1;}')
+        page.locator('#concentration-scale').select_option('log')
+        expect(page.locator('#axis-note')).to_contain_text('0 이하 농도 1개')
+        page.wait_for_function("document.getElementById('linearity-chart')._fullLayout?.xaxis.type === 'log'")
+        assert page.locator('#linearity-chart').evaluate('el => el.data.every(trace=>trace.x.every(x=>x>0))')
+        assert page.locator('#r2').inner_text() == r2
+        page.locator('#concentration-scale').select_option('linear')
+        page.wait_for_function("document.getElementById('linearity-chart')._fullLayout?.xaxis.type === 'linear'")
+        assert page.locator('#linearity-chart').evaluate('el => el.data[0].x.includes(0)')
         with page.expect_download() as csv_download:
             page.locator('#export-selected-csv').click()
         assert csv_download.value.suggested_filename.endswith('.csv')
@@ -74,6 +105,10 @@ def test_browser_actual_samples(server):
         page.get_by_role('link', name=logs[0].name,exact=True).click()
         expect(page.locator('#raw-plot .plotly')).to_be_visible(timeout=15000)
         expect(page.locator('#normalized-plot .plotly')).to_be_visible(timeout=15000)
+        for width in (1280, 400):
+            page.set_viewport_size({'width':width,'height':900})
+            page.wait_for_function('''() => {const chart=document.getElementById('normalized-plot');const legend=chart.querySelector('.legend');const title=chart.querySelector('.g-xtitle');if(!legend||!title)return false;const l=legend.getBoundingClientRect(),t=title.getBoundingClientRect(),p=chart.getBoundingClientRect();return l.top>=t.bottom+4 && l.bottom<=p.bottom+1;}''', timeout=5000)
+        page.set_viewport_size({'width':1280,'height':900})
         expect(page.get_by_text('타임스탬프 복구 건수: 1')).to_be_visible()
         with page.expect_download() as original:
             page.get_by_role('link', name='원본 CSV').click()
@@ -86,6 +121,8 @@ def test_browser_actual_samples(server):
         expect(page.get_by_text('1.02500')).to_be_visible()
         page.goto(server+'/companies/1/comparison')
         assert_charts(page)
+        expect(page.locator('#result-rows .measurement-time')).to_have_count(4)
+        expect(page.locator('#result-rows .blank-column [data-blank]')).to_have_count(1)
         assert js_errors == []
         browser.close()
 
@@ -124,6 +161,8 @@ def test_browser_bulk_64_retry_and_selected_stats(server):
         assert len(response['rows'])==64 and all(r['status']=='succeeded' for r in response['rows'])
         expect(page.locator('#stats-rows tr')).to_have_count(4)
         assert page.locator('#stats-rows').inner_text().count('16')>=4
+        expect(page.locator('#regression-n')).to_have_text('64')
+        expect(page.locator('#regression-replicates')).to_have_text('16')
         page.locator('#clear-results').click()
         for index in (0,4,8):page.locator('#result-rows [data-select]').nth(index).check()
         expect(page.locator('#stats-rows tr')).to_have_count(1)

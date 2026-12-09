@@ -8,10 +8,21 @@ from sqlalchemy import case, func, select
 from .db import db_session
 from .models import Company, SourceLog, Batch, BatchItem, CalibrationRevision, CalibrationMember, AnalysisRun
 from .auth import create_company, unlock, lock, rotate_password, can_write
-from .services import create_analysis_batch, upload_analysis, reanalyze, publish_manual, publish_blank, set_concentration
+from .services import create_analysis_batch, set_batch_memo, upload_analysis, reanalyze, publish_manual, publish_blank, set_concentration
 from .exports import export, record
 
 bp = Blueprint('web', __name__)
+
+
+@bp.app_template_filter('batch_time')
+def batch_time(value):
+    return datetime.fromisoformat(value).astimezone(timezone(timedelta(hours=9))).strftime('%Y-%m-%d %H:%M')
+
+
+def instrument_time(value):
+    if not value:
+        return None
+    return datetime.fromisoformat(value).strftime('%Y-%m-%d %H:%M')
 
 
 def get_or_404(db, model, item_id):
@@ -123,7 +134,7 @@ def _recent_batches(db, company_id):
 
 def _summary_columns():
     r, s = AnalysisRun, SourceLog
-    return (r.id.label('run_id'), s.id.label('source_id'), s.serial.label('serial'), s.channel.label('channel'),
+    return (r.id.label('run_id'), s.id.label('source_id'), s.serial.label('serial'), s.channel.label('channel'), s.observed_start.label('observed_start'),
             case((r.id.is_(None), s.concentration), else_=r.concentration).label('concentration'), r.alpha.label('alpha'), r.created_at.label('created_at'),
             r.alpha_mode.label('alpha_mode'), r.revision_id.label('revision_id'),
             r.result['index_original'].as_float().label('index_original'),
@@ -136,6 +147,7 @@ def _serialize_rows(db, query):
     for result in db.execute(query).mappings():
         row = dict(result)
         row['warnings'] = row.get('warnings') or []
+        row['measurement_time'] = instrument_time(row['observed_start'])
         row['detail_url'] = url_for('web.run', run_id=row['run_id']) if row['run_id'] else None
         row['raw_url'] = url_for('web.raw_download', source_id=row['source_id']) if row['source_id'] else None
         rows.append(row)
@@ -172,8 +184,25 @@ def analysis(company_id):
 @bp.post('/companies/<int:company_id>/batches')
 def create_batch(company_id):
     _check_write(company_id)
-    bid = create_analysis_batch(company_id)
-    return jsonify(batch_id=bid, url=url_for('web.batch', batch_id=bid)), 201
+    try:
+        bid = create_analysis_batch(company_id, request.form.get('memo', ''))
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+    with db_session() as db:
+        batch = get_or_404(db, Batch, bid)
+        return jsonify(batch_id=bid, url=url_for('web.batch', batch_id=bid), memo=batch.memo, display_time=batch_time(batch.created_at)), 201
+
+
+@bp.post('/batches/<int:batch_id>/memo')
+def batch_memo(batch_id):
+    with db_session() as db:
+        get_or_404(db, Batch, batch_id)
+    try:
+        memo = request.form.get('memo', '')
+        set_batch_memo(batch_id, memo)
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+    return jsonify(batch_id=batch_id, memo=memo)
 
 
 @bp.route('/batches/<int:batch_id>/items', methods=['GET', 'POST'])

@@ -8,3 +8,17 @@
 - 계산/전처리 버전은 각 분석/보정 기록에 고정된다. 현재 초기 구현은 0.1.0이며 새 버전 계산으로 기존 결과를 덮어쓰지 않는다.
 
 실측 파일에 대한 수치 보고서는 `data/verification.json`에 생성된다(로컬 전용, Git 제외). 결과값이나 원본을 임의 공유하지 않는다.
+
+## 웹 없이 계산 코드 검토
+
+[`standalone/indexcal.py`](../standalone/indexcal.py) 한 파일만 전달하면 된다. 웹, DB, 그래프 라이브러리가 필요하지 않으며 Python 3.12 이상과 NumPy/SciPy로 실행한다.
+
+```bash
+python -m pip install 'numpy>=2.1,<3' 'scipy>=1.14,<2'
+python indexcal.py LOG_23003560002_CH1_20261208_172511.csv --alpha 1.025
+python indexcal.py LOG_*.csv > results.csv
+```
+
+표준 출력 CSV의 한 행은 각 파일의 기존 Index, ΔT50/ΔAUC Index, 시간·면적 중간값, 복구 이력 및 품질 코드다. `--alpha`는 호출 전체에 적용되는 선택값으로, 생략 시 α=1 (보정 미등록)이다. 채널마다 보정치가 다르면 각각 별도 실행한다. 실패한 파일은 오류 행으로 표시되며 종료 코드는 1이다. 원본 파일은 수정하지 않는다.
+
+스크립트는 제품의 계산 모듈에서 `python tools/build_standalone.py`로 생성되므로 독립 검토용 코드를 최신 구현과 일치시킬 수 있다. 웹의 회사별 보정 이력 및 저장 기능은 포함하지 않는다.

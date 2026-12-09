@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 
 from .models import Base, utc_now
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 schema_version = Table(
     "indexcal_schema_version",
@@ -86,6 +86,10 @@ def init_db(app: Flask) -> Engine:
                             schema_version.c.singleton == 1
                         )
                     ).scalar_one_or_none()
+                    if version == 1:
+                        connection.exec_driver_sql("ALTER TABLE batches ADD COLUMN memo TEXT NOT NULL DEFAULT ''")
+                        connection.execute(schema_version.update().where(schema_version.c.singleton == 1).values(version=2, applied_at=utc_now()))
+                        version = 2
                     if version != SCHEMA_VERSION:
                         raise RuntimeError(
                             "Unsupported IndexCal database schema version "

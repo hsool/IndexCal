@@ -1,5 +1,5 @@
 const palette = ['#2379e8', '#e07b39', '#18856c'];
-const layout = (title, xtitle, ytitle) => ({title:{text:title, x:0.05}, xaxis:{title:{text:xtitle}}, yaxis:{title:{text:ytitle}}, margin:{l:60,r:24,t:55,b:55}, paper_bgcolor:'#ffffff', plot_bgcolor:'#ffffff', legend:{orientation:'h', y:-0.22}, font:{family:'system-ui, sans-serif', color:'#263c50'}});
+const layout = (title, xtitle, ytitle) => ({title:{text:title, x:0.05}, height:400, xaxis:{title:{text:xtitle, standoff:12}, automargin:true}, yaxis:{title:{text:ytitle}, automargin:true}, margin:{l:60,r:24,t:55,b:135}, paper_bgcolor:'#ffffff', plot_bgcolor:'#ffffff', legend:{orientation:'h', x:0, xanchor:'left', y:-0.37, yanchor:'top'}, font:{family:'system-ui, sans-serif', color:'#263c50'}});
 const config = {responsive:true, displaylogo:false};
 const parse = id => JSON.parse(document.getElementById(id).textContent);
 if (document.getElementById('plot-data')) {

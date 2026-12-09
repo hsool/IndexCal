@@ -15,7 +15,7 @@
         {% for item in batches|default([]) %}
           <option value="{{ item.id }}"
                   {% if filter_values.batch_id|default('')|string == item.id|string %}selected{% endif %}>
-            #{{ item.id }} · {{ item.created_at }}
+            #{{ item.id }} · {{ item.created_at|batch_time }}
           </option>
         {% endfor %}
       </select>

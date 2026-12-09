@@ -48,4 +48,4 @@ $$Index_{new}=1+200N_{Ref}\left(\exp(K_{Ref}\Delta)-1\right)$$
 
 새로운 지표는 Peak 도달 여부와 분주 편차에도 영향을 받으므로 기존 지표, 반응곡선 및 품질 정보와 함께 비교합니다. 세 방식 모두 기준선은 Index 1.0입니다.
 
-자세한 내용: [수치 검증 정책](docs/numerics.md) · [설치 및 운영 문서](docs/operations.md)
+자세한 내용: [Standalone Python 계산 스크립트](standalone/indexcal.py) · [수치 검증 정책](docs/numerics.md) · [설치 및 운영 문서](docs/operations.md)

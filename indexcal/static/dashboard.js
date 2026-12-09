@@ -17,6 +17,7 @@
     selected: new Set(),
     blanks: new Set(),
     metric: 'index_t50',
+    concentrationScale: 'linear',
     initialized: false,
     externallyReplaced: false,
   };
@@ -136,18 +137,24 @@
     return [String(value)];
   }
 
-  function qcText(row) {
+  function qcCell(row) {
+    const cell = makeCell('', 'qc-cell');
+    const status = {succeeded: '완료', failed: '실패', interrupted: '중단', pending: '대기', running: '분석 중'};
     const parts = [];
-    if (row.status === 'succeeded') parts.push('완료');
-    else if (row.status === 'failed') parts.push('실패');
-    else parts.push(row.status ? String(row.status) : '대기');
-
+    if (row.status !== 'succeeded') parts.push(status[row.status] || '상태 확인 필요');
     if (stats && stats.finiteNumber(row.repair_count) && row.repair_count > 0) {
       parts.push(`시간 복구 ${formatNumber(row.repair_count, 0)}`);
     }
-    parts.push(...warningParts(row.warnings));
-    if (row.error) parts.push(String(row.error));
-    return parts.join(' · ');
+    for (const text of parts) {
+      const span = document.createElement('span');
+      span.className = 'qc-tag'; span.textContent = text; cell.append(span);
+    }
+    for (const code of warningParts(row.warnings)) cell.append(root.IndexCalQC.badge(code));
+    if (row.error) {
+      const span = document.createElement('span'); span.className = 'qc-error'; span.textContent = String(row.error); cell.append(span);
+    }
+    if (!cell.hasChildNodes()) cell.textContent = '완료';
+    return cell;
   }
 
   function makeCell(text, className) {
@@ -181,6 +188,13 @@
 
       const filenameCell = document.createElement('td');
       appendLinkOrText(filenameCell, String(row.filename || '이름 없음'), row.detail_url);
+      if (row.measurement_time) {
+        const time = document.createElement('small');
+        time.className = 'measurement-time';
+        time.textContent = row.measurement_time;
+        time.title = '측정 시작 시각 (기기 기록 현지 시각)';
+        filenameCell.appendChild(time);
+      }
       tableRow.appendChild(filenameCell);
 
       const device = [row.serial, row.channel]
@@ -188,9 +202,9 @@
         .join(' / ');
       tableRow.appendChild(makeCell(device));
 
-      const concentrationCell = makeCell(formatConcentration(row.concentration), 'num');
-      if (isZeroConcentration(row)) {
-        concentrationCell.appendChild(document.createTextNode(' '));
+      tableRow.appendChild(makeCell(formatConcentration(row.concentration), 'num'));
+      const blankCell = makeCell('', 'blank-column');
+      if (result && isZeroConcentration(row)) {
         const blankLabel = document.createElement('label');
         blankLabel.className = 'blank-designation';
         const blank = document.createElement('input');
@@ -201,18 +215,17 @@
         blank.disabled = !result;
         blank.setAttribute('aria-label', `${row.filename || `결과 ${index + 1}`} Blank 지정`);
         blankLabel.appendChild(blank);
-        blankLabel.appendChild(document.createTextNode(' Blank'));
-        concentrationCell.appendChild(blankLabel);
-      }
-      tableRow.appendChild(concentrationCell);
+        blankLabel.title = '실제 Blank 시료로 지정';
+        blankCell.appendChild(blankLabel);
+      } else blankCell.textContent = '—';
 
       tableRow.appendChild(makeCell(formatNumber(row.alpha, 6), 'num'));
       tableRow.appendChild(makeCell(formatNumber(row.index_original, 4), 'num'));
       tableRow.appendChild(makeCell(formatNumber(row.index_t50, 4), 'num'));
       tableRow.appendChild(makeCell(formatNumber(row.index_auc, 4), 'num'));
 
-      const qc = makeCell(qcText(row), row.status === 'failed' ? 'warn' : 'good');
-      tableRow.appendChild(qc);
+      tableRow.appendChild(blankCell);
+      tableRow.appendChild(qcCell(row));
 
       const actionCell = document.createElement('td');
       const detail = safeHref(row.detail_url);
@@ -234,7 +247,7 @@
       .map((row, index) => isSucceeded(row) ? rowKey(row, index) : null)
       .filter(Boolean);
     const selectedCount = eligible.filter(key => state.selected.has(key)).length;
-    if (elements.selectedCount) elements.selectedCount.textContent = String(selectedCount);
+    if (elements.selectedCount) elements.selectedCount.textContent = `${selectedCount}개 선택`;
     if (!elements.selectAll) return;
 
     const allSelected = eligible.length > 0 && selectedCount === eligible.length;
@@ -333,11 +346,13 @@
 
   function renderLinearityChart(selected, grouped, result) {
     if (!elements.linearityChart) return;
+    const logarithmic = state.concentrationScale === 'log';
     const finiteGroups = grouped.filter(groupedRow => (
       groupedRow.concentration !== null && groupedRow.metrics[state.metric].mean !== null
+      && (!logarithmic || groupedRow.concentration > 0)
     ));
     if (finiteGroups.length === 0) {
-      renderNoData(elements.linearityChart, '농도별 선형성', '회귀에 사용할 농도 입력 결과가 없습니다.');
+      renderNoData(elements.linearityChart, '농도별 선형성', logarithmic ? '로그 축에 표시할 양수 농도가 없습니다.' : '회귀에 사용할 농도 입력 결과가 없습니다.');
       return;
     }
     if (!root.Plotly || typeof root.Plotly.react !== 'function') {
@@ -347,6 +362,7 @@
 
     const raw = selected.filter(row => (
       stats.finiteNumber(row.concentration) && stats.finiteNumber(row[state.metric])
+      && (!logarithmic || row.concentration > 0)
     ));
     const traces = [{
       type: 'scatter',
@@ -374,22 +390,26 @@
       hovertemplate: '농도 %{x}<br>평균 %{y:.4f}<extra></extra>',
     }];
 
-    if (result.slope !== null && result.intercept !== null) {
+    if (result.slope !== null && result.intercept !== null && finiteGroups.length >= 2) {
       const xValues = finiteGroups.map(groupedRow => groupedRow.concentration);
       const minimum = Math.min(...xValues);
       const maximum = Math.max(...xValues);
+      // The fit is always in the original concentration units. Sample the
+      // same line in log space so it is drawn as a curve on a logarithmic axis.
+      const lineX = logarithmic ? Array.from({length: 100}, (_, i) => Math.exp(Math.log(minimum) + (Math.log(maximum) - Math.log(minimum)) * i / 99)) : [minimum, maximum];
       traces.push({
         type: 'scatter',
         mode: 'lines',
         name: '평균 회귀',
-        x: [minimum, maximum],
-        y: [minimum * result.slope + result.intercept, maximum * result.slope + result.intercept],
+        x: lineX,
+        y: lineX.map(x => x * result.slope + result.intercept),
         line: {color: metricColors[state.metric], width: 2},
         hoverinfo: 'skip',
       });
     }
 
-    const layout = chartLayout('농도별 선형성', '농도', metricLabels[state.metric]);
+    const layout = chartLayout('농도별 선형성', '농도 (pg/mL)', metricLabels[state.metric]);
+    layout.xaxis.type = logarithmic ? 'log' : 'linear';
     root.Plotly.react(elements.linearityChart, traces, layout, plotConfig());
   }
 
@@ -439,6 +459,17 @@
     if (elements.regressionEquation) elements.regressionEquation.textContent = regressionEquation(result);
     if (elements.regressionN) elements.regressionN.textContent = String(result.n);
     if (elements.regressionLevels) elements.regressionLevels.textContent = String(result.levels);
+    if (elements.regressionReplicates) {
+      const counts = grouped.filter(group => group.concentration !== null && group.metrics[state.metric].mean !== null).map(group => group.metrics[state.metric].n);
+      const min = Math.min(...counts), max = Math.max(...counts);
+      elements.regressionReplicates.textContent = !counts.length ? '—' : min === max ? String(min) : `${min}–${max}`;
+    }
+    if (elements.axisNote) {
+      const logarithmic = state.concentrationScale === 'log';
+      const omitted = selected.filter(row => stats.finiteNumber(row.concentration) && row.concentration <= 0 && stats.finiteNumber(row[state.metric])).length;
+      elements.axisNote.hidden = !logarithmic;
+      elements.axisNote.textContent = logarithmic ? `로그 축에서는 0 이하 농도 ${omitted}개를 표시하지 않습니다. 회귀식·R²·통계는 원래 농도 기준으로 유지됩니다.` : '';
+    }
     if (elements.lod) elements.lod.textContent = lodResult ? `${formatNumber(lodResult.value, 4)} pg/mL` : '—';
     if (elements.lodNote) {
       elements.lodNote.textContent = lodResult
@@ -499,6 +530,10 @@
 
   function bindEvents() {
     if (elements.resultRows) elements.resultRows.addEventListener('change', onResultChange);
+    if (elements.concentrationScale) elements.concentrationScale.addEventListener('change', () => {
+      state.concentrationScale = elements.concentrationScale.value === 'log' ? 'log' : 'linear';
+      renderAnalysis();
+    });
     if (elements.selectAll) {
       if (elements.selectAll instanceof HTMLInputElement && elements.selectAll.type === 'checkbox') {
         elements.selectAll.addEventListener('change', () => selectAll(elements.selectAll.checked));
@@ -559,6 +594,9 @@
       regressionEquation: document.getElementById('regression-equation'),
       regressionN: document.getElementById('regression-n'),
       regressionLevels: document.getElementById('regression-levels'),
+      regressionReplicates: document.getElementById('regression-replicates'),
+      concentrationScale: document.getElementById('concentration-scale'),
+      axisNote: document.getElementById('axis-note'),
       lod: document.getElementById('lod'),
       lodNote: document.getElementById('lod-note'),
     };

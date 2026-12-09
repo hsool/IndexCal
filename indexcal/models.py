@@ -81,6 +81,7 @@ class Batch(Base):
         ForeignKey("companies.id"), nullable=False, index=True
     )
     created_at: Mapped[str] = mapped_column(String(40), nullable=False, default=utc_now)
+    memo: Mapped[str] = mapped_column(Text, nullable=False, default="", server_default="")
 
 
 class BatchItem(Base):

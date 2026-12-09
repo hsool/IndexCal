@@ -2,13 +2,14 @@ import csv
 import hashlib
 import io
 import re
+import sqlite3
 from datetime import datetime, timedelta
 
 import numpy as np
 import pytest
 from openpyxl import load_workbook
 from indexcal.db import db_session
-from indexcal.models import AnalysisRun, BatchItem
+from indexcal.models import AnalysisRun, BatchItem, Batch
 from sqlalchemy import select
 
 from indexcal import create_app
@@ -138,3 +139,43 @@ def test_source_only_failure_preserves_concentration_for_reload(app):
     assert row['status']=='failed' and row['run_id'] is None and row['source_id'] is not None
     assert row['concentration']==0.5 and row['alpha_mode'] is None
     assert client.get(path).json['rows'][0]==row
+
+
+def test_batch_memo_and_timezone_display(app):
+    a, b = app.test_client(), app.test_client()
+    cid = create(a, 'memo-company')
+    create(b, 'other-memo-company')
+    created = post(a, f'/companies/{cid}/batches', {'memo': '실험 특이사항\n<literal>'})
+    bid = created.json['batch_id']
+    assert created.json['memo'] == '실험 특이사항\n<literal>'
+    assert re.fullmatch(r'\d{4}-\d{2}-\d{2} \d{2}:\d{2}', created.json['display_time'])
+    url = f'/batches/{bid}'
+    assert b'&lt;literal&gt;' in b.get(url).data
+    assert post(b, url+'/memo', {'memo':'no'}).status_code == 403
+    assert a.post(url+'/memo', data={'memo':'csrf'}).status_code == 400
+    assert post(a, url+'/memo', {'memo':'x'*4001}).status_code == 400
+    assert post(a, url+'/memo', {'memo':'changed'}).json['memo'] == 'changed'
+    assert b'changed' in b.get(url).data
+    result = post(a, url+'/items', {'files':(io.BytesIO(make_log()), FILENAME)})
+    assert result.json['rows'][0]['measurement_time'] == '2026-12-08 17:00'
+
+
+def test_existing_v1_database_upgrades_without_losing_results(app):
+    client = app.test_client()
+    cid = create(client, 'migration-company')
+    bid = post(client, f'/companies/{cid}/batches').json['batch_id']
+    path = f'/batches/{bid}/items'
+    raw = make_log()
+    before = post(client,path,{'files':(io.BytesIO(raw),FILENAME)}).json['rows']
+    app.extensions['indexcal_engine'].dispose()
+    with sqlite3.connect(app.config['DATA_DIR'] / 'indexcal.sqlite3') as db:
+        db.execute('ALTER TABLE batches DROP COLUMN memo')
+        db.execute('UPDATE indexcal_schema_version SET version=1')
+    upgraded = create_app(dict(DATA_DIR=app.config['DATA_DIR'], SECRET_KEY='test-key', TESTING=True, SESSION_COOKIE_SECURE=False))
+    with upgraded.app_context(), db_session() as db:
+        assert db.get(Batch,bid).memo == ''
+    reader = upgraded.test_client()
+    assert reader.get(path).json['rows'] == before
+    assert reader.get(before[0]['raw_url']).data == raw
+    with sqlite3.connect(app.config['DATA_DIR'] / 'indexcal.sqlite3') as db:
+        assert db.execute('SELECT version FROM indexcal_schema_version').fetchone() == (2,)

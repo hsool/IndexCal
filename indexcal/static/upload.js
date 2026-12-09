@@ -12,9 +12,14 @@
   const submit = document.querySelector('#analysis-submit');
   const reset = document.querySelector('#new-upload');
   const csrf = form.querySelector('input[name=csrf_token]').value;
+  const memoForm = document.querySelector('#batch-memo-form');
+  const newMemo = document.querySelector('#new-batch-memo');
+  const savedMemo = document.querySelector('#saved-memo');
+  const memoStatus = document.querySelector('#memo-status');
   const maxFile = 2 * 1024 * 1024, maxBytes = 20 * 1024 * 1024, maxFiles = 20, maxItems = 500;
   const queue = [];
   let busy = false, uncertain = false, activeBatchId = null;
+  let savingMemo = false;
   let displayedBatchId = Number(form.dataset.batchId) || null;
   const labels = {pending:'대기',running:'분석 중',succeeded:'완료',failed:'실패',interrupted:'중단',uncertain:'상태 확인 필요'};
   const retryable = item => ['failed','interrupted'].includes(item.state) && item.itemId;
@@ -55,7 +60,10 @@
     count.textContent = `${queue.length}개 파일 · 최대 ${maxItems}개/작업`;
     progress.max = Math.max(1, queue.length); progress.value = finished;
     progress.setAttribute('aria-label', `${finished}/${queue.length} 처리 · 성공 ${succeeded}`);
-    submit.disabled = busy || uncertain || !queue.some(i=>i.state==='pending' && i.file);
+    submit.disabled = busy || savingMemo || uncertain || !queue.some(i=>i.state==='pending' && i.file);
+    newMemo.disabled = busy || activeBatchId !== null;
+    savedMemo.readOnly = busy || savingMemo;
+    memoForm.querySelector('button').disabled = busy || savingMemo;
     const hasRetry = queue.some(retryable) || (queue.length===0&&displayedBatchId&&window.IndexCalDashboard.rows().some(r=>['failed','interrupted'].includes(r.status)));
     retry.hidden = !hasRetry;
     retry.disabled = busy || uncertain || !hasRetry;
@@ -129,20 +137,24 @@
     if(!response.ok)throw new Error(json?.error||`요청 실패 (${response.status})`);
     if(!json)throw new Error('서버 응답을 확인할 수 없습니다.');return json;
   }
-  function updateBatch(bid,url){
+  function updateBatch(bid,url,memo,displayTime){
     activeBatchId=displayedBatchId=bid;
     if(url)history.replaceState(null,'',url);
     const label=document.querySelector('#batch-label');if(label)label.textContent=`배치 #${bid}`;
-    const historySelect=document.querySelector('#batch-history');if(historySelect&&url){let option=[...historySelect.options].find(o=>o.value===String(bid));if(!option){option=document.createElement('option');option.value=String(bid);option.dataset.url=url;option.textContent=`배치 #${bid}`;historySelect.prepend(option);}historySelect.value=String(bid);}
+    const historySelect=document.querySelector('#batch-history');if(historySelect&&url){let option=[...historySelect.options].find(o=>o.value===String(bid));if(!option){option=document.createElement('option');option.value=String(bid);option.dataset.url=url;option.textContent=`배치 #${bid} · ${displayTime}`;historySelect.prepend(option);}historySelect.value=String(bid);}
+    savedMemo.value=memo;
+    memoForm.action=memoForm.dataset.urlTemplate.replace(/\/0\//,`/${bid}/`);
+    memoStatus.textContent='';
+    document.querySelector('#batch-memo-panel').hidden=false;
     document.querySelectorAll('[data-batch-export]').forEach(link=>{const href=new URL(link.getAttribute('href'),location.href);href.searchParams.delete('company_id');href.searchParams.set('batch_id',bid);link.href=href.toString();link.hidden=false;});
   }
   async function run(items) {
-    if(busy||uncertain||!items.length||!valid(items))return;
+    if(busy||savingMemo||uncertain||!items.length||!valid(items))return;
     busy=true;refresh();
     try{
       if(activeBatchId===null){
-        const body=new FormData();body.set('csrf_token',csrf);
-        const created=await jsonRequest(form.dataset.createUrl,body);updateBatch(created.batch_id,created.url);window.IndexCalDashboard.replaceRows([]);
+        const body=new FormData();body.set('csrf_token',csrf);body.set('memo',newMemo.value);
+        const created=await jsonRequest(form.dataset.createUrl,body);updateBatch(created.batch_id,created.url,created.memo,created.display_time);window.IndexCalDashboard.replaceRows([]);
       }
       const parts=chunks(items);
       for(const [index,chunk] of parts.entries()){
@@ -184,7 +196,17 @@
     }
     run(queue.filter(retryable));
   });
-  reset?.addEventListener('click',()=>{if(busy)return;queue.length=0;table.replaceChildren();activeBatchId=null;uncertain=false;setStatus('새 분석 작업 · LOG 파일을 추가하세요.');refresh();});
+  memoForm.addEventListener('submit',async event=>{
+    event.preventDefault();
+    if(busy||savingMemo||!displayedBatchId)return;
+    savingMemo=true;refresh();
+    try{
+      const result=await jsonRequest(memoForm.dataset.urlTemplate.replace(/\/0\//,`/${displayedBatchId}/`),new FormData(memoForm));
+      savedMemo.value=result.memo;memoStatus.textContent='저장되었습니다.';
+    }catch(error){memoStatus.textContent=error.message;}
+    finally{savingMemo=false;refresh();}
+  });
+  reset?.addEventListener('click',()=>{if(busy)return;queue.length=0;table.replaceChildren();activeBatchId=null;newMemo.value='';uncertain=false;setStatus('새 분석 작업 · LOG 파일을 추가하세요.');refresh();});
   refresh();
   document.addEventListener('indexcal:selection',refresh);
   window.addEventListener('indexcal:selection',refresh);

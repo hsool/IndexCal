@@ -417,15 +417,31 @@ def _execute_analysis(work: _AnalysisWork) -> None:
         _interrupt_analysis(work.run_id, work.item_id)
 
 
-def create_analysis_batch(company_id: int) -> int:
+def _batch_memo(value: str) -> str:
+    if not isinstance(value, str) or len(value) > 4000:
+        raise ValueError("배치 메모는 4000자 이하여야 합니다.")
+    return value
+
+
+def create_analysis_batch(company_id: int, memo: str = "") -> int:
     """Create an empty analysis batch for bounded chunked uploads."""
     company_id = _positive_id(company_id, "company_id")
     with write_session() as db:
         require_write(db, company_id)
-        batch = Batch(company_id=company_id)
+        batch = Batch(company_id=company_id, memo=_batch_memo(memo))
         db.add(batch)
         db.flush()
         return batch.id
+
+
+def set_batch_memo(batch_id: int, memo: str) -> None:
+    batch_id = _positive_id(batch_id, "batch_id")
+    with write_session() as db:
+        batch = db.get(Batch, batch_id)
+        if batch is None:
+            raise ValueError("배치를 찾을 수 없습니다.")
+        require_write(db, batch.company_id)
+        batch.memo = _batch_memo(memo)
 
 
 def _store_batch_item(
@@ -934,6 +950,7 @@ __all__ = [
     "publish_manual",
     "reanalyze",
     "recover_interrupted",
+    "set_batch_memo",
     "set_concentration",
     "upload_analysis",
 ]

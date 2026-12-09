@@ -7,14 +7,14 @@
     {% if batch is defined and batch %}배치 #{{ batch.id }}{% else %}새 배치{% endif %}
   </span>
   <span class="spacer"></span>
-  <label class="compact-field" for="batch-history">최근 분석</label>
+  <label class="compact-field" for="batch-history">최근 분석 (KST)</label>
   <select id="batch-history" data-navigate>
     <option value="">배치 이력 선택</option>
     {% for item in batches|default([]) %}
       <option value="{{ item.id }}"
               data-url="{{ url_for('web.batch', batch_id=item.id) }}"
               {% if batch is defined and batch and item.id == batch.id %}selected{% endif %}>
-        배치 #{{ item.id }} · {{ item.created_at }}
+        배치 #{{ item.id }} · {{ item.created_at|batch_time }}
       </option>
     {% endfor %}
   </select>
@@ -22,6 +22,17 @@
     <button type="button" id="new-upload" class="secondary">새 분석</button>
   {% endif %}
 </div>
+
+<section class="panel batch-memo-panel" id="batch-memo-panel" {% if not batch %}hidden{% endif %}>
+  <div class="row"><h2>배치 메모</h2><span class="muted">실험 특이사항 및 기록</span></div>
+  {% if writable %}
+  <form id="batch-memo-form" method="post" action="{{ url_for('web.batch_memo', batch_id=batch.id if batch else 0) }}" data-url-template="{{ url_for('web.batch_memo', batch_id=0) }}">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <textarea id="saved-memo" name="memo" rows="2" maxlength="4000" aria-label="배치 메모" placeholder="실험 중 특이사항을 기록하세요.">{{ batch.memo if batch else '' }}</textarea>
+    <div class="row"><button type="submit" class="secondary">메모 저장</button><span id="memo-status" role="status" class="muted"></span></div>
+  </form>
+  {% else %}<p class="memo-text">{{ batch.memo or '등록된 메모 없음' if batch else '' }}</p>{% endif %}
+</section>
 
 {% if writable %}
   <section class="panel upload-panel">
@@ -33,6 +44,10 @@
           data-batch-id="{{ batch.id if batch is defined and batch else '' }}"
           data-items-url-template="{{ url_for('web.batch_items', batch_id=0) }}">
       <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <div class="panel-body new-batch-memo">
+        <label for="new-batch-memo">새 분석 메모 (선택)</label>
+        <textarea id="new-batch-memo" name="memo" maxlength="4000" rows="2" placeholder="새로 생성할 배치에 기록할 실험 특이사항"></textarea>
+      </div>
       <div class="panel-body upload-controls">
         <div id="drop-zone" class="drop-zone">
           <div>
