@@ -1,7 +1,10 @@
 """Verify a locally built IndexCal image against isolated throwaway volumes."""
 import argparse
+import csv
 import hashlib
+import io
 import json
+import math
 from pathlib import Path
 import secrets
 import subprocess
@@ -69,6 +72,7 @@ def main():
             page.locator('#analysis-submit').click()
             expect(page.locator('#upload-status')).to_contain_text('성공 1개')
             expect(page.locator('#bar-chart .plotly')).to_be_visible()
+            assert page.locator('#bar-chart').evaluate('el => el.data.length') == 4
             page.locator('#open-scenarios').click()
             page.locator('#scenario-mode').select_option('manual')
             page.locator('#scenario-alpha').fill('1.025')
@@ -83,6 +87,10 @@ def main():
             raw_path = page.get_by_role('link', name='원본 CSV').get_attribute('href')
             export_path = page.get_by_role('link', name='결과 CSV').get_attribute('href')
             initial = page.request.get(url + export_path).body()
+            record = next(csv.DictReader(io.StringIO(initial.decode('utf-8-sig'))))
+            assert all(math.isfinite(float(record[key])) for key in ('index_k_adjusted', 'index_soft_k', 'index_auc'))
+            assert float(record['experimental_gamma']) == 0.86 and float(record['experimental_soft_lambda']) == 1
+            assert record['experimental_method_version'] and record['experimental_created_at']
             assert hashlib.sha256(page.request.get(url + raw_path).body()).hexdigest() == expected_hash
             expect(page.locator('#raw-plot .plotly')).to_be_visible(timeout=15000)
             docker('exec', tag, 'python', '-m', 'indexcal.admin', 'backup', '/data/smoke-backup.sqlite3')
@@ -102,7 +110,7 @@ def main():
             page.goto(restored_url + run_path)
             expect(page.locator('#raw-plot .plotly')).to_be_visible(timeout=15000)
             browser.close()
-        print('PASS: Docker image, actual LOG upload, chart, raw hash, scenario snapshot, restart, recreate, online backup and new-volume restore')
+        print('PASS: Docker image, actual LOG upload, four-index chart, derived record, raw hash, scenario snapshot, restart, recreate, online backup and new-volume restore')
     finally:
         for name in containers.copy():
             remove(name)

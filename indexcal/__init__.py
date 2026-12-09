@@ -37,12 +37,13 @@ def create_app(config=None):
 
     from .db import init_db, db_session
     from .models import Company
-    from .services import recover_interrupted
+    from .services import backfill_experimental_indices, recover_interrupted
     from .routes import bp
     init_db(app)
     app.register_blueprint(bp)
     with app.app_context():
         recover_interrupted()
+        backfill_experimental_indices()
 
     @app.get('/healthz')
     def health():

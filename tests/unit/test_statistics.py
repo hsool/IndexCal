@@ -41,7 +41,7 @@ return {
 
     assert result == {
         'sameObject': True,
-        'metrics': ['index_original', 'index_t50', 'index_auc'],
+        'metrics': ['index_original', 'index_k_adjusted', 'index_soft_k', 'index_t50', 'index_auc'],
         'functions': [
             ['finiteNumber', 'function'],
             ['summarize', 'function'],
@@ -52,17 +52,20 @@ return {
     }
 
 
-def test_group_calculates_all_three_metric_summaries_with_sample_sd_and_cv():
+def test_group_calculates_all_five_metric_summaries_with_sample_sd_and_cv():
     rows = [
-        {'concentration': 0, 'index_original': 1, 'index_t50': 2, 'index_auc': 4},
-        {'concentration': 0, 'index_original': 3, 'index_t50': 4, 'index_auc': 8},
+        {'concentration': 0, 'index_original': 1, 'index_t50': 2, 'index_auc': 4, 'index_k_adjusted': 3, 'index_soft_k': 4},
+        {'concentration': 0, 'index_original': 3, 'index_t50': 4, 'index_auc': 8, 'index_k_adjusted': 5, 'index_soft_k': None},
     ]
     grouped = run_statistics('return stats.group(input);', rows)
 
     assert len(grouped) == 1
     assert grouped[0]['concentration'] == 0
     assert grouped[0]['n'] == 2
-    assert set(grouped[0]['metrics']) == {'index_original', 'index_t50', 'index_auc'}
+    assert set(grouped[0]['metrics']) == {'index_original', 'index_k_adjusted', 'index_soft_k', 'index_t50', 'index_auc'}
+    assert grouped[0]['metrics']['index_k_adjusted']['mean'] == pytest.approx(4)
+    assert grouped[0]['metrics']['index_k_adjusted']['sd'] == pytest.approx(2 ** 0.5)
+    assert grouped[0]['metrics']['index_soft_k'] == {'n': 1, 'mean': 4, 'sd': None, 'cv': None}
 
     original = grouped[0]['metrics']['index_original']
     assert original['n'] == 2

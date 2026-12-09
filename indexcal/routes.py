@@ -6,12 +6,13 @@ from flask import Blueprint, Response, abort, current_app, flash, jsonify, redir
 from sqlalchemy import case, func, select
 
 from .db import db_session
-from .models import Company, SourceLog, Batch, BatchItem, CalibrationRevision, CalibrationMember, AnalysisRun
+from .models import Company, SourceLog, Batch, BatchItem, CalibrationRevision, CalibrationMember, AnalysisRun, ExperimentalIndex
 from .auth import create_company, unlock, lock, rotate_password, can_write
-from .services import create_analysis_batch, set_batch_memo, set_batch_visibility, upload_analysis, reanalyze, publish_manual, publish_blank, set_concentration
+from .services import create_analysis_batch, set_batch_memo, set_batch_visibility, upload_analysis, reanalyze, publish_manual, publish_blank, set_concentration, get_default_experimental
 from .exports import export, record
 from .scenarios import build_scenario, save_scenario, list_scenarios, load_scenario, uncorrected_view, review_warnings
 from .index_comparison import build_index_comparison
+from .calc.experimental import METHOD_VERSION
 
 bp = Blueprint('web', __name__)
 
@@ -166,11 +167,14 @@ def _recent_batches(db, company_id):
 
 def _summary_columns():
     r, s = AnalysisRun, SourceLog
+    e = ExperimentalIndex
     return (r.id.label('run_id'), s.id.label('source_id'), s.serial.label('serial'), s.channel.label('channel'), s.observed_start.label('observed_start'),
             case((r.id.is_(None), s.concentration), else_=r.concentration).label('concentration'), r.alpha.label('alpha'), r.created_at.label('created_at'),
             r.alpha_mode.label('alpha_mode'), r.revision_id.label('revision_id'), r.version.label('version'),
             r.result['index_original'].as_float().label('index_original'),
             r.result['index_t50'].as_float().label('index_t50'), r.result['index_auc'].as_float().label('index_auc'),
+            e.index_k_adjusted, e.index_soft_k, e.soft_min_r2, e.error.label('experimental_error'),
+            e.gamma.label('experimental_gamma'), e.soft_lambda.label('experimental_soft_lambda'), e.method_version.label('experimental_method_version'),
             r.result['raw_delta_t50'].as_float().label('raw_delta_t50'),
             r.result['raw_delta_auc'].as_float().label('raw_delta_auc'),
             r.result['fit_ref']['NormRSF'].as_float().label('ref_norm_rsf'), r.result['fit_ref']['K'].as_float().label('ref_k'),
@@ -209,6 +213,7 @@ def _batch_rows(db, batch_id):
     item, r, s = BatchItem, AnalysisRun, SourceLog
     stmt = (select(item.id.label('item_id'), item.batch_id, Batch.visibility.label('batch_visibility'), item.filename, item.status, item.error, *_summary_columns())
             .select_from(item).join(Batch, Batch.id == item.batch_id).outerjoin(r, r.id == item.run_id).outerjoin(s, s.id == item.source_id)
+            .outerjoin(ExperimentalIndex, (ExperimentalIndex.run_id == r.id) & (ExperimentalIndex.method_version == METHOD_VERSION))
             .where(item.batch_id == batch_id).order_by(item.id))
     return _serialize_rows(db, stmt)
 
@@ -315,7 +320,8 @@ def run(run_id):
                 raw_unavailable = True
                 view = 'stored'
         return render_template('run.html', **ctx, active_tab='analysis', run=item, source=source, revisions=revisions, history=history,
-                               result=result, result_view=view, raw_unavailable=raw_unavailable, display_warnings=review_warnings(result or {}))
+                               result=result, result_view=view, raw_unavailable=raw_unavailable, display_warnings=review_warnings(result or {}),
+                               experimental=get_default_experimental(db, item.id))
 
 
 @bp.post('/runs/<int:run_id>/reanalyze')
@@ -365,6 +371,7 @@ def comparison(company_id):
             abort(400)
         stmt = (select(batch_key.label('batch_id'), Batch.visibility.label('batch_visibility'), s.filename, r.status, r.error, *_summary_columns())
                 .select_from(r).join(s, s.id == r.source_id).join(Batch, Batch.id == s.batch_id)
+                .outerjoin(ExperimentalIndex, (ExperimentalIndex.run_id == r.id) & (ExperimentalIndex.method_version == METHOD_VERSION))
                 .where(r.company_id == company_id, s.company_id == company_id, *_visible_batches(db, company_id)))
         if filters['version'] == 'latest':
             latest = select(func.max(r.id)).where(r.company_id == company_id).group_by(r.source_id)
@@ -514,6 +521,7 @@ def export_results():
             source_id = run.source_id if run else item.source_id
             source = db.get(SourceLog, source_id) if source_id else None
             batch = _read_batch(db, item.batch_id) if item else _read_source_batch(db, source)
-            rows.append(record(run, source, company, item, batch=batch, view=view))
+            experimental = get_default_experimental(db, run.id) if run else None
+            rows.append(record(run, source, company, item, batch=batch, view=view, experimental=experimental))
         payload, mime = export(rows, fmt)
         return send_file(BytesIO(payload), mimetype=mime, as_attachment=True, download_name=f'indexcal-{label}.{fmt}')

@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 from openpyxl import load_workbook
 from indexcal.db import db_session, write_session
-from indexcal.models import AnalysisRun, BatchItem, Batch, CalibrationMember, SourceLog
+from indexcal.models import AnalysisRun, BatchItem, Batch, CalibrationMember, SourceLog, ExperimentalIndex
 from sqlalchemy import select
 
 from indexcal import create_app
@@ -78,6 +78,16 @@ def test_experimental_comparison_is_read_only_and_respects_visibility(app):
     for metric in ('index_original', 'index_k_adjusted', 'index_soft_k', 'index_t50'):
         assert row[metric] == pytest.approx(1)
     assert row['soft_min_r2'] > 0.99
+    exported = next(csv.DictReader(io.StringIO(original.decode('utf-8-sig'))))
+    assert float(exported['index_k_adjusted']) == pytest.approx(row['index_k_adjusted'])
+    assert float(exported['index_soft_k']) == pytest.approx(row['index_soft_k'])
+    assert float(exported['experimental_gamma']) == 0.86
+    assert float(exported['experimental_soft_lambda']) == 1
+    assert exported['experimental_method_version'] == result['method_version']
+    assert float(exported['index_auc']) == pytest.approx(1)
+    raw_export = next(csv.DictReader(io.StringIO(owner.get(f'/exports?batch_id={batch_id}&view=raw').data.decode('utf-8-sig'))))
+    for key in ('index_k_adjusted', 'index_soft_k', 'experimental_method_version'):
+        assert raw_export[key] == exported[key]
     assert preview(visitor, gamma=0, soft_lambda=0).status_code == 200
     assert preview(visitor, gamma=1.1).status_code == 400
     assert preview(visitor, gamma=True).status_code == 400
@@ -92,6 +102,37 @@ def test_experimental_comparison_is_read_only_and_respects_visibility(app):
     assert preview(owner).status_code == 200
     assert post(owner, f'/batches/{batch_id}/visibility', {'visibility': 'deleted'}).status_code in (200, 302)
     assert preview(owner).status_code == 400
+
+
+def test_missing_experimental_record_backfilled_on_restart_without_mutating_base(app):
+    client = app.test_client()
+    cid = create(client, 'missing-experimental')
+    response = post(client, f'/companies/{cid}/analysis', {'files': (io.BytesIO(make_log()), FILENAME)})
+    batch_id = int(response.location.rsplit('/', 1)[-1])
+    with app.app_context(), write_session() as db:
+        run = db.scalar(select(AnalysisRun).where(AnalysisRun.company_id == cid))
+        run_id = run.id
+        # Simulate an incomplete old snapshot: RSF parameters survive, raw curves do not.
+        original = dict(run.result)
+        original.pop('curves')
+        run.result = original
+        db.delete(db.scalar(select(ExperimentalIndex).where(ExperimentalIndex.run_id == run_id)))
+    app.extensions['indexcal_engine'].dispose()
+    config = dict(DATA_DIR=app.config['DATA_DIR'], SECRET_KEY='test-key', TESTING=True, SESSION_COOKIE_SECURE=False)
+    upgraded = create_app(config)
+    with upgraded.app_context(), db_session() as db:
+        assert db.get(AnalysisRun, run_id).result == original
+        derived = db.scalar(select(ExperimentalIndex).where(ExperimentalIndex.run_id == run_id))
+        assert derived.index_k_adjusted == pytest.approx(1)
+        assert derived.index_soft_k is None and derived.error
+        created = derived.created_at
+    row = upgraded.test_client().get(f'/batches/{batch_id}/items').json['rows'][0]
+    assert row['status'] == 'succeeded' and row['index_soft_k'] is None and row['experimental_error']
+    upgraded.extensions['indexcal_engine'].dispose()
+    restarted = create_app(config)
+    with restarted.app_context(), db_session() as db:
+        derived = db.scalar(select(ExperimentalIndex).where(ExperimentalIndex.run_id == run_id))
+        assert derived.created_at == created and derived.error
 
 
 def test_company_access_raw_batch_exports_and_history(app):
@@ -124,6 +165,8 @@ def test_company_access_raw_batch_exports_and_history(app):
     assert len(values) == 3
     data = dict(zip(values[0], values[1]))
     assert isinstance(data['index_t50'], (int, float))
+    assert data['index_k_adjusted'] == pytest.approx(1)
+    assert data['index_soft_k'] == pytest.approx(1)
     assert post(b, f'/runs/{rid}/reanalyze', {'alpha_mode': 'latest'}).status_code == 403
     assert post(a, f'/companies/{aid}/calibrations', {'kind':'manual','serial':'00000002','channel':'CH1','alpha':'1.025'}).status_code == 302
     assert a.get(f'/companies/{aid}/calibrations').status_code == 200
@@ -369,7 +412,7 @@ def test_default_off_ignores_registered_calibration_and_preserves_history(app):
         assert 'CALIBRATION_MISSING' not in continued.result['warnings']
 
 
-@pytest.mark.parametrize('old_version',[1,2,3])
+@pytest.mark.parametrize('old_version',[1,2,3,4])
 def test_existing_database_upgrades_without_losing_results(app, old_version):
     client = app.test_client()
     cid = create(client, 'migration-company')
@@ -382,11 +425,15 @@ def test_existing_database_upgrades_without_losing_results(app, old_version):
     assert post(client,f'/companies/{cid}/calibrations',{'kind':'blank','files':(io.BytesIO(raw),FILENAME)}).status_code==302
     with app.app_context(), db_session() as db:
         calibration_source = db.scalar(select(CalibrationMember.source_id))
+        original_results = dict(db.execute(select(AnalysisRun.id, AnalysisRun.result)).all())
+        assert len(db.scalars(select(ExperimentalIndex)).all()) == 2
     app.extensions['indexcal_engine'].dispose()
     with sqlite3.connect(app.config['DATA_DIR'] / 'indexcal.sqlite3') as db:
-        db.execute('DROP TABLE calibration_scenarios')
-        if old_version == 3:
-            db.execute('UPDATE indexcal_schema_version SET version=3')
+        db.execute('DROP TABLE experimental_indices')
+        if old_version < 4:
+            db.execute('DROP TABLE calibration_scenarios')
+        if old_version >= 3:
+            db.execute('UPDATE indexcal_schema_version SET version=?', (old_version,))
         else:
         # Recreate the old tables without v3 columns or their constraints.
             memo_column = ', memo TEXT NOT NULL DEFAULT \'\'' if old_version == 2 else ''
@@ -404,11 +451,20 @@ def test_existing_database_upgrades_without_losing_results(app, old_version):
     upgraded = create_app(dict(DATA_DIR=app.config['DATA_DIR'], SECRET_KEY='test-key', TESTING=True, SESSION_COOKIE_SECURE=False))
     with upgraded.app_context(), db_session() as db:
         assert db.get(Batch,bid).memo == ''
+        assert dict(db.execute(select(AnalysisRun.id, AnalysisRun.result)).all()) == original_results
+        derived = db.scalars(select(ExperimentalIndex).order_by(ExperimentalIndex.run_id)).all()
+        assert len(derived) == 2
+        assert all(row.index_k_adjusted == pytest.approx(1) and row.index_soft_k == pytest.approx(1) for row in derived)
+        created = [row.created_at for row in derived]
     reader = upgraded.test_client()
     assert reader.get(path).json['rows'] == before
     assert reader.get(before[0]['raw_url']).data == raw
-    assert reader.get(old_attempt['raw_url']).status_code==(200 if old_version == 3 else 404)
-    assert reader.get(old_attempt['detail_url']).status_code==(200 if old_version == 3 else 404)
+    assert reader.get(old_attempt['raw_url']).status_code==(200 if old_version >= 3 else 404)
+    assert reader.get(old_attempt['detail_url']).status_code==(200 if old_version >= 3 else 404)
     assert reader.get(f'/logs/{calibration_source}/download').data == raw
     with sqlite3.connect(app.config['DATA_DIR'] / 'indexcal.sqlite3') as db:
-        assert db.execute('SELECT version FROM indexcal_schema_version').fetchone() == (4,)
+        assert db.execute('SELECT version FROM indexcal_schema_version').fetchone() == (5,)
+    upgraded.extensions['indexcal_engine'].dispose()
+    restarted = create_app(dict(DATA_DIR=app.config['DATA_DIR'], SECRET_KEY='test-key', TESTING=True, SESSION_COOKIE_SECURE=False))
+    with restarted.app_context(), db_session() as db:
+        assert [row.created_at for row in db.scalars(select(ExperimentalIndex).order_by(ExperimentalIndex.run_id))] == created

@@ -7,12 +7,14 @@ from .scenarios import uncorrected_view
 
 METRICS = ('index_original', 'index_t50', 'index_auc', 't50_test', 't50_ref', 'raw_delta_t50', 'net_delta_t50', 'raw_delta_auc', 'net_delta_auc', 'k_diff_percent', 'min_r2', 'peak_test', 'peak_ref')
 FIT = ('Bottom', 'AR', 'RSF', 'K', 'NormRSF', 'R2')
-COLUMNS = ('company', 'batch_id', 'batch_memo', 'profile', 'source_id', 'run_id', 'parent_id', 'filename', 'sha256', 'serial', 'channel', 'observed_start', 'observed_end', 'concentration_pg_ml', 'alpha', 'alpha_mode', 'calibration_revision_id', 'result_view', 'stored_alpha', 'stored_alpha_mode', 'stored_calibration_revision_id', 'calculation_version', 'status', 'error', 'timestamp_repair_count', 'timestamp_repairs', 'quality_flags', *METRICS, *(f'{well}_{k}' for well in ('test', 'ref') for k in FIT))
+EXPERIMENTAL_FIELDS = ('index_k_adjusted', 'index_soft_k', 'soft_k_test', 'soft_k_ref', 'soft_min_r2')
+EXPERIMENTAL_METADATA = ('gamma', 'soft_lambda', 'method_version', 'error', 'created_at')
+COLUMNS = ('company', 'batch_id', 'batch_memo', 'profile', 'source_id', 'run_id', 'parent_id', 'filename', 'sha256', 'serial', 'channel', 'observed_start', 'observed_end', 'concentration_pg_ml', 'alpha', 'alpha_mode', 'calibration_revision_id', 'result_view', 'stored_alpha', 'stored_alpha_mode', 'stored_calibration_revision_id', 'calculation_version', 'status', 'error', 'timestamp_repair_count', 'timestamp_repairs', 'quality_flags', *METRICS, *EXPERIMENTAL_FIELDS, *(f'experimental_{key}' for key in EXPERIMENTAL_METADATA), *(f'{well}_{k}' for well in ('test', 'ref') for k in FIT))
 REPAIR_COLUMNS = ('run_id', 'source_id', 'filename', 'row', 'original', 'corrected', 'offset_seconds', 'reason')
 EXCEL_MAX_ROWS = 1_048_576
 
 
-def record(run, source, company, item=None, *, batch=None, view='stored'):
+def record(run, source, company, item=None, *, batch=None, view='stored', experimental=None):
     result = run.result or {} if run else {}
     repairs = run.repairs or [] if run else []
     row = dict(company=company.name, batch_id=batch.id if batch else None, batch_memo=batch.memo if batch else None, profile=run.profile_name if run else None,
@@ -40,6 +42,9 @@ def record(run, source, company, item=None, *, batch=None, view='stored'):
             row['quality_flags'] = '; '.join(raw['warnings'])
         except (ValueError, TypeError, KeyError, OverflowError):
             row.update(index_t50=None, index_auc=None, net_delta_t50=None, net_delta_auc=None, quality_flags='RAW_VIEW_UNAVAILABLE')
+    if experimental is not None:
+        row.update({key: getattr(experimental, key) for key in EXPERIMENTAL_FIELDS})
+        row.update({f'experimental_{key}': getattr(experimental, key) for key in EXPERIMENTAL_METADATA})
     return row
 
 

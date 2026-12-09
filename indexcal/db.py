@@ -19,9 +19,9 @@ from sqlalchemy import (
 from sqlalchemy.engine import Engine, URL
 from sqlalchemy.orm import Session
 
-from .models import Base, Scenario, utc_now
+from .models import Base, ExperimentalIndex, Scenario, utc_now
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 schema_version = Table(
     "indexcal_schema_version",
@@ -86,7 +86,11 @@ def init_db(app: Flask) -> Engine:
                     )
                 else:
                     missing = expected_tables - tables
-                    unexpected_missing = missing - {Scenario.__tablename__}
+                    migratable_tables = {
+                        ExperimentalIndex.__tablename__,
+                        Scenario.__tablename__,
+                    }
+                    unexpected_missing = missing - migratable_tables
                     if unexpected_missing:
                         missing_names = ", ".join(sorted(unexpected_missing))
                         raise RuntimeError(
@@ -104,6 +108,14 @@ def init_db(app: Flask) -> Engine:
                         raise RuntimeError(
                             "IndexCal database schema is incomplete; missing: "
                             f"{Scenario.__tablename__}"
+                        )
+                    if (
+                        ExperimentalIndex.__tablename__ in missing
+                        and version not in (1, 2, 3, 4)
+                    ):
+                        raise RuntimeError(
+                            "IndexCal database schema is incomplete; missing: "
+                            f"{ExperimentalIndex.__tablename__}"
                         )
                     if version == 1:
                         connection.exec_driver_sql("ALTER TABLE batches ADD COLUMN memo TEXT NOT NULL DEFAULT ''")
@@ -161,6 +173,15 @@ def init_db(app: Flask) -> Engine:
                             .values(version=4, applied_at=utc_now())
                         )
                         version = 4
+                    if version == 4:
+                        if ExperimentalIndex.__tablename__ in missing:
+                            ExperimentalIndex.__table__.create(connection)
+                        connection.execute(
+                            schema_version.update()
+                            .where(schema_version.c.singleton == 1)
+                            .values(version=5, applied_at=utc_now())
+                        )
+                        version = 5
                     if version != SCHEMA_VERSION:
                         raise RuntimeError(
                             "Unsupported IndexCal database schema version "

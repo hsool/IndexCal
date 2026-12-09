@@ -1,7 +1,13 @@
 (function (root) {
   'use strict';
 
-  const METRICS = Object.freeze(['index_original', 'index_t50', 'index_auc']);
+  const METRICS = Object.freeze([
+    'index_original',
+    'index_k_adjusted',
+    'index_soft_k',
+    'index_t50',
+    'index_auc',
+  ]);
 
   function finiteNumber(value) {
     return typeof value === 'number' && Number.isFinite(value);

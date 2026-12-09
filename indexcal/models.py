@@ -203,6 +203,24 @@ class AnalysisRun(Base):
     created_at: Mapped[str] = mapped_column(String(40), nullable=False, default=utc_now)
 
 
+class ExperimentalIndex(Base):
+    __tablename__ = "experimental_indices"
+
+    run_id: Mapped[int] = mapped_column(
+        ForeignKey("analysis_runs.id"), primary_key=True
+    )
+    method_version: Mapped[str] = mapped_column(String(64), primary_key=True)
+    gamma: Mapped[float] = mapped_column(Float, nullable=False)
+    soft_lambda: Mapped[float] = mapped_column(Float, nullable=False)
+    index_k_adjusted: Mapped[float | None] = mapped_column(Float, nullable=True)
+    index_soft_k: Mapped[float | None] = mapped_column(Float, nullable=True)
+    soft_k_test: Mapped[float | None] = mapped_column(Float, nullable=True)
+    soft_k_ref: Mapped[float | None] = mapped_column(Float, nullable=True)
+    soft_min_r2: Mapped[float | None] = mapped_column(Float, nullable=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[str] = mapped_column(String(40), nullable=False, default=utc_now)
+
+
 class Scenario(Base):
     __tablename__ = "calibration_scenarios"
 

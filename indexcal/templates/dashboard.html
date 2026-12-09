@@ -45,6 +45,11 @@
   </section>
   {% endif %}
 
+  <div class="dashboard-method-note" role="note">
+    <span><strong>기본 γ=0.86 / λ=1</strong> · K-adj RSF와 Soft-K RSF는 α 및 원본/저장값 전환과 독립적으로 표시됩니다.</span>
+    <button type="button" id="open-experiment-parameters" class="mini secondary">γ·λ 사용자 설정 열기</button>
+  </div>
+
   {% include 'scenario_panel.html' %}
   {% include 'index_comparison_panel.html' %}
 
@@ -56,12 +61,14 @@
       </div>
       <div class="panel-body">
         <div class="legend" aria-hidden="true">
-          <span><i class="dot rsf"></i>Norm. RSF</span>
+          <span><i class="dot rsf"></i>NormRSF</span>
+          <span><i class="dot k-adjusted"></i>K-adj RSF</span>
+          <span><i class="dot soft-k"></i>Soft-K RSF</span>
           <span><i class="dot t50"></i>ΔT50</span>
-          <span><i class="dot auc"></i>ΔAUC</span>
         </div>
         <div id="bar-chart" class="plot" role="img" aria-label="농도별 Index 비교 차트"></div>
         <p class="note">점선: Index 1.0 · 에러바: ± 표본 SD (n ≥ 2)</p>
+        <p class="note metric-availability-note" id="metric-availability-note" hidden></p>
       </div>
     </section>
 
@@ -70,9 +77,10 @@
         <h2>농도별 선형성</h2>
         <span class="spacer"></span>
         <div id="metric-picker" class="metric-picker" aria-label="회귀 지표">
-          <button type="button" data-metric="index_original">Norm. RSF</button>
+          <button type="button" data-metric="index_original">NormRSF</button>
+          <button type="button" data-metric="index_k_adjusted">K-adj RSF</button>
+          <button type="button" data-metric="index_soft_k">Soft-K RSF</button>
           <button type="button" data-metric="index_t50" class="active">ΔT50</button>
-          <button type="button" data-metric="index_auc">ΔAUC</button>
         </div>
         <label class="axis-picker" for="concentration-scale">농도축
           <select id="concentration-scale"><option value="linear">선형</option><option value="log">로그 (log₁₀)</option></select>
@@ -107,15 +115,18 @@
           <colgroup class="metric-group" span="3"></colgroup>
           <colgroup class="metric-group" span="3"></colgroup>
           <colgroup class="metric-group" span="3"></colgroup>
+          <colgroup class="metric-group" span="3"></colgroup>
           <thead>
             <tr>
               <th rowspan="2">농도 (pg/mL)</th>
               <th rowspan="2" class="num">n</th>
-              <th colspan="3" scope="colgroup" class="metric-heading rsf-heading">Norm. RSF</th>
+              <th colspan="3" scope="colgroup" class="metric-heading rsf-heading">NormRSF</th>
+              <th colspan="3" scope="colgroup" class="metric-heading k-adjusted-heading">K-adj RSF</th>
+              <th colspan="3" scope="colgroup" class="metric-heading soft-k-heading">Soft-K RSF</th>
               <th colspan="3" scope="colgroup" class="metric-heading t50-heading">ΔT50</th>
-              <th colspan="3" scope="colgroup" class="metric-heading auc-heading">ΔAUC</th>
             </tr>
             <tr>
+              <th class="num">평균</th><th class="num">SD</th><th class="num">CV</th>
               <th class="num">평균</th><th class="num">SD</th><th class="num">CV</th>
               <th class="num">평균</th><th class="num">SD</th><th class="num">CV</th>
               <th class="num">평균</th><th class="num">SD</th><th class="num">CV</th>
@@ -124,7 +135,7 @@
           <tbody id="stats-rows"></tbody>
         </table>
       </div>
-      <p class="note">CV = SD / 평균 × 100 · n=1 또는 평균 ≤ 0이면 미산출 · 농도 미입력은 집계 제외</p>
+      <p class="note">n은 해당 농도의 선택 결과 수이며, 지표 누락 시 평균 아래에 지표별 유효 n을 표시합니다. CV = SD / 평균 × 100 · 유효 n=1 또는 평균 ≤ 0이면 미산출 · 농도 미입력은 집계 제외</p>
     </section>
   </div>
 
@@ -158,9 +169,10 @@
             <th>기기 · 채널</th>
             <th class="num">농도</th>
             <th class="num">α</th>
-            <th class="num">Norm. RSF</th>
+            <th class="num">NormRSF</th>
+            <th class="num">K-adj RSF</th>
+            <th class="num">Soft-K RSF</th>
             <th class="num">ΔT50</th>
-            <th class="num">ΔAUC</th>
             <th>품질 확인 (QC)</th>
             <th>상세 · 원본</th>
           </tr>

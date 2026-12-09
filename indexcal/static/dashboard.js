@@ -2,14 +2,24 @@
   'use strict';
 
   const stats = root.IndexCalStats;
+  const DASHBOARD_METRICS = Object.freeze([
+    'index_original',
+    'index_k_adjusted',
+    'index_soft_k',
+    'index_t50',
+  ]);
   const metricLabels = {
     index_original: 'NormRSF',
+    index_k_adjusted: 'K-adj RSF',
+    index_soft_k: 'Soft-K RSF',
     index_t50: 'ΔT50',
     index_auc: 'ΔAUC',
   };
   const metricColors = {
-    index_original: '#718096',
-    index_t50: '#2871ce',
+    index_original: '#64748b',
+    index_k_adjusted: '#2871ce',
+    index_soft_k: '#8b5cf6',
+    index_t50: '#118578',
     index_auc: '#118578',
   };
   const state = {
@@ -163,6 +173,47 @@
     return cell;
   }
 
+  function metricUnavailableReason(row, metric) {
+    if (!isSucceeded(row)) return String(row.error || '분석이 완료되지 않았습니다.');
+    if (metric === 'index_t50' && state.resultView === 'raw' && row.uncorrected_t50 == null) {
+      return '보정 OFF T50 지수가 저장되지 않았습니다.';
+    }
+    if ((metric === 'index_k_adjusted' || metric === 'index_soft_k')
+        && typeof row.experimental_error === 'string' && row.experimental_error.trim()) {
+      const label = metric === 'index_k_adjusted' ? 'K-adjusted RSF:' : 'Soft-K:';
+      const matching = row.experimental_error.split(';')
+        .map(part => part.trim())
+        .filter(part => part.startsWith(label));
+      return matching.join('; ') || row.experimental_error.trim();
+    }
+    if (typeof row.error === 'string' && row.error.trim()) return row.error.trim();
+    return `${metricLabels[metric]} 계산 결과가 저장되지 않았습니다.`;
+  }
+
+  function resultMetricCell(row, metric) {
+    if (stats.finiteNumber(row[metric])) {
+      const cell = makeCell(formatNumber(row[metric], 4), 'num');
+      if (metric === 'index_soft_k' && stats.finiteNumber(row.soft_min_r2)) {
+        const diagnostic = document.createElement('small');
+        diagnostic.className = 'result-subtext';
+        diagnostic.textContent = `최소 R² ${formatNumber(row.soft_min_r2, 4)}`;
+        cell.appendChild(diagnostic);
+      }
+      const method = row.experimental_method_version;
+      if ((metric === 'index_k_adjusted' || metric === 'index_soft_k')
+          && typeof method === 'string' && method.trim()) {
+        cell.title = `계산 방법 ${method.trim()}`;
+      }
+      return cell;
+    }
+    const cell = makeCell('이용 불가', 'num metric-unavailable');
+    const reason = document.createElement('small');
+    reason.className = 'result-unavailable-reason';
+    reason.textContent = metricUnavailableReason(row, metric);
+    cell.appendChild(reason);
+    return cell;
+  }
+
   const naturalOrder = new Intl.Collator('en', {numeric: true});
   function compareResultValues(a, b, field, direction = 1) {
     const numeric = field === 'concentration';
@@ -206,7 +257,7 @@
         const header = document.createElement('tr');
         header.className = 'result-batch-header';
         const label = document.createElement('th');
-        label.colSpan = 10;
+        label.colSpan = 11;
         label.textContent = `${batchId === null ? '배치 정보 없음' : `배치 #${batchId}`} · ${batches.get(batchId).length}개 결과${row.batch_visibility === 'hidden' ? ' · 숨김' : ''}`;
         header.appendChild(label);
         fragment.appendChild(header);
@@ -258,9 +309,9 @@
         alphaCell.append(mode);
       }
       tableRow.appendChild(alphaCell);
-      tableRow.appendChild(makeCell(formatNumber(row.index_original, 4), 'num'));
-      tableRow.appendChild(makeCell(formatNumber(row.index_t50, 4), 'num'));
-      tableRow.appendChild(makeCell(formatNumber(row.index_auc, 4), 'num'));
+      for (const metric of DASHBOARD_METRICS) {
+        tableRow.appendChild(resultMetricCell(row, metric));
+      }
 
       tableRow.appendChild(qcCell(row));
 
@@ -348,7 +399,7 @@
     }
 
     const positions = grouped.map((_group, index) => index);
-    const traces = stats.METRICS.map(metric => ({
+    const traces = DASHBOARD_METRICS.map(metric => ({
       type: 'bar',
       name: metricLabels[metric],
       x: positions,
@@ -449,8 +500,16 @@
     root.Plotly.react(elements.linearityChart, traces, layout, plotConfig());
   }
 
-  function appendStatisticCell(row, value, digits) {
-    row.appendChild(makeCell(value === null ? '—' : formatNumber(value, digits), 'num'));
+  function appendStatisticCell(row, value, digits, sampleNote = '', unavailable = false) {
+    const cell = makeCell(value === null ? (unavailable ? '이용 불가' : '—') : formatNumber(value, digits), 'num');
+    if (unavailable) cell.classList.add('metric-unavailable');
+    if (sampleNote) {
+      const note = document.createElement('small');
+      note.className = 'result-subtext';
+      note.textContent = sampleNote;
+      cell.appendChild(note);
+    }
+    row.appendChild(cell);
   }
 
   function renderStatistics(grouped) {
@@ -460,7 +519,7 @@
     if (known.length === 0) {
       const row = document.createElement('tr');
       const cell = makeCell('통계를 계산할 농도 입력 결과가 없습니다.');
-      cell.colSpan = 11;
+      cell.colSpan = 14;
       row.appendChild(cell);
       fragment.appendChild(row);
     } else {
@@ -468,9 +527,10 @@
         const row = document.createElement('tr');
         row.appendChild(makeCell(formatConcentration(groupedRow.concentration), 'num'));
         row.appendChild(makeCell(String(groupedRow.n), 'num'));
-        for (const metric of stats.METRICS) {
+        for (const metric of DASHBOARD_METRICS) {
           const summary = groupedRow.metrics[metric];
-          appendStatisticCell(row, summary.mean, 4);
+          const finiteSampleNote = summary.n === groupedRow.n ? '' : `유효 n=${summary.n}`;
+          appendStatisticCell(row, summary.mean, 4, finiteSampleNote, summary.n === 0);
           appendStatisticCell(row, summary.sd, 4);
           appendStatisticCell(row, summary.cv, 2);
         }
@@ -478,6 +538,19 @@
       }
     }
     elements.statsRows.replaceChildren(fragment);
+  }
+
+  function renderMetricAvailability(selected) {
+    if (!elements.metricAvailability) return;
+    const messages = [];
+    for (const metric of DASHBOARD_METRICS) {
+      const missing = selected.filter(row => !stats.finiteNumber(row[metric]));
+      if (missing.length === 0) continue;
+      const reasons = [...new Set(missing.map(row => metricUnavailableReason(row, metric)))];
+      messages.push(`${metricLabels[metric]} ${missing.length}개 이용 불가: ${reasons.join(' / ')}`);
+    }
+    elements.metricAvailability.hidden = messages.length === 0;
+    elements.metricAvailability.textContent = messages.join(' · ');
   }
 
   function renderAnalysis() {
@@ -490,6 +563,7 @@
     renderBarChart(grouped);
     renderLinearityChart(selected, grouped, result);
     renderStatistics(grouped);
+    renderMetricAvailability(selected);
 
     if (elements.r2) elements.r2.textContent = result.r2 === null ? '—' : formatNumber(result.r2, 4);
     if (elements.regressionEquation) elements.regressionEquation.textContent = regressionEquation(result);
@@ -574,6 +648,13 @@
         panel.scrollIntoView({block: 'start'});
       }
     });
+    document.getElementById('open-experiment-parameters')?.addEventListener('click', () => {
+      const panel = document.getElementById('index-comparison-panel');
+      if (panel) {
+        panel.open = true;
+        panel.scrollIntoView({block: 'start'});
+      }
+    });
     if (elements.resultSort) elements.resultSort.addEventListener('change', () => {
       state.resultSort = elements.resultSort.value;
       renderResultRows();
@@ -603,7 +684,7 @@
         const button = event.target.closest('[data-metric]');
         if (!button || !elements.metricPicker.contains(button)) return;
         const metric = button.dataset.metric;
-        if (!stats.METRICS.includes(metric)) return;
+        if (!DASHBOARD_METRICS.includes(metric)) return;
         event.preventDefault();
         state.metric = metric;
         elements.metricPicker.querySelectorAll('[data-metric]').forEach(candidate => {
@@ -648,13 +729,22 @@
       axisNote: document.getElementById('axis-note'),
       lod: document.getElementById('lod'),
       lodNote: document.getElementById('lod-note'),
+      metricAvailability: document.getElementById('metric-availability-note'),
     };
     if (!elements.dashboard) return;
 
+    const experimentPanel = document.getElementById('index-comparison-panel');
+    // Let the experiment module initialize its Plotly placeholders while the
+    // panel is measurable, then collapse the optional controls by default.
+    if (experimentPanel) {
+      const collapseExperimentPanel = () => { experimentPanel.open = false; };
+      if (document.readyState === 'complete') root.setTimeout(collapseExperimentPanel, 0);
+      else root.addEventListener('load', collapseExperimentPanel, {once: true});
+    }
     if (elements.resultSort) state.resultSort = elements.resultSort.value;
     if (!state.externallyReplaced) setRows(parseInitialRows());
     const activeMetric = elements.metricPicker && elements.metricPicker.querySelector('[data-metric].active');
-    if (activeMetric && stats.METRICS.includes(activeMetric.dataset.metric)) {
+    if (activeMetric && DASHBOARD_METRICS.includes(activeMetric.dataset.metric)) {
       state.metric = activeMetric.dataset.metric;
     }
     if (elements.metricPicker) {

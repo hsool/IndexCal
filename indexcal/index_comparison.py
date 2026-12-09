@@ -35,6 +35,46 @@ def _wells(result):
     return preprocess(SimpleNamespace(t=test['t'], test=test['y'], ref=ref['y']))
 
 
+def _calculation_error(label, exc):
+    detail = str(exc).strip() or type(exc).__name__
+    return f'{label}: {detail}'
+
+
+def compute_experimental_candidate(
+    result, gamma=DEFAULT_GAMMA, soft_lambda=DEFAULT_SOFT_LAMBDA
+):
+    """Compute versioned candidates from one immutable stored result snapshot."""
+    candidate = dict(
+        gamma=gamma,
+        soft_lambda=soft_lambda,
+        index_k_adjusted=None,
+        index_soft_k=None,
+        soft_k_test=None,
+        soft_k_ref=None,
+        soft_min_r2=None,
+        error=None,
+    )
+    errors = []
+    try:
+        candidate['index_k_adjusted'] = k_adjusted_index(
+            result['fit_test'], result['fit_ref'], gamma
+        )
+    except Exception as exc:
+        errors.append(_calculation_error('K-adjusted RSF', exc))
+    try:
+        soft = soft_k_fit(*_wells(result), soft_lambda)
+        candidate.update(
+            index_soft_k=soft.index,
+            soft_k_test=soft.k_test,
+            soft_k_ref=soft.k_ref,
+            soft_min_r2=soft.min_r2,
+        )
+    except Exception as exc:
+        errors.append(_calculation_error('Soft-K', exc))
+    candidate['error'] = '; '.join(errors) or None
+    return candidate
+
+
 def build_index_comparison(db, company_id, payload):
     gamma = _parameter(payload, 'gamma', DEFAULT_GAMMA, 1)
     strength = _parameter(payload, 'soft_lambda', DEFAULT_SOFT_LAMBDA, 10)
@@ -55,16 +95,16 @@ def build_index_comparison(db, company_id, payload):
             row['index_t50'] = uncorrected_indices(result)['index_t50']
         except (KeyError, TypeError, ValueError, OverflowError) as exc:
             errors.append(f'ΔT50: {exc}')
-        try:
-            row['index_k_adjusted'] = k_adjusted_index(result['fit_test'], result['fit_ref'], gamma)
-        except (KeyError, TypeError, ValueError, OverflowError) as exc:
-            errors.append(f'K-adjusted RSF: {exc}')
-        try:
-            soft = soft_k_fit(*_wells(result), strength)
-            row.update(index_soft_k=soft.index, soft_k_test=soft.k_test, soft_k_ref=soft.k_ref,
-                       soft_min_r2=soft.min_r2)
-        except (KeyError, TypeError, ValueError, OverflowError, RuntimeError, np.linalg.LinAlgError) as exc:
-            errors.append(f'Soft-K: {exc}')
+        candidate = compute_experimental_candidate(result, gamma, strength)
+        row.update(
+            index_k_adjusted=candidate['index_k_adjusted'],
+            index_soft_k=candidate['index_soft_k'],
+            soft_k_test=candidate['soft_k_test'],
+            soft_k_ref=candidate['soft_k_ref'],
+            soft_min_r2=candidate['soft_min_r2'],
+        )
+        if candidate['error'] is not None:
+            errors.append(candidate['error'])
         row['error'] = '; '.join(errors) or None
         rows.append(row)
     return dict(gamma=gamma, soft_lambda=strength, method_version=METHOD_VERSION, results=rows)

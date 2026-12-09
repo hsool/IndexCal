@@ -8,15 +8,22 @@ from datetime import datetime
 from typing import Any
 
 from flask import current_app
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, select
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 from werkzeug.exceptions import Forbidden
 
 from .auth import require_write
 from .calc.calibration import calibration_member, group_calibration
+from .calc.experimental import (
+    DEFAULT_GAMMA,
+    DEFAULT_SOFT_LAMBDA,
+    METHOD_VERSION,
+)
 from .calc.indices import analyze
 from .calc.logio import ParsedLog, parse_log
-from .db import write_session
+from .db import db_session, write_session
+from .index_comparison import compute_experimental_candidate
 from .models import (
     AnalysisRun,
     Batch,
@@ -24,8 +31,10 @@ from .models import (
     CalibrationMember,
     CalibrationRevision,
     Company,
+    ExperimentalIndex,
     Profile,
     SourceLog,
+    utc_now,
 )
 
 PRODUCER_VERSION = "0.1.1"
@@ -40,6 +49,7 @@ _FILENAME_RE = re.compile(
 _ALLOWED_ANALYSIS_MODES = {"off", "latest", "history", "manual"}
 _ALLOWED_REANALYSIS_MODES = _ALLOWED_ANALYSIS_MODES | {"previous"}
 _BATCH_VISIBILITIES = {"public", "hidden", "deleted"}
+_EXPERIMENTAL_BACKFILL_BATCH_SIZE = 100
 
 
 @dataclass(slots=True)
@@ -367,11 +377,38 @@ def _new_source(
     )
 
 
+def _default_experimental_candidate(result: object) -> dict[str, object]:
+    try:
+        return compute_experimental_candidate(
+            result, DEFAULT_GAMMA, DEFAULT_SOFT_LAMBDA
+        )
+    except Exception as exc:
+        detail = str(exc).strip() or type(exc).__name__
+        return {
+            "gamma": DEFAULT_GAMMA,
+            "soft_lambda": DEFAULT_SOFT_LAMBDA,
+            "index_k_adjusted": None,
+            "index_soft_k": None,
+            "soft_k_test": None,
+            "soft_k_ref": None,
+            "soft_min_r2": None,
+            "error": f"Experimental index: {detail}",
+        }
+
+
+def get_default_experimental(
+    db: Session, run_id: int
+) -> ExperimentalIndex | None:
+    """Return the current default candidate record for an analysis run."""
+    return db.get(ExperimentalIndex, (run_id, METHOD_VERSION))
+
+
 def _complete_analysis(
     work: _AnalysisWork,
     *,
     result: dict[str, object] | None,
     error: str | None,
+    experimental: dict[str, object] | None,
 ) -> None:
     with write_session() as db:
         run = db.get(AnalysisRun, work.run_id)
@@ -383,6 +420,16 @@ def _complete_analysis(
         run.status = "succeeded" if error is None else "failed"
         run.result = result
         run.error = error
+        if error is None:
+            if experimental is None:
+                raise RuntimeError("successful analysis has no experimental index")
+            db.add(
+                ExperimentalIndex(
+                    run_id=run.id,
+                    method_version=METHOD_VERSION,
+                    **experimental,
+                )
+            )
 
         if work.item_id is not None:
             item = db.get(BatchItem, work.item_id)
@@ -419,9 +466,20 @@ def _execute_analysis(work: _AnalysisWork) -> None:
                 work.log, alpha=work.alpha, calibrated=work.calibrated
             )
         except Exception as exc:
-            _complete_analysis(work, result=None, error=_safe_error(exc))
+            _complete_analysis(
+                work,
+                result=None,
+                error=_safe_error(exc),
+                experimental=None,
+            )
         else:
-            _complete_analysis(work, result=result, error=None)
+            experimental = _default_experimental_candidate(result)
+            _complete_analysis(
+                work,
+                result=result,
+                error=None,
+                experimental=experimental,
+            )
     except Forbidden:
         _interrupt_analysis(work.run_id, work.item_id)
 
@@ -1003,6 +1061,52 @@ def set_concentration(source_id: int, value: float | None) -> None:
         source.concentration = concentration
 
 
+def backfill_experimental_indices() -> None:
+    """Add the default versioned candidate to historical successful runs."""
+    last_run_id = 0
+    while True:
+        with db_session() as db:
+            rows = db.execute(
+                select(AnalysisRun.id, AnalysisRun.result)
+                .outerjoin(
+                    ExperimentalIndex,
+                    and_(
+                        ExperimentalIndex.run_id == AnalysisRun.id,
+                        ExperimentalIndex.method_version == METHOD_VERSION,
+                    ),
+                )
+                .where(
+                    AnalysisRun.id > last_run_id,
+                    AnalysisRun.status == "succeeded",
+                    ExperimentalIndex.run_id.is_(None),
+                )
+                .order_by(AnalysisRun.id)
+                .limit(_EXPERIMENTAL_BACKFILL_BATCH_SIZE)
+            ).all()
+            snapshots = [(int(row[0]), row[1]) for row in rows]
+
+        if not snapshots:
+            return
+
+        records = []
+        for run_id, result in snapshots:
+            records.append(
+                {
+                    "run_id": run_id,
+                    "method_version": METHOD_VERSION,
+                    **_default_experimental_candidate(result),
+                    "created_at": utc_now(),
+                }
+            )
+
+        statement = sqlite_insert(ExperimentalIndex).on_conflict_do_nothing(
+            index_elements=["run_id", "method_version"]
+        )
+        with write_session() as db:
+            db.execute(statement, records)
+        last_run_id = snapshots[-1][0]
+
+
 def recover_interrupted() -> None:
     """Mark incomplete work interrupted without attempting it a second time."""
     # Startup recovery is an internal operation: no request session exists from
@@ -1029,7 +1133,9 @@ def recover_interrupted() -> None:
 
 
 __all__ = [
+    "backfill_experimental_indices",
     "create_analysis_batch",
+    "get_default_experimental",
     "publish_blank",
     "publish_manual",
     "reanalyze",

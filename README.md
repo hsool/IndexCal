@@ -1,6 +1,6 @@
 # IndexCal
 
-IndexCal은 기존 cTnI 분석기의 **Norm. RSF 차이 기반 Index**에서 나타날 수 있는 저농도 역전 현상을 보완하기 위해, Raw LOG 데이터로부터 ΔT50 및 ΔAUC 기반 Index를 계산하고 비교하는 웹 수치 변환 도구입니다.
+IndexCal은 기존 cTnI 분석기의 **Norm. RSF 차이 기반 Index**에서 나타날 수 있는 저농도 역전 현상을 비교 검토하기 위해, Raw LOG 데이터에서 Norm. RSF, K-adjusted RSF, Soft-K RSF 및 ΔT50 기반 Index를 계산하는 웹 수치 변환 도구입니다. ΔAUC는 상세 참고값 및 내보내기에 유지합니다.
 
 ## 1. 기존 Norm. RSF 방식
 
@@ -47,5 +47,9 @@ $$Index_{new}=1+200N_{Ref}\left(\exp(K_{Ref}\Delta)-1\right)$$
 | 주요 용도 | 기존 지표 비교 | 주 정량 지표 | 교차검증 |
 
 새로운 지표는 Peak 도달 여부와 분주 편차에도 영향을 받으므로 기존 지표, 반응곡선 및 품질 정보와 함께 비교합니다. 세 방식 모두 기준선은 Index 1.0입니다.
+
+## 5. 실험용 RSF 지표
+
+K-adjusted RSF는 기존 독립 4PL 피팅에서 K 차이의 영향을 조절하며, Soft-K RSF는 두 곡선의 동시 피팅에서 K 차이에 연성 제약을 적용합니다. 기본값 γ=0.86, λ=1의 결과는 분석·비교 화면에 표시하고 과거 분석에도 별도 저장합니다. 사용자 설정 비교 패널의 결과는 기존 분석에 영향을 주지 않습니다. 두 지표는 검증된 임상 판정 지표가 아닙니다.
 
 자세한 내용: [Standalone Python 계산 스크립트](standalone/indexcal.py) · [수치 검증 정책](docs/numerics.md) · [설치 및 운영 문서](docs/operations.md)

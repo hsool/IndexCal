@@ -90,7 +90,16 @@ def test_browser_actual_samples(server):
         expect(page.locator('#regression-replicates')).to_have_text('1')
         expect(page.locator('#result-rows [data-blank]')).to_have_count(0)
         expect(page.locator('#lod-note')).to_contain_text('Negative n=1')
-        assert page.locator('#result-rows tr[data-item-id]').first.locator('td').count() == 10
+        assert page.locator('#result-rows tr[data-item-id]').first.locator('td').count() == 11
+        assert page.locator('#bar-chart').evaluate('el => el.data.length') == 4
+        assert page.locator('#metric-picker [data-metric]').evaluate_all('els => els.map(el=>el.dataset.metric)') == ['index_original', 'index_k_adjusted', 'index_soft_k', 'index_t50']
+        assert page.locator('#result-rows tr[data-item-id]').first.locator('td').nth(6).inner_text() not in ('—', '미산출')
+        assert page.locator('#result-rows tr[data-item-id]').first.locator('td').nth(7).inner_text() not in ('—', '미산출')
+        for metric in ('index_k_adjusted', 'index_soft_k'):
+            page.locator(f'#metric-picker [data-metric={metric}]').click()
+            expect(page.locator(f'#metric-picker [data-metric={metric}]')).to_have_attribute('aria-pressed','true')
+            assert page.locator('#r2').inner_text() not in ('—', '')
+        page.locator('#metric-picker [data-metric=index_t50]').click()
         expect(page.locator('#result-rows tr[data-item-id]').first.locator('td').nth(3)).to_have_text('0')
         assert page.locator('#result-rows .qc-help').count() > 0
         assert page.locator('#result-rows .qc-help').first.get_attribute('title')
@@ -108,6 +117,8 @@ def test_browser_actual_samples(server):
         gamma = page.locator('#index-comparison-gamma')
         calculate = page.locator('#index-comparison-calculate')
         experiment_export = page.locator('#index-comparison-export-csv')
+        if not page.locator('#index-comparison-panel').evaluate('el => el.open'):
+            page.locator('#index-comparison-panel summary').click()
         expect(gamma).to_have_value('0.86')
         expect(page.locator('#index-comparison-soft-lambda')).to_have_value('1')
         with page.expect_response(lambda response: response.url.endswith('/index-comparison')) as preview:
@@ -281,12 +292,12 @@ def test_browser_calibration_scenarios(server):
         expect(page.locator('#result-view')).to_have_value('raw')
         result_rows=page.locator('#result-rows tr[data-item-id]')
         expect(result_rows.first.locator('td:nth-child(5)')).to_contain_text('보정 OFF')
-        raw_values=page.locator('#bar-chart').evaluate('el=>el.data[1].y.slice()')
+        raw_values=page.locator('#bar-chart').evaluate('el=>el.data.find(trace=>trace.name==="ΔT50").y.slice()')
         page.locator('#result-view').select_option('stored')
         expect(result_rows.first.locator('td:nth-child(5)')).to_contain_text('1.025')
-        page.wait_for_function('(raw)=>JSON.stringify(document.getElementById("bar-chart").data[1].y)!==JSON.stringify(raw)',arg=raw_values)
+        page.wait_for_function('(raw)=>JSON.stringify(document.getElementById("bar-chart").data.find(trace=>trace.name==="ΔT50").y)!==JSON.stringify(raw)',arg=raw_values)
         page.locator('#result-view').select_option('raw')
-        page.wait_for_function('(raw)=>JSON.stringify(document.getElementById("bar-chart").data[1].y)===JSON.stringify(raw)',arg=raw_values)
+        page.wait_for_function('(raw)=>JSON.stringify(document.getElementById("bar-chart").data.find(trace=>trace.name==="ΔT50").y)===JSON.stringify(raw)',arg=raw_values)
         with page.expect_download() as raw_download:
             page.locator('#export-selected-csv').click()
         with open(raw_download.value.path(),encoding='utf-8-sig',newline='') as stream:

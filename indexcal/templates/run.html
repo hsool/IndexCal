@@ -5,7 +5,18 @@
 {% if raw_unavailable %}<p class="notice error">미보정값을 계산할 수 없어 기존 저장값을 표시합니다.</p>{% endif %}
 <p class="muted">{{ source.filename }} · 표시 α {{ 1 if result_view == 'raw' else run.alpha }} · 저장 α {{ run.alpha }} ({{ run.alpha_mode }}) · {{ run.version }} · 농도 {{ run.concentration if run.concentration is not none else '미입력' }}</p>
 {% if result %}
-<div class="grid three">{% for label,key in [('기존 NormRSF','index_original'),('ΔT50 Index','index_t50'),('ΔAUC Index','index_auc')] %}<section class="panel metric"><small>{{ label }}</small><strong>{{ '%.4f'|format(result[key]) }}</strong></section>{% endfor %}</div>
+<div class="grid two">
+  {% for label,value in [('기존 NormRSF',result.get('index_original')),('K-adj RSF',experimental.index_k_adjusted if experimental else none),('Soft-K RSF',experimental.index_soft_k if experimental else none),('ΔT50 Index',result.get('index_t50'))] %}
+  <section class="panel metric"><small>{{ label }}</small><strong>{{ '%.4f'|format(value) if value is not none else '미산출' }}</strong></section>
+  {% endfor %}
+</div>
+<section class="panel"><h2>실험용 지표 · 참고값</h2>
+  {% if experimental %}<p class="muted">γ={{ experimental.gamma }} · λ={{ experimental.soft_lambda }} · {{ experimental.method_version }} · α와 무관</p>
+  {% if experimental.error %}<p class="notice error">{{ experimental.error }}</p>{% endif %}
+  <dl>{% for label,value in [('Soft-K TEST K',experimental.soft_k_test),('Soft-K Ref K',experimental.soft_k_ref),('Soft-K 최소 R²',experimental.soft_min_r2)] %}<dt>{{ label }}</dt><dd>{{ '%.8g'|format(value) if value is not none else '미산출' }}</dd>{% endfor %}</dl>
+  {% else %}<p class="muted">실험용 지표 미산출</p>{% endif %}
+  <p class="muted">ΔAUC Index (참고): {{ '%.4f'|format(result.get('index_auc')) if result.get('index_auc') is not none else '미산출' }}</p>
+</section>
 <section class="panel"><h2>반응곡선</h2><p class="muted">실제 경과 시각 기준. 타임스탬프 복구 건수: {{ run.repairs|length }}</p><div class="grid two"><div class="plot" id="raw-plot"></div><div class="plot" id="normalized-plot"></div></div><p class="muted"><strong>Peak 이전 신호 감소:</strong> <span id="signal-dip-summary"></span></p><script type="application/json" id="plot-data">{{ result.curves|tojson }}</script><script type="application/json" id="plot-alpha">{{ (1 if result_view == 'raw' else run.alpha)|tojson }}</script><script src="{{ url_for('web.plotly_js') }}" defer></script><script src="{{ url_for('static',filename='charts.js') }}" defer></script></section>
 <div class="grid two"><section class="panel"><h2>계산 중간값</h2><dl>{% for key in ['t50_test','t50_ref','raw_delta_t50','net_delta_t50','raw_delta_auc','net_delta_auc','k_diff_percent','min_r2','peak_test','peak_ref'] %}<dt>{{ key }}</dt><dd>{{ result[key] }}</dd>{% endfor %}</dl><h3>품질 정보</h3><div>{% for flag in display_warnings %}<span data-qc-code="{{ flag }}">{{ flag }}</span>{% endfor %}</div><script src="{{ url_for('static',filename='qc-labels.js') }}" defer></script></section><section class="panel"><h2>4PL 파라미터</h2><div class="table-wrap"><table><thead><tr><th>값</th><th>TEST</th><th>Ref</th></tr></thead><tbody>{% for k in ['Bottom','AR','RSF','K','NormRSF','R2'] %}<tr><td>{{ k }}</td><td>{{ '%.8g'|format(result.fit_test[k]) }}</td><td>{{ '%.8g'|format(result.fit_ref[k]) }}</td></tr>{% endfor %}</tbody></table></div></section></div>
 {% else %}<div class="notice error">{{ run.status }}: {{ run.error or '결과 정보가 없습니다.' }}</div>{% endif %}
