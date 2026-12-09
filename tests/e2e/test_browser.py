@@ -105,6 +105,42 @@ def test_browser_actual_samples(server):
         page.locator('#concentration-scale').select_option('linear')
         page.wait_for_function("document.getElementById('linearity-chart')._fullLayout?.xaxis.type === 'linear'")
         assert page.locator('#linearity-chart').evaluate('el => el.data[0].x.includes(0)')
+        gamma = page.locator('#index-comparison-gamma')
+        calculate = page.locator('#index-comparison-calculate')
+        experiment_export = page.locator('#index-comparison-export-csv')
+        expect(gamma).to_have_value('0.86')
+        expect(page.locator('#index-comparison-soft-lambda')).to_have_value('1')
+        with page.expect_response(lambda response: response.url.endswith('/index-comparison')) as preview:
+            calculate.click()
+        experimental = preview.value.json()
+        assert experimental['gamma'] == 0.86
+        assert len(experimental['results']) == 4
+        assert all(row['error'] is None for row in experimental['results'])
+        assert any(row['index_k_adjusted'] != pytest.approx(row['index_original']) for row in experimental['results'])
+        expect(page.locator('#index-comparison-result-rows tr')).to_have_count(4)
+        expect(page.locator('#index-comparison-bar-chart .plotly')).to_be_visible(timeout=15000)
+        regression_cells = page.locator('#index-comparison-regression-rows td').all_inner_texts()
+        assert len(regression_cells) == 5 and regression_cells[0] == '농도별 평균 회귀 R²'
+        assert all(0 <= float(value) <= 1 for value in regression_cells[1:])
+        expect(experiment_export).to_be_enabled()
+        gamma.fill('0')
+        page.locator('#index-comparison-soft-lambda').fill('0')
+        expect(experiment_export).to_be_disabled()
+        with page.expect_response(lambda response: response.url.endswith('/index-comparison')) as preview:
+            calculate.click()
+        recalculated = preview.value.json()
+        assert recalculated['soft_lambda'] == 0
+        assert all(row['index_k_adjusted'] == pytest.approx(row['index_original']) for row in recalculated['results'])
+        assert any(row['index_soft_k'] != pytest.approx(old['index_soft_k']) for row, old in zip(recalculated['results'], experimental['results']))
+        expect(experiment_export).to_be_enabled()
+        with page.expect_download() as comparison_csv:
+            experiment_export.click()
+        with open(comparison_csv.value.path(), encoding='utf-8-sig', newline='') as file:
+            experimental_rows = list(csv.DictReader(file))
+        assert len(experimental_rows) == 4
+        assert all(float(row['gamma']) == 0 for row in experimental_rows)
+        assert all(float(row['soft_lambda']) == 0 for row in experimental_rows)
+        assert all(float(row['index_k_adjusted']) == pytest.approx(float(row['index_original'])) for row in experimental_rows)
         with page.expect_download() as csv_download:
             page.locator('#export-selected-csv').click()
         assert csv_download.value.suggested_filename.endswith('.csv')

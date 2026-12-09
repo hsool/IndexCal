@@ -11,6 +11,7 @@ from .auth import create_company, unlock, lock, rotate_password, can_write
 from .services import create_analysis_batch, set_batch_memo, set_batch_visibility, upload_analysis, reanalyze, publish_manual, publish_blank, set_concentration
 from .exports import export, record
 from .scenarios import build_scenario, save_scenario, list_scenarios, load_scenario, uncorrected_view, review_warnings
+from .index_comparison import build_index_comparison
 
 bp = Blueprint('web', __name__)
 
@@ -409,6 +410,20 @@ def scenarios(company_id):
         saved = [{key: scenario[key] for key in ('id', 'name', 'mode', 'created_at')}
                  for scenario in list_scenarios(db, company_id)]
         return jsonify(scenarios=saved, revisions=[{key: getattr(revision, key) for key in ('id', 'serial', 'channel', 'revision', 'alpha')} for revision in revisions])
+
+
+@bp.post('/companies/<int:company_id>/index-comparison')
+def index_comparison(company_id):
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify(error='비교 조건을 확인하세요.'), 400
+    try:
+        with db_session() as db:
+            get_or_404(db, Company, company_id)
+            result = build_index_comparison(db, company_id, payload)
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+    return jsonify(result)
 
 
 @bp.get('/companies/<int:company_id>/scenarios/<int:scenario_id>')

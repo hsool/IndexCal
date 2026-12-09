@@ -46,6 +46,7 @@
   {% endif %}
 
   {% include 'scenario_panel.html' %}
+  {% include 'index_comparison_panel.html' %}
 
   <div class="grid dashboard-grid">
     <section class="panel">
@@ -176,3 +177,4 @@
 <script src="{{ url_for('static', filename='dashboard.js') }}" defer></script>
 <script src="{{ url_for('static', filename='dashboard-export.js') }}" defer></script>
 <script src="{{ url_for('static', filename='scenarios.js') }}" defer></script>
+<script src="{{ url_for('static', filename='index-comparison.js') }}" defer></script>

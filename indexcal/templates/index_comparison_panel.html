@@ -1,0 +1,108 @@
+<details id="index-comparison-panel" class="panel scenario-panel" open>
+  <summary class="scenario-summary">
+    <span>실험 지수 비교</span>
+    <span class="muted">선택한 성공 결과의 Norm. RSF · K 보정 RSF · Soft-K RSF · T50 지수를 α=1로 비교합니다.</span>
+  </summary>
+  <div class="scenario-body">
+    <div class="scenario-controls">
+      <div>
+        <div class="notice readonly">
+          이 계산은 읽기 전용 미리보기이며 기존 저장 결과와 보정값을 변경하지 않습니다.
+          실험 지수에는 검증된 검출 임계값이 없습니다.
+        </div>
+        <p class="note">모든 지수는 현재 결과 표시 기준과 무관하게 α=1로 계산합니다. 같은 원본에서는 분석 버전 하나만 선택할 수 있습니다.</p>
+      </div>
+      <form id="index-comparison-form"
+            data-url="{{ url_for('web.index_comparison', company_id=company.id) }}">
+        <div class="scenario-form-grid">
+          <label for="index-comparison-gamma">γ (K 영향 조절)
+            <input id="index-comparison-gamma" name="gamma" type="number" value="0.86"
+                   min="0" max="1" step="0.01" inputmode="decimal" required>
+          </label>
+          <label for="index-comparison-soft-lambda">λ (Soft-K 강도)
+            <input id="index-comparison-soft-lambda" name="soft_lambda" type="number" value="1"
+                   min="0" max="10" step="0.1" inputmode="decimal" required>
+          </label>
+        </div>
+        <div class="scenario-form-actions">
+          <button type="submit" id="index-comparison-calculate">계산</button>
+          <progress id="index-comparison-progress" hidden>계산 중</progress>
+          <span id="index-comparison-request-status" class="muted" role="status" aria-live="polite"></span>
+        </div>
+        <p class="note">γ=0은 원래 TEST 적합 결과이며, γ=1은 TEST 적합 시간을 REF 유효 속도로 평가합니다. γ는 두 결과의 선형 혼합 비율이 아닙니다.</p>
+      </form>
+    </div>
+
+    <div id="index-comparison-message" class="notice" role="status" aria-live="polite" hidden></div>
+
+    <section class="scenario-results" aria-labelledby="index-comparison-results-title">
+      <div class="panel-head">
+        <h3 id="index-comparison-results-title">선택 결과별 지수</h3>
+        <span id="index-comparison-selection-count" class="chip">0개 선택</span>
+        <span id="index-comparison-method-version" class="muted">계산 전</span>
+        <span class="spacer"></span>
+        <button type="button" id="index-comparison-export-csv" class="secondary" disabled>실험 지수 CSV</button>
+      </div>
+      <div class="table-wrap scenario-result-table">
+        <table>
+          <thead>
+            <tr>
+              <th>분석</th>
+              <th>파일</th>
+              <th>원본 · 배치</th>
+              <th>기기 · 채널</th>
+              <th class="num">농도</th>
+              <th class="num">Norm. RSF</th>
+              <th class="num">K 보정 RSF</th>
+              <th class="num">Soft-K RSF</th>
+              <th class="num">T50 지수</th>
+              <th class="num">실제 ΔT50 (초)</th>
+              <th>Soft-K 진단</th>
+              <th>상태</th>
+            </tr>
+          </thead>
+          <tbody id="index-comparison-result-rows"></tbody>
+        </table>
+      </div>
+      <p class="note">Soft-K 진단은 K(test) / K(ref), 차이 ΔK 및 계산에 사용한 최소 R²를 표시합니다. 누락값은 다른 값으로 대체하지 않습니다.</p>
+    </section>
+
+    <section class="scenario-chart-panel" aria-labelledby="index-comparison-chart-title">
+      <div class="panel-head">
+        <h3 id="index-comparison-chart-title">농도별 네 지수 비교</h3>
+        <span id="index-comparison-common-count" class="muted">공통 유한 결과 0개</span>
+      </div>
+      <div id="index-comparison-bar-chart" class="plot scenario-plot" role="img" aria-label="농도별 실험 지수 평균과 표본 표준편차 비교 차트"></div>
+    </section>
+
+    <section class="scenario-statistics" aria-labelledby="index-comparison-statistics-title">
+      <div class="panel-head">
+        <h3 id="index-comparison-statistics-title">농도별 공통 결과 통계</h3>
+        <span class="muted">네 지수가 모두 유한한 동일 결과의 평균 · 표본 SD</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th rowspan="2" class="num">농도</th>
+              <th rowspan="2" class="num">n</th>
+              <th colspan="2" class="num">Norm. RSF</th>
+              <th colspan="2" class="num">K 보정 RSF</th>
+              <th colspan="2" class="num">Soft-K RSF</th>
+              <th colspan="2" class="num">T50 지수</th>
+            </tr>
+            <tr>
+              <th class="num">평균</th><th class="num">SD</th>
+              <th class="num">평균</th><th class="num">SD</th>
+              <th class="num">평균</th><th class="num">SD</th>
+              <th class="num">평균</th><th class="num">SD</th>
+            </tr>
+          </thead>
+          <tbody id="index-comparison-stats-rows"></tbody>
+          <tfoot id="index-comparison-regression-rows"></tfoot>
+        </table>
+      </div>
+      <p class="note">표본 SD는 n ≥ 2일 때만 표시하며 R²는 3개 이상 농도별 평균의 회귀값입니다. 오류, 농도 누락 또는 네 지수 중 하나라도 누락·비유한인 결과는 모든 방법의 통계에서 함께 제외합니다.</p>
+    </section>
+  </div>
+</details>

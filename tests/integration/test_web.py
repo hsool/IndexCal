@@ -52,6 +52,48 @@ def create(client, name):
     return int(response.location.split('/')[2])
 
 
+def test_experimental_comparison_is_read_only_and_respects_visibility(app):
+    owner, visitor = app.test_client(), app.test_client()
+    cid, other = create(owner, 'experimental'), create(visitor, 'other-experimental')
+    raw = make_log()
+    response = post(owner, f'/companies/{cid}/analysis', {
+        'files': (io.BytesIO(raw), FILENAME), 'concentration_0': '1', 'alpha_mode': 'off',
+    })
+    assert response.status_code == 302
+    batch_id = int(response.location.rsplit('/', 1)[-1])
+    original = owner.get(f'/exports?batch_id={batch_id}').data
+    run_id = int(next(csv.DictReader(io.StringIO(original.decode('utf-8-sig'))))['run_id'])
+
+    def preview(client, company=cid, **params):
+        return client.post(f'/companies/{company}/index-comparison',
+                           json={'run_ids': [run_id], **params},
+                           headers={'X-CSRFToken': token(client)})
+
+    response = preview(visitor)
+    assert response.status_code == 200
+    result = response.json
+    assert result['gamma'] == 0.86 and result['soft_lambda'] == 1
+    row = result['results'][0]
+    assert row['error'] is None and row['concentration'] == 1
+    for metric in ('index_original', 'index_k_adjusted', 'index_soft_k', 'index_t50'):
+        assert row[metric] == pytest.approx(1)
+    assert row['soft_min_r2'] > 0.99
+    assert preview(visitor, gamma=0, soft_lambda=0).status_code == 200
+    assert preview(visitor, gamma=1.1).status_code == 400
+    assert preview(visitor, gamma=True).status_code == 400
+    assert preview(visitor, soft_lambda='nan').status_code == 400
+    assert preview(visitor, run_ids=[run_id, run_id]).status_code == 400
+    assert preview(visitor, company=other).status_code == 400
+    assert owner.get(f'/exports?batch_id={batch_id}').data == original
+    assert visitor.post(f'/companies/{cid}/index-comparison', json={'run_ids': [run_id]}).status_code == 400
+
+    assert post(owner, f'/batches/{batch_id}/visibility', {'visibility': 'hidden'}).status_code in (200, 302)
+    assert preview(visitor).status_code == 400
+    assert preview(owner).status_code == 200
+    assert post(owner, f'/batches/{batch_id}/visibility', {'visibility': 'deleted'}).status_code in (200, 302)
+    assert preview(owner).status_code == 400
+
+
 def test_company_access_raw_batch_exports_and_history(app):
     a, b = app.test_client(), app.test_client()
     aid, bid = create(a, 'a-company'), create(b, 'b-company')
