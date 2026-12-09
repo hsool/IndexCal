@@ -11,6 +11,7 @@
   const retry = document.querySelector('#retry-failed');
   const submit = document.querySelector('#analysis-submit');
   const reset = document.querySelector('#new-upload');
+  const sortQueue = document.querySelector('#sort-queue');
   const csrf = form.querySelector('input[name=csrf_token]').value;
   const memoForm = document.querySelector('#batch-memo-form');
   const visibilityForm = document.querySelector('#batch-visibility-form');
@@ -30,6 +31,17 @@
   const setStatus = text => { status.textContent = text; };
   const canEdit = item => !busy && ['pending','failed','interrupted'].includes(item.state);
   const control = (row, key) => row.querySelector(`[data-option="${key}"]`);
+  const filenameOrder = new Intl.Collator('en', {numeric: true});
+  const logName = /^LOG_(\d+)_CH(\d+)_(\d{8}_\d{6})\.csv$/;
+  const compareText = (a,b) => filenameOrder.compare(a,b) || (a < b ? -1 : a > b ? 1 : 0);
+  function compareFilenames(a, b) {
+    const matchA = logName.exec(a), matchB = logName.exec(b);
+    if (Boolean(matchA) !== Boolean(matchB)) return matchA ? -1 : 1;
+    if (matchA && matchB) {
+      return compareText(matchA[1],matchB[1]) || compareText(matchA[2],matchB[2]) || compareText(matchA[3],matchB[3]);
+    }
+    return compareText(a,b);
+  }
   function options(item) {
     const row = item.element;
     const mode = control(row,'alpha_mode'), revision = control(row,'revision_id'), alpha = control(row,'alpha');
@@ -72,6 +84,7 @@
     retry.disabled = busy || uncertain || !hasRetry;
     if (reset) reset.disabled = busy;
     input.disabled = busy || uncertain;
+    sortQueue.disabled = busy || uncertain || queue.length < 2;
     const bulk = document.querySelector('#bulk-concentration'), apply = document.querySelector('#apply-concentration');
     const editableCount=queue.filter(canEdit).length;
     if(bulk) bulk.disabled=busy || editableCount===0;
@@ -109,7 +122,7 @@
   function addFiles(files) {
     if(busy||uncertain)return;
     let skipped=0;
-    for(const file of files){
+    for(const file of [...files].sort((a,b)=>compareFilenames(a.name,b.name))){
       if(queue.length>=maxItems||file.size>maxFile||!file.name.toLowerCase().endsWith('.csv')||queue.some(i=>i.file&&i.file.name===file.name&&i.file.size===file.size&&i.file.lastModified===file.lastModified)){skipped++;continue;}
       addItem(file);
     }
@@ -118,6 +131,13 @@
   input.addEventListener('change',()=>{addFiles(input.files);input.value='';});
   drop.addEventListener('dragover',event=>event.preventDefault());
   drop.addEventListener('drop',event=>{event.preventDefault();addFiles(event.dataTransfer.files);});
+  sortQueue.addEventListener('click',()=>{
+    if(busy||uncertain)return;
+    queue.sort((a,b)=>compareFilenames(a.file?.name||a.filename,b.file?.name||b.filename));
+    for(const item of queue)table.append(item.element);
+    setStatus('전체 대기열을 기기 번호 → 채널 → 파일 시각 순으로 정렬했습니다. 입력값은 그대로 유지됩니다.');
+    refresh();
+  });
   document.querySelector('#apply-concentration')?.addEventListener('click',()=>{
     const bulk=document.querySelector('#bulk-concentration');if(!bulk.validity.valid)return;
     queue.filter(canEdit).forEach(item=>{control(item.element,'concentration').value=bulk.value;});refresh();

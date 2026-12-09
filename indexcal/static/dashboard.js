@@ -16,6 +16,7 @@
     rows: [],
     selected: new Set(),
     metric: 'index_t50',
+    resultSort: 'original',
     concentrationScale: 'linear',
     initialized: false,
     externallyReplaced: false,
@@ -150,6 +151,27 @@
     return cell;
   }
 
+  const naturalOrder = new Intl.Collator('en', {numeric: true});
+  function compareResultValues(a, b, field, direction = 1) {
+    const numeric = field === 'concentration';
+    const present = value => numeric ? stats.finiteNumber(value) : typeof value === 'string' && value !== '';
+    // Missing values are always last, even for descending sorts.
+    if (present(a) !== present(b)) return present(a) ? -1 : 1;
+    if (!present(a)) return 0;
+    const order = numeric ? a - b : naturalOrder.compare(a, b) || (a < b ? -1 : a > b ? 1 : 0);
+    return direction * order;
+  }
+
+  function compareResults(a, b) {
+    if (state.resultSort === 'original') return a.index - b.index;
+    const [field, order] = state.resultSort.split(':');
+    return compareResultValues(a.row[field], b.row[field], field, order === 'desc' ? -1 : 1)
+      || compareResultValues(a.row.serial, b.row.serial, 'serial')
+      || compareResultValues(a.row.channel, b.row.channel, 'channel')
+      || compareResultValues(a.row.measurement_time, b.row.measurement_time, 'measurement_time')
+      || a.index - b.index;
+  }
+
   function renderResultRows() {
     if (!elements.resultRows) return;
     const fragment = document.createDocumentFragment();
@@ -163,6 +185,7 @@
     // Keep reanalysis results with their original batch, even when their run
     // IDs are newer than the other batches displayed on this screen.
     const groups = [...batches.entries()].sort(([a], [b]) => (b ?? -1) - (a ?? -1));
+    for (const [, entries] of groups) entries.sort(compareResults);
     let previousBatch = undefined;
     for (const {row, index} of groups.flatMap(([, entries]) => entries)) {
       const batchId = row.batch_id ?? null;
@@ -519,6 +542,10 @@
 
   function bindEvents() {
     if (elements.resultRows) elements.resultRows.addEventListener('change', onResultChange);
+    if (elements.resultSort) elements.resultSort.addEventListener('change', () => {
+      state.resultSort = elements.resultSort.value;
+      renderResultRows();
+    });
     if (elements.concentrationScale) elements.concentrationScale.addEventListener('change', () => {
       state.concentrationScale = elements.concentrationScale.value === 'log' ? 'log' : 'linear';
       renderAnalysis();
@@ -572,6 +599,7 @@
     elements = {
       dashboard: document.getElementById('dashboard'),
       resultRows: document.getElementById('result-rows'),
+      resultSort: document.getElementById('result-sort'),
       selectedCount: document.getElementById('selected-count'),
       selectAll: document.getElementById('select-all'),
       clearResults: document.getElementById('clear-results'),
@@ -591,6 +619,7 @@
     };
     if (!elements.dashboard) return;
 
+    if (elements.resultSort) state.resultSort = elements.resultSort.value;
     if (!state.externallyReplaced) setRows(parseInitialRows());
     const activeMetric = elements.metricPicker && elements.metricPicker.querySelector('[data-metric].active');
     if (activeMetric && stats.METRICS.includes(activeMetric.dataset.metric)) {

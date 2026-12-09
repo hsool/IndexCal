@@ -152,6 +152,78 @@ def synthetic_log(test_mid=170):
     return ('\n'.join(lines)+'\n').encode()
 
 
+def test_browser_upload_and_result_sorting(server):
+    data = synthetic_log()
+    first = 'LOG_20_CH2_20261208_170002.csv'
+    late = 'LOG_2_CH10_20261208_170001.csv'
+    early = 'LOG_2_CH2_20261208_170000.csv'
+    middle = 'LOG_2_CH2_20261208_170001.csv'
+    single = 'LOG_1_CH1_20261208_170000.csv'
+    def file(name):
+        return {'name': name, 'mimeType': 'text/csv', 'buffer': data}
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page(accept_downloads=True)
+        register(page, server, '정렬 테스트')
+        queue = page.locator('#file-options tr')
+        names = page.locator('#file-options [data-filename]')
+        page.locator('#log-files').set_input_files(file(first))
+        concentration(page, 0, 9)
+        queue.first.locator('[data-option=alpha_mode]').select_option('manual')
+        queue.first.locator('[data-option=alpha]').fill('1.025')
+        transfer = page.evaluate_handle('''({names, data}) => {
+          const transfer = new DataTransfer();
+          for (const name of names) transfer.items.add(new File([data], name, {type:'text/csv'}));
+          return transfer;
+        }''', {'names': [late, middle, early], 'data': data.decode()})
+        page.locator('#drop-zone').dispatch_event('drop', {'dataTransfer': transfer})
+        expect(names).to_have_text([first, early, middle, late])
+        concentration(page, 1, 0)
+        concentration(page, 2, 3)
+        page.locator('#log-files').set_input_files(file(single))
+        expect(names).to_have_text([first, early, middle, late, single])
+        concentration(page, 4, 2)
+        page.locator('#sort-queue').click()
+        expect(names).to_have_text([single, early, middle, late, first])
+        assert queue.last.locator('[data-option=concentration]').input_value() == '9'
+        assert queue.last.locator('[data-option=alpha_mode]').input_value() == 'manual'
+        assert queue.last.locator('[data-option=alpha]').input_value() == '1.025'
+        page.locator('#analysis-submit').click()
+        expect(page.locator('#upload-status')).to_contain_text('성공 5개')
+        results = page.locator('#result-rows tr[data-item-id]')
+        result_names = results.locator('td:nth-child(2) a')
+        expect(result_names).to_have_text([single, early, middle, late, first])
+        page.locator('#clear-results').click()
+        results.filter(has_text=early).locator('[data-select]').check()
+        sort = page.locator('#result-sort')
+        orders = {
+            'serial:desc': [first, early, middle, late, single],
+            'serial:asc': [single, early, middle, late, first],
+            'channel:desc': [late, early, middle, first, single],
+            'channel:asc': [single, early, middle, first, late],
+            'concentration:asc': [early, single, middle, first, late],
+            'concentration:desc': [first, middle, single, early, late],
+            'original': [single, early, middle, late, first],
+        }
+        for mode, expected in orders.items():
+            sort.select_option(mode)
+            expect(result_names).to_have_text(expected)
+            assert page.evaluate('IndexCalDashboard.selectedRows().map(r=>r.filename)') == [early]
+        page.locator('#result-sort').select_option('concentration:desc')
+        with page.expect_download() as download:
+            page.locator('#export-selected-csv').click()
+        with open(download.value.path(), encoding='utf-8-sig', newline='') as f:
+            rows = list(csv.DictReader(f))
+            assert len(rows) == 1 and rows[0]['filename'] == early
+            assert float(rows[0]['concentration_pg_ml']) == 0
+        page.goto(server+'/companies/1/comparison')
+        expect(results).to_have_count(5)
+        sort.select_option('concentration:asc')
+        expect(result_names).to_have_text(orders['concentration:asc'])
+        browser.close()
+
+
 def test_browser_bulk_64_retry_and_selected_stats(server):
     data=[synthetic_log(170-(i%4)*4+(i//4)%3) for i in range(64)]
     files=[{'name':f'LOG_{i+1:011d}_CH1_20261208_170000.csv','mimeType':'text/csv','buffer': b'invalid CSV' if i in (22,47) else data[i]} for i in range(64)]
@@ -205,6 +277,8 @@ def test_browser_bulk_64_retry_and_selected_stats(server):
         assert reanalyzed.ok
         page.goto(server+'/companies/1/comparison?version=latest')
         expect(page.locator('.result-batch-header')).to_have_text(['배치 #2 · 1개 결과','배치 #1 · 64개 결과'])
+        assert page.locator('#result-rows tr[data-batch-id]').evaluate_all('rows=>rows.map(row=>row.dataset.batchId)') == ['2']+['1']*64
+        page.locator('#result-sort').select_option('concentration:desc')
         assert page.locator('#result-rows tr[data-batch-id]').evaluate_all('rows=>rows.map(row=>row.dataset.batchId)') == ['2']+['1']*64
         page.locator('#clear-results').click()
         page.locator('#result-rows tr[data-batch-id="2"] [data-select]').check()

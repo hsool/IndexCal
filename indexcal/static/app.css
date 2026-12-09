@@ -837,6 +837,17 @@ summary {
   margin-left: auto;
 }
 
+.result-sort-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin: 0;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.result-sort-control select { width: auto; margin: 0; padding: 4px 6px; font-size: 11px; }
+
 .select-all {
   display: inline-flex;
   align-items: center;

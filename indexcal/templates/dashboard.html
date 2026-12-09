@@ -125,6 +125,17 @@
       <h2>파일별 결과</h2>
       <span class="muted">배치별 묶음</span>
       <div class="result-selection-controls">
+        <label class="result-sort-control" for="result-sort">배치 내 정렬
+          <select id="result-sort">
+            <option value="original">기존 순서</option>
+            <option value="serial:asc">기기 번호 오름차순</option>
+            <option value="serial:desc">기기 번호 내림차순</option>
+            <option value="channel:asc">채널 오름차순</option>
+            <option value="channel:desc">채널 내림차순</option>
+            <option value="concentration:asc">농도 오름차순</option>
+            <option value="concentration:desc">농도 내림차순</option>
+          </select>
+        </label>
         <label class="select-all"><input type="checkbox" id="select-all"> 전체 선택</label>
         <button type="button" id="clear-results" class="mini secondary">선택 해제</button>
       </div>
