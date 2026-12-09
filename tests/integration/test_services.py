@@ -101,10 +101,10 @@ def test_upload_freezes_latest_revision_and_isolates_item_failures(
             company_id,
             profile_id,
             [
-                {"filename": _filename(second=0), "raw": good_one},
-                {"filename": _filename(second=1), "raw": good_two},
-                {"filename": _filename(second=2), "raw": broken},
-                {"filename": _filename(second=3), "raw": _raw(3)},
+                {"filename": _filename(second=0), "raw": good_one, "alpha_mode": "latest"},
+                {"filename": _filename(second=1), "raw": good_two, "alpha_mode": "latest"},
+                {"filename": _filename(second=2), "raw": broken, "alpha_mode": "latest"},
+                {"filename": _filename(second=3), "raw": _raw(3), "alpha_mode": "latest"},
                 {"filename": "FIT_23003560002_CH1.csv", "raw": b"fit"},
             ],
         )

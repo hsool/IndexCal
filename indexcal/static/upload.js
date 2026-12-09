@@ -105,7 +105,7 @@
     if(previous){
       concentration.value=previous.concentration??'';
       if(previous.alpha_mode==null){const choice=document.createElement('option');choice.value='';choice.textContent='보정 방식 다시 선택';mode.prepend(choice);mode.required=true;mode.value='';}
-      else mode.value=['manual','history'].includes(previous.alpha_mode)?previous.alpha_mode:'latest';
+      else mode.value=['off','latest','manual','history'].includes(previous.alpha_mode)?previous.alpha_mode:'off';
       revision.value=previous.revision_id??'';alpha.value=previous.alpha??'';
     }
     identify(item);
@@ -172,7 +172,7 @@
     const visibilityStatus=document.querySelector('#batch-visibility-status');visibilityStatus.textContent='공개';visibilityStatus.classList.remove('warn');
     memoStatus.textContent='';
     document.querySelector('#batch-memo-panel').hidden=false;
-    document.querySelectorAll('[data-batch-export]').forEach(link=>{const href=new URL(link.getAttribute('href'),location.href);href.searchParams.delete('company_id');href.searchParams.set('batch_id',bid);link.href=href.toString();link.hidden=false;});
+    document.querySelectorAll('[data-batch-export]').forEach(link=>{const href=new URL(link.getAttribute('href'),location.href);href.searchParams.delete('company_id');href.searchParams.set('batch_id',bid);href.searchParams.set('view',window.IndexCalDashboard.resultView());link.href=href.toString();link.hidden=false;});
   }
   async function run(items) {
     if(busy||savingMemo||uncertain||!items.length||!valid(items))return;

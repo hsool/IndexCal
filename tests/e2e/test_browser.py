@@ -242,6 +242,27 @@ def test_browser_calibration_scenarios(server):
         expect(page.locator('#upload-status')).to_contain_text('성공 3개')
         batch_url=page.url
         original=page.request.get(batch_url+'/items').json()['rows']
+        expect(page.locator('#result-view')).to_have_value('raw')
+        result_rows=page.locator('#result-rows tr[data-item-id]')
+        expect(result_rows.first.locator('td:nth-child(5)')).to_contain_text('보정 OFF')
+        raw_values=page.locator('#bar-chart').evaluate('el=>el.data[1].y.slice()')
+        page.locator('#result-view').select_option('stored')
+        expect(result_rows.first.locator('td:nth-child(5)')).to_contain_text('1.025')
+        page.wait_for_function('(raw)=>JSON.stringify(document.getElementById("bar-chart").data[1].y)!==JSON.stringify(raw)',arg=raw_values)
+        page.locator('#result-view').select_option('raw')
+        page.wait_for_function('(raw)=>JSON.stringify(document.getElementById("bar-chart").data[1].y)===JSON.stringify(raw)',arg=raw_values)
+        with page.expect_download() as raw_download:
+            page.locator('#export-selected-csv').click()
+        with open(raw_download.value.path(),encoding='utf-8-sig',newline='') as stream:
+            exported=list(csv.DictReader(stream))
+        assert all(float(row['alpha'])==1 and float(row['stored_alpha'])==1.025 and row['result_view']=='raw' for row in exported)
+        assert abs(float(exported[0]['index_t50'])-original[0]['uncorrected_t50'])<1e-12
+        page.locator('#result-view').select_option('stored')
+        with page.expect_download() as stored_download:
+            page.locator('#export-selected-csv').click()
+        with open(stored_download.value.path(),encoding='utf-8-sig',newline='') as stream:
+            assert all(float(row['alpha'])==1.025 and row['result_view']=='stored' for row in csv.DictReader(stream))
+        page.locator('#result-view').select_option('raw')
         csrf=page.locator('#dashboard-csrf').input_value()
         for serial,alpha in (('0001','1.02'),('0001','1.03'),('0002','0.99')):
             result=page.request.post(server+'/companies/1/calibrations',form={'csrf_token':csrf,'kind':'manual','serial':serial,'channel':'CH1','alpha':alpha})

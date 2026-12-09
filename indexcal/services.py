@@ -28,7 +28,7 @@ from .models import (
     SourceLog,
 )
 
-PRODUCER_VERSION = "0.1.0"
+PRODUCER_VERSION = "0.1.1"
 _INTERRUPTED_ERROR = "processing was interrupted by an application restart"
 _AUTHORIZATION_INTERRUPTED_ERROR = (
     "processing was interrupted because write authorization changed"
@@ -37,7 +37,7 @@ _FILENAME_RE = re.compile(
     r"\ALOG_(?P<serial>\d+)_(?P<channel>CH\d+)_"
     r"(?P<date>\d{8})_(?P<time>\d{6})\.csv\Z"
 )
-_ALLOWED_ANALYSIS_MODES = {"latest", "history", "manual"}
+_ALLOWED_ANALYSIS_MODES = {"off", "latest", "history", "manual"}
 _ALLOWED_REANALYSIS_MODES = _ALLOWED_ANALYSIS_MODES | {"previous"}
 _BATCH_VISIBILITIES = {"public", "hidden", "deleted"}
 
@@ -64,7 +64,7 @@ class _AnalysisWork:
     item_id: int | None
     log: ParsedLog
     alpha: float
-    calibrated: bool
+    calibrated: bool | None
 
 
 def _positive_id(value: object, name: str) -> int:
@@ -191,12 +191,12 @@ def _prepare_analysis_entries(entries: object) -> list[_PreparedEntry]:
         filename = entry["filename"]
         raw = entry["raw"]
         concentration = revision_id = alpha = None
-        alpha_mode = entry.get("alpha_mode", "latest")
+        alpha_mode = entry.get("alpha_mode", "off")
         option_error = None
         try:
             concentration = _concentration(entry.get("concentration"))
             if not isinstance(alpha_mode, str) or alpha_mode not in _ALLOWED_ANALYSIS_MODES:
-                raise ValueError("alpha_mode must be latest, history, or manual")
+                raise ValueError("alpha_mode must be off, latest, history, or manual")
             revision_id = _optional_positive_id(entry.get("revision_id") or None, "revision_id")
             alpha = _positive_number(entry.get("alpha"), "alpha") if entry.get("alpha") is not None else None
             if alpha_mode == "history" and revision_id is None:
@@ -278,10 +278,14 @@ def _resolve_calibration(
     revision_id: int | None,
     alpha: float | None,
     previous: AnalysisRun | None = None,
-) -> tuple[float, int | None, bool]:
+) -> tuple[float, int | None, bool | None]:
+    if alpha_mode == "off":
+        return 1.0, None, None
     if alpha_mode == "previous":
         if previous is None:
             raise ValueError("previous mode requires an existing analysis run")
+        if previous.alpha_mode == "off" or (isinstance(previous.result, dict) and previous.result.get("calibration_enabled") is False):
+            return previous.alpha, previous.revision_id, None
         calibrated = None
         if isinstance(previous.result, dict):
             result_calibrated = previous.result.get("calibrated")
@@ -298,6 +302,8 @@ def _resolve_calibration(
                 break
             origin = parent
         if calibrated is None:
+            if origin.alpha_mode == "off":
+                return previous.alpha, previous.revision_id, None
             calibrated = (
                 origin.revision_id is not None or origin.alpha_mode == "manual"
             )
@@ -702,7 +708,7 @@ def upload_analysis(
 def reanalyze(
     run_id: int,
     profile_id: int | None,
-    alpha_mode: str = "latest",
+    alpha_mode: str = "off",
     revision_id: int | None = None,
     alpha: float | None = None,
 ) -> int:
@@ -710,7 +716,7 @@ def reanalyze(
     run_id = _positive_id(run_id, "run_id")
     profile_id = _optional_positive_id(profile_id, "profile_id")
     if alpha_mode not in _ALLOWED_REANALYSIS_MODES:
-        raise ValueError("alpha_mode must be latest, history, manual, or previous")
+        raise ValueError("alpha_mode must be off, latest, history, manual, or previous")
     revision_id = _optional_positive_id(revision_id, "revision_id")
     effective_manual_alpha = (
         _positive_number(alpha, "alpha") if alpha is not None else None

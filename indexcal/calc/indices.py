@@ -72,7 +72,7 @@ def _raw_curves(log: object) -> dict[str, dict[str, list[float]]]:
 
 
 def analyze(
-    log: object, alpha: float = 1.0, calibrated: bool = False
+    log: object, alpha: float = 1.0, calibrated: bool | None = None
 ) -> dict[str, object]:
     """Calculate the three report-v6 indices and their numeric QC inputs."""
     if isinstance(alpha, bool):
@@ -125,7 +125,8 @@ def analyze(
         min_r2,
         test.peak_ok,
         ref.peak_ok,
-        bool(calibrated),
+        calibrated,
+        k_diff_percent,
     )
     if not isinstance(warning_values, list) or not all(
         isinstance(value, str) for value in warning_values
@@ -150,6 +151,7 @@ def analyze(
     return {
         "alpha": effective_alpha,
         "calibrated": bool(calibrated),
+        "calibration_enabled": calibrated is not None,
         "index_original": index_original,
         "index_t50": index_t50,
         "index_auc": index_auc,

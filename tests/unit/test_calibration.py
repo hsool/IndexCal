@@ -109,3 +109,14 @@ def test_quality_flags_append_independent_warnings():
         "FIT_R2_LOW",
         "CALIBRATION_MISSING",
     ]
+
+
+@pytest.mark.parametrize('difference, expected', [(5, False), (-5, False), (5.01, True), (-7, True)])
+def test_provisional_kinetic_warning(difference, expected):
+    flags = quality_flags(1.0, 1.0, 1.0, True, True, None, difference)
+    assert ('K_DIFF_HIGH' in flags) == expected
+    assert 'CALIBRATION_MISSING' not in flags
+
+
+def test_reverse_direction_mismatch():
+    assert 'INDEX_DIRECTION_MISMATCH' in quality_flags(1.05, .98, 1, True, True, None)

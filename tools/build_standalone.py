@@ -13,7 +13,7 @@ FIELDS = (
     'alpha_mode', 'calibration_n', 'calibration_sd',
     'index_original', 'index_t50', 'index_auc', 't50_test', 't50_ref',
     'raw_delta_t50', 'net_delta_t50', 'raw_delta_auc', 'net_delta_auc',
-    'min_r2', 'timestamp_repairs', 'warnings', 'status', 'error',
+    'k_diff_percent', 'min_r2', 'timestamp_repairs', 'warnings', 'status', 'error',
 )
 
 
@@ -34,7 +34,7 @@ def main():
     parser = argparse.ArgumentParser(description='Calculate IndexCal indices from LOG CSV files.')
     parser.add_argument('files', nargs='+', type=Path, help='One or more original LOG CSV files')
     calibration = parser.add_mutually_exclusive_group()
-    calibration.add_argument('--alpha', type=float, default=None, help='Explicit time calibration multiplier; defaults to 1 (unregistered)')
+    calibration.add_argument('--alpha', type=float, default=None, help='Explicit time calibration multiplier; defaults to calibration OFF (alpha=1)')
     calibration.add_argument('--no-tip', nargs='+', action='extend', type=Path, default=[],
                              help='No-Tip LOG CSV files; calibrate each device/channel separately. Place after measurement filenames.')
     args = parser.parse_args()
@@ -64,8 +64,9 @@ def main():
                 row.update(alpha=alpha, alpha_mode='manual')
             else:
                 alpha = 1.0
-                row.update(alpha=alpha, alpha_mode='unregistered')
-            result = analyze(log, alpha=alpha, calibrated=row['alpha_mode'] != 'unregistered')
+                row.update(alpha=alpha, alpha_mode='unregistered' if args.no_tip else 'off')
+            calibrated = None if row['alpha_mode'] == 'off' else row['alpha_mode'] != 'unregistered'
+            result = analyze(log, alpha=alpha, calibrated=calibrated)
             row.update({key: result[key] for key in FIELDS if key in result})
             row['warnings'] = '; '.join(result['warnings'])
             row['status'] = 'succeeded'

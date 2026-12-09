@@ -297,6 +297,36 @@ def test_scenario_actual_samples_match_full_analysis(app):
                 assert row[key]==pytest.approx(expected[key],rel=1e-12)
 
 
+def test_default_off_ignores_registered_calibration_and_preserves_history(app):
+    client=app.test_client()
+    cid=create(client,'off-default')
+    assert post(client,f'/companies/{cid}/calibrations',{'kind':'manual','serial':'00000002','channel':'CH1','alpha':'1.2'}).status_code==302
+    bid=post(client,f'/companies/{cid}/batches').json['batch_id']
+    path=f'/batches/{bid}/items'
+    default=post(client,path,{'files':(io.BytesIO(make_log()),FILENAME)}).json['rows'][0]
+    assert default['alpha']==1 and default['alpha_mode']=='off' and default['revision_id'] is None
+    assert 'CALIBRATION_MISSING' not in default['warnings']
+    latest=post(client,path,{'files':(io.BytesIO(make_log()),FILENAME),'alpha_mode_0':'latest'}).json['rows'][-1]
+    assert latest['alpha']==1.2 and latest['revision_id'] is not None
+    old=client.get(f'/exports?run_id={latest["run_id"]}').data
+    assert '표시 α 1 · 저장 α 1.2'.encode() in client.get(latest['detail_url']).data
+    assert '표시 α 1.2 · 저장 α 1.2'.encode() in client.get(latest['detail_url']+'?view=stored').data
+    raw=next(csv.DictReader(io.StringIO(client.get(f'/exports?run_id={latest["run_id"]}&view=raw').data.decode('utf-8-sig'))))
+    assert float(raw['alpha'])==1 and float(raw['stored_alpha'])==1.2
+    assert float(raw['index_t50'])==pytest.approx(latest['uncorrected_t50'])
+    assert float(raw['net_delta_t50'])==float(raw['raw_delta_t50'])
+    assert client.get(f'/exports?run_id={latest["run_id"]}').data==old
+    result=post(client,f'/runs/{latest["run_id"]}/reanalyze')
+    assert result.status_code==302
+    new_id=int(result.location.rsplit('/',1)[-1])
+    previous=post(client,f'/runs/{new_id}/reanalyze',{'alpha_mode':'previous'})
+    with app.app_context(),db_session() as db:
+        assert db.get(AnalysisRun,new_id).alpha_mode=='off'
+        continued=db.get(AnalysisRun,int(previous.location.rsplit('/',1)[-1]))
+        assert continued.alpha==1 and continued.result['calibration_enabled'] is False
+        assert 'CALIBRATION_MISSING' not in continued.result['warnings']
+
+
 @pytest.mark.parametrize('old_version',[1,2,3])
 def test_existing_database_upgrades_without_losing_results(app, old_version):
     client = app.test_client()

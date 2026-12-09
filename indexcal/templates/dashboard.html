@@ -10,15 +10,18 @@
   <div class="toolbar results-toolbar">
     <h1>{{ '분석 결과 비교' if active_tab|default('') in ('compare', 'comparison') else '분석 결과' }}</h1>
     <span id="selected-count" class="chip">0개 선택</span>
+    <label class="result-sort-control" for="result-view">표시·내보내기 기준
+      <select id="result-view"><option value="raw">보정 OFF (α=1)</option><option value="stored">기존 저장값</option></select>
+    </label>
     <span class="spacer"></span>
     <button type="button" id="export-selected-csv" class="secondary">선택 CSV</button>
     <button type="button" id="export-selected-xlsx" class="secondary">선택 Excel</button>
     {% if batch is defined and batch %}
-      <a class="button secondary" data-batch-export href="{{ url_for('web.export_results', batch_id=batch.id, format='csv') }}">전체 CSV</a>
-      <a class="button secondary" data-batch-export href="{{ url_for('web.export_results', batch_id=batch.id, format='xlsx') }}">전체 Excel</a>
+      <a class="button secondary" data-batch-export href="{{ url_for('web.export_results', batch_id=batch.id, format='csv', view='raw') }}">전체 CSV</a>
+      <a class="button secondary" data-batch-export href="{{ url_for('web.export_results', batch_id=batch.id, format='xlsx', view='raw') }}">전체 Excel</a>
     {% else %}
-      <a class="button secondary" data-batch-export href="{{ url_for('web.export_results', company_id=company.id, format='csv') }}">전체 CSV</a>
-      <a class="button secondary" data-batch-export href="{{ url_for('web.export_results', company_id=company.id, format='xlsx') }}">전체 Excel</a>
+      <a class="button secondary" data-batch-export href="{{ url_for('web.export_results', company_id=company.id, format='csv', view='raw') }}">전체 CSV</a>
+      <a class="button secondary" data-batch-export href="{{ url_for('web.export_results', company_id=company.id, format='xlsx', view='raw') }}">전체 Excel</a>
     {% endif %}
   </div>
 

@@ -74,6 +74,13 @@ def test_identical_wells_have_baseline_indices_and_json_safe_curves():
     json.dumps(result, allow_nan=False)
 
 
+def test_default_analysis_is_explicitly_uncorrected():
+    result = analyze(_log(test_shift=8.0))
+    assert result['alpha'] == 1
+    assert not result['calibration_enabled'] and not result['calibrated']
+    assert 'CALIBRATION_MISSING' not in result['warnings']
+
+
 def test_analyze_preserves_report_v6_calculation_order():
     alpha = 1.03
     result = analyze(_log(test_shift=8.0), alpha=alpha, calibrated=True)

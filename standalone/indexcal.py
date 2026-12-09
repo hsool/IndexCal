@@ -632,6 +632,17 @@ def fit_4pl(t: object, y: object) -> dict[str, float]:
 
 # --- qc.py ---
 
+K_DIFF_REVIEW_PERCENT = 5.0
+
+def comparison_review_flags(index_original, index_t50, k_diff_percent):
+    """Exploratory consistency checks, not validated rejection criteria."""
+    flags = []
+    if (index_original < 0.99 and index_t50 >= 1.05) or (index_t50 < 0.99 and index_original >= 1.05):
+        flags.append("INDEX_DIRECTION_MISMATCH")
+    if k_diff_percent is not None and math.isfinite(k_diff_percent) and abs(k_diff_percent) > K_DIFF_REVIEW_PERCENT:
+        flags.append("K_DIFF_HIGH")
+    return flags
+
 def _low_or_missing_r2(value: object) -> bool:
     if isinstance(value, bool):
         return True
@@ -647,7 +658,8 @@ def quality_flags(
     min_r2: float,
     peak_test: bool,
     peak_ref: bool,
-    calibrated: bool,
+    calibrated: bool | None,
+    k_diff_percent: float | None = None,
 ) -> list[str]:
     """Return one neutral v6 range label followed by applicable QC warnings."""
     if index_t50 < 0.95 and 0.97 <= index_original <= 1.04:
@@ -668,8 +680,11 @@ def quality_flags(
         flags.append("PEAK_NOT_REACHED")
     if _low_or_missing_r2(min_r2):
         flags.append("FIT_R2_LOW")
-    if not calibrated:
+    if calibrated is False:
         flags.append("CALIBRATION_MISSING")
+    for flag in comparison_review_flags(index_original, index_t50, k_diff_percent):
+        if flag not in flags:
+            flags.append(flag)
     return flags
 
 
@@ -798,7 +813,7 @@ def _raw_curves(log: object) -> dict[str, dict[str, list[float]]]:
     }
 
 def analyze(
-    log: object, alpha: float = 1.0, calibrated: bool = False
+    log: object, alpha: float = 1.0, calibrated: bool | None = None
 ) -> dict[str, object]:
     """Calculate the three report-v6 indices and their numeric QC inputs."""
     if isinstance(alpha, bool):
@@ -851,7 +866,8 @@ def analyze(
         min_r2,
         test.peak_ok,
         ref.peak_ok,
-        bool(calibrated),
+        calibrated,
+        k_diff_percent,
     )
     if not isinstance(warning_values, list) or not all(
         isinstance(value, str) for value in warning_values
@@ -876,6 +892,7 @@ def analyze(
     return {
         "alpha": effective_alpha,
         "calibrated": bool(calibrated),
+        "calibration_enabled": calibrated is not None,
         "index_original": index_original,
         "index_t50": index_t50,
         "index_auc": index_auc,
@@ -902,7 +919,7 @@ FIELDS = (
     'alpha_mode', 'calibration_n', 'calibration_sd',
     'index_original', 'index_t50', 'index_auc', 't50_test', 't50_ref',
     'raw_delta_t50', 'net_delta_t50', 'raw_delta_auc', 'net_delta_auc',
-    'min_r2', 'timestamp_repairs', 'warnings', 'status', 'error',
+    'k_diff_percent', 'min_r2', 'timestamp_repairs', 'warnings', 'status', 'error',
 )
 
 
@@ -923,7 +940,7 @@ def main():
     parser = argparse.ArgumentParser(description='Calculate IndexCal indices from LOG CSV files.')
     parser.add_argument('files', nargs='+', type=Path, help='One or more original LOG CSV files')
     calibration = parser.add_mutually_exclusive_group()
-    calibration.add_argument('--alpha', type=float, default=None, help='Explicit time calibration multiplier; defaults to 1 (unregistered)')
+    calibration.add_argument('--alpha', type=float, default=None, help='Explicit time calibration multiplier; defaults to calibration OFF (alpha=1)')
     calibration.add_argument('--no-tip', nargs='+', action='extend', type=Path, default=[],
                              help='No-Tip LOG CSV files; calibrate each device/channel separately. Place after measurement filenames.')
     args = parser.parse_args()
@@ -953,8 +970,9 @@ def main():
                 row.update(alpha=alpha, alpha_mode='manual')
             else:
                 alpha = 1.0
-                row.update(alpha=alpha, alpha_mode='unregistered')
-            result = analyze(log, alpha=alpha, calibrated=row['alpha_mode'] != 'unregistered')
+                row.update(alpha=alpha, alpha_mode='unregistered' if args.no_tip else 'off')
+            calibrated = None if row['alpha_mode'] == 'off' else row['alpha_mode'] != 'unregistered'
+            result = analyze(log, alpha=alpha, calibrated=calibrated)
             row.update({key: result[key] for key in FIELDS if key in result})
             row['warnings'] = '; '.join(result['warnings'])
             row['status'] = 'succeeded'

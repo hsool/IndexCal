@@ -960,7 +960,7 @@ summary {
 }
 .new-batch-memo label { margin: 0; }
 .memo-text { white-space: pre-wrap; overflow-wrap: anywhere; margin: 8px 0 0; }
-.measurement-time { display: block; font-size: 11px; margin-top: 3px; white-space: nowrap; }
+.measurement-time, .result-subtext { display: block; font-size: 11px; margin-top: 3px; white-space: nowrap; }
 
 .results-table {
   max-height: 400px;

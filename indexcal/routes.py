@@ -10,7 +10,7 @@ from .models import Company, SourceLog, Batch, BatchItem, CalibrationRevision, C
 from .auth import create_company, unlock, lock, rotate_password, can_write
 from .services import create_analysis_batch, set_batch_memo, set_batch_visibility, upload_analysis, reanalyze, publish_manual, publish_blank, set_concentration
 from .exports import export, record
-from .scenarios import build_scenario, save_scenario, list_scenarios, load_scenario, uncorrected_indices
+from .scenarios import build_scenario, save_scenario, list_scenarios, load_scenario, uncorrected_view, review_warnings
 
 bp = Blueprint('web', __name__)
 
@@ -101,7 +101,7 @@ def _uploads(with_options=True):
         entry = dict(filename=file.filename, raw=raw)
         if with_options:
             entry.update(concentration=request.form.get(f'concentration_{i}') or None,
-                         alpha_mode=request.form.get(f'alpha_mode_{i}', 'latest'),
+                         alpha_mode=request.form.get(f'alpha_mode_{i}', 'off'),
                          revision_id=request.form.get(f'revision_id_{i}') or None,
                          alpha=request.form.get(f'alpha_{i}') or None)
             retry_id = _int(request.form.get(f'retry_item_id_{i}'))
@@ -173,6 +173,8 @@ def _summary_columns():
             r.result['raw_delta_t50'].as_float().label('raw_delta_t50'),
             r.result['raw_delta_auc'].as_float().label('raw_delta_auc'),
             r.result['fit_ref']['NormRSF'].as_float().label('ref_norm_rsf'), r.result['fit_ref']['K'].as_float().label('ref_k'),
+            r.result['k_diff_percent'].as_float().label('k_diff_percent'), r.result['min_r2'].as_float().label('min_r2'),
+            r.result['peak_test'].as_boolean().label('peak_test'), r.result['peak_ref'].as_boolean().label('peak_ref'),
             r.result['warnings'].label('warnings'), func.coalesce(func.json_array_length(r.repairs), 0).label('repair_count'))
 
 
@@ -180,18 +182,21 @@ def _serialize_rows(db, query):
     rows = []
     for result in db.execute(query).mappings():
         row = dict(result)
-        numeric = {'raw_delta_t50': row.pop('raw_delta_t50'), 'raw_delta_auc': row.pop('raw_delta_auc'),
-                   'fit_ref': {'NormRSF': row.pop('ref_norm_rsf'), 'K': row.pop('ref_k')}}
+        numeric = dict(row, fit_ref={'NormRSF': row.pop('ref_norm_rsf'), 'K': row.pop('ref_k')})
+        row.pop('raw_delta_t50'); row.pop('raw_delta_auc')
         row['uncorrected_t50'] = row['uncorrected_auc'] = None
+        row['raw_warnings'] = []
         if row['status'] == 'succeeded':
             try:
-                uncorrected = uncorrected_indices(numeric)
+                uncorrected = uncorrected_view(numeric)
                 row['uncorrected_t50'] = uncorrected['index_t50']
                 row['uncorrected_auc'] = uncorrected['index_auc']
+                row['raw_warnings'] = uncorrected['warnings']
             except (ValueError, TypeError, KeyError, OverflowError):
                 # Old/incomplete snapshots remain readable; do not invent values.
                 pass
         row['warnings'] = row.get('warnings') or []
+        row['display_warnings'] = review_warnings(row)
         row['measurement_time'] = instrument_time(row['observed_start'])
         row['detail_url'] = url_for('web.run', run_id=row['run_id']) if row['run_id'] else None
         row['raw_url'] = url_for('web.raw_download', source_id=row['source_id']) if row['source_id'] else None
@@ -297,7 +302,19 @@ def run(run_id):
         ctx = _company_context(db, item.company_id)
         revisions = db.scalars(select(CalibrationRevision).where(CalibrationRevision.company_id == item.company_id, CalibrationRevision.serial == source.serial, CalibrationRevision.channel == source.channel).order_by(CalibrationRevision.id.desc())).all()
         history = db.scalars(select(AnalysisRun).where(AnalysisRun.source_id == source.id).order_by(AnalysisRun.id.desc())).all()
-        return render_template('run.html', **ctx, active_tab='analysis', run=item, source=source, revisions=revisions, history=history)
+        view = request.args.get('view', 'raw')
+        if view not in ('raw', 'stored'):
+            abort(400)
+        result = item.result
+        raw_unavailable = False
+        if result and view == 'raw':
+            try:
+                result = uncorrected_view(result)
+            except (ValueError, TypeError, KeyError, OverflowError):
+                raw_unavailable = True
+                view = 'stored'
+        return render_template('run.html', **ctx, active_tab='analysis', run=item, source=source, revisions=revisions, history=history,
+                               result=result, result_view=view, raw_unavailable=raw_unavailable, display_warnings=review_warnings(result or {}))
 
 
 @bp.post('/runs/<int:run_id>/reanalyze')
@@ -305,7 +322,7 @@ def run_reanalyze(run_id):
     with db_session() as db:
         previous = get_or_404(db, AnalysisRun, run_id)
         _read_source_batch(db, get_or_404(db, SourceLog, previous.source_id))
-    rid = reanalyze(run_id, None, alpha_mode=request.form.get('alpha_mode', 'latest'),
+    rid = reanalyze(run_id, None, alpha_mode=request.form.get('alpha_mode', 'off'),
                     revision_id=_int(request.form.get('revision_id')), alpha=request.form.get('alpha') or None)
     return redirect(url_for('web.run', run_id=rid))
 
@@ -471,7 +488,8 @@ def _selected_export_pairs(db, args):
 def export_results():
     args = request.form if request.method == 'POST' else request.args
     fmt = args.get('format', 'csv')
-    if fmt not in ('csv', 'xlsx'):
+    view = args.get('view', 'stored')
+    if fmt not in ('csv', 'xlsx') or view not in ('raw', 'stored'):
         abort(400)
     with db_session() as db:
         cid, pairs, label = _selected_export_pairs(db, args) if request.method == 'POST' else _export_pairs(db, args)
@@ -481,6 +499,6 @@ def export_results():
             source_id = run.source_id if run else item.source_id
             source = db.get(SourceLog, source_id) if source_id else None
             batch = _read_batch(db, item.batch_id) if item else _read_source_batch(db, source)
-            rows.append(record(run, source, company, item, batch=batch))
+            rows.append(record(run, source, company, item, batch=batch, view=view))
         payload, mime = export(rows, fmt)
         return send_file(BytesIO(payload), mimetype=mime, as_attachment=True, download_name=f'indexcal-{label}.{fmt}')

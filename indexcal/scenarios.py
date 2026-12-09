@@ -9,6 +9,7 @@ from sqlalchemy.orm import Load, Session
 
 from .auth import can_write, require_write
 from .calc.indices import _index_from_delta
+from .calc.qc import quality_flags, comparison_review_flags
 from .db import write_session
 from .models import (
     AnalysisRun,
@@ -94,6 +95,28 @@ def uncorrected_indices(result: dict[str, Any]) -> dict[str, float]:
             norm_rsf_ref, k_ref, _result_number(result, "raw_delta_auc")
         ),
     }
+
+
+def review_warnings(result):
+    warnings = list(result.get('warnings') or [])
+    if all(isinstance(result.get(key), (int, float)) for key in ('index_original', 'index_t50')):
+        for flag in comparison_review_flags(result['index_original'], result['index_t50'], result.get('k_diff_percent')):
+            if flag not in warnings:
+                warnings.append(flag)
+    return warnings
+
+
+def uncorrected_view(result):
+    """Project historical results to alpha=1 without updating any snapshot."""
+    view = dict(result, alpha=1.0, calibrated=False, calibration_enabled=False)
+    view.update(uncorrected_indices(result))
+    view['net_delta_t50'] = result['raw_delta_t50']
+    view['net_delta_auc'] = result['raw_delta_auc']
+    view['warnings'] = quality_flags(view['index_original'], view['index_t50'], view.get('min_r2'),
+                                     view.get('peak_test'), view.get('peak_ref'), None, view.get('k_diff_percent'))
+    if 'NONMONOTONIC_SIGNAL' in (result.get('warnings') or []):
+        view['warnings'].append('NONMONOTONIC_SIGNAL')
+    return view
 
 
 def _processed_curve(

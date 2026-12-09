@@ -16,6 +16,7 @@
     rows: [],
     selected: new Set(),
     metric: 'index_t50',
+    resultView: 'raw',
     resultSort: 'original',
     concentrationScale: 'linear',
     initialized: false,
@@ -45,6 +46,13 @@
       .map(entry => Object.assign({}, entry.row));
   }
 
+  function displayedRow(row) {
+    if (state.resultView === 'stored') return {...row, warnings: row.display_warnings ?? row.warnings};
+    if (!isSucceeded(row)) return row;
+    return {...row, alpha: 1, index_t50: row.uncorrected_t50, index_auc: row.uncorrected_auc,
+      warnings: row.uncorrected_t50 == null || row.uncorrected_auc == null ? ['RAW_VIEW_UNAVAILABLE'] : row.raw_warnings ?? [], alpha_mode:'off'};
+  }
+
   function setRows(candidates) {
     const previousEligible = new Set();
     state.rows.forEach((row, index) => {
@@ -71,7 +79,7 @@
     if (state.initialized) renderAll(true);
   }
 
-  root.IndexCalDashboard = Object.freeze({replaceRows, rows: allRows, selectedRows});
+  root.IndexCalDashboard = Object.freeze({replaceRows, rows: allRows, selectedRows, resultView: () => state.resultView});
 
   function formatNumber(value, digits) {
     if (!stats || !stats.finiteNumber(value)) return '—';
@@ -137,6 +145,10 @@
       span.className = 'qc-tag'; span.textContent = text; cell.append(span);
     }
     for (const code of warningParts(row.warnings)) cell.append(root.IndexCalQC.badge(code));
+    if (stats.finiteNumber(row.k_diff_percent)) {
+      const k = document.createElement('small'); k.className = 'result-subtext';
+      k.textContent = `K_Diff ${formatNumber(row.k_diff_percent, 2)}%`; cell.append(k);
+    }
     if (row.error) {
       const span = document.createElement('span'); span.className = 'qc-error'; span.textContent = String(row.error); cell.append(span);
     }
@@ -187,7 +199,8 @@
     const groups = [...batches.entries()].sort(([a], [b]) => (b ?? -1) - (a ?? -1));
     for (const [, entries] of groups) entries.sort(compareResults);
     let previousBatch = undefined;
-    for (const {row, index} of groups.flatMap(([, entries]) => entries)) {
+    for (const {row: storedRow, index} of groups.flatMap(([, entries]) => entries)) {
+      const row = displayedRow(storedRow);
       const batchId = row.batch_id ?? null;
       if (batchId !== previousBatch) {
         const header = document.createElement('tr');
@@ -218,7 +231,10 @@
       tableRow.appendChild(selectCell);
 
       const filenameCell = document.createElement('td');
-      appendLinkOrText(filenameCell, String(row.filename || '이름 없음'), row.detail_url);
+      const detail = safeHref(row.detail_url);
+      const detailUrl = detail ? new URL(detail) : null;
+      if (detailUrl) detailUrl.searchParams.set('view', state.resultView);
+      appendLinkOrText(filenameCell, String(row.filename || '이름 없음'), detailUrl?.href);
       if (row.measurement_time) {
         const time = document.createElement('small');
         time.className = 'measurement-time';
@@ -235,7 +251,13 @@
 
       tableRow.appendChild(makeCell(formatConcentration(row.concentration), 'num'));
 
-      tableRow.appendChild(makeCell(formatNumber(row.alpha, 6), 'num'));
+      const alphaCell = makeCell(formatNumber(row.alpha, 6), 'num');
+      if (result) {
+        const mode = document.createElement('small'); mode.className = 'result-subtext';
+        mode.textContent = state.resultView === 'raw' || row.alpha_mode === 'off' ? '보정 OFF' : '저장값';
+        alphaCell.append(mode);
+      }
+      tableRow.appendChild(alphaCell);
       tableRow.appendChild(makeCell(formatNumber(row.index_original, 4), 'num'));
       tableRow.appendChild(makeCell(formatNumber(row.index_t50, 4), 'num'));
       tableRow.appendChild(makeCell(formatNumber(row.index_auc, 4), 'num'));
@@ -243,9 +265,8 @@
       tableRow.appendChild(qcCell(row));
 
       const actionCell = document.createElement('td');
-      const detail = safeHref(row.detail_url);
       const raw = safeHref(row.raw_url);
-      if (detail) appendLinkOrText(actionCell, '상세', detail);
+      if (detailUrl) appendLinkOrText(actionCell, '상세', detailUrl.href);
       if (detail && raw) actionCell.appendChild(document.createTextNode(' · '));
       if (raw) appendLinkOrText(actionCell, '원본', raw);
       if (!detail && !raw) actionCell.textContent = '—';
@@ -461,7 +482,7 @@
 
   function renderAnalysis() {
     if (!stats) return;
-    const selected = selectedRows();
+    const selected = selectedRows().map(displayedRow);
     const grouped = stats.group(selected);
     const result = stats.regression(grouped, state.metric);
     const lodResult = stats.lod(selected, state.metric, result);
@@ -542,6 +563,10 @@
 
   function bindEvents() {
     if (elements.resultRows) elements.resultRows.addEventListener('change', onResultChange);
+    document.getElementById('result-view')?.addEventListener('change', event => {
+      state.resultView = event.target.value === 'stored' ? 'stored' : 'raw';
+      renderAll(true);
+    });
     document.getElementById('open-scenarios')?.addEventListener('click', () => {
       const panel = document.getElementById('scenario-panel');
       if (panel) {
