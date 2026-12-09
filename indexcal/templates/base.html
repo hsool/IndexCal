@@ -1,3 +1,64 @@
 <!doctype html>
-<html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{% block title %}IndexCal{% endblock %}</title><link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}"></head>
-<body><header><a class="brand" href="{{ url_for('web.home') }}">IndexCal <span>Measurement workspace</span></a>{% if company %}<nav><a href="{{ url_for('web.company',company_id=company.id) }}">{{ company.name }}</a><a href="{{ url_for('web.analysis',company_id=company.id) }}">분석</a><a href="{{ url_for('web.calibrations',company_id=company.id) }}">캘리브레이션</a><a href="{{ url_for('web.comparison',company_id=company.id) }}">비교</a><span class="badge {{ 'ok' if writable else '' }}">{{ '수정 가능' if writable else '읽기 전용' }}</span></nav>{% endif %}</header><main>{% for category,message in get_flashed_messages(with_categories=true) %}<div class="notice {{ category }}">{{ message }}</div>{% endfor %}{% block content %}{% endblock %}</main><footer>IndexCal · 공동 수치 검증 워크스페이스</footer></body></html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}IndexCal{% endblock %}</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}">
+</head>
+<body>
+  <header class="app-header">
+    <a class="brand" href="{{ url_for('web.home') }}">IndexCal</a>
+    {% if company is defined and company %}
+      <nav class="main-tabs" aria-label="주요 화면">
+        <a class="{{ 'active' if active_tab|default('') == 'analysis' else '' }}"
+           href="{{ url_for('web.analysis', company_id=company.id) }}">분석</a>
+        <a class="{{ 'active' if active_tab|default('') in ('compare', 'comparison') else '' }}"
+           href="{{ url_for('web.comparison', company_id=company.id) }}">비교</a>
+      </nav>
+      <span class="spacer"></span>
+      <label class="company-picker">
+        <span class="visually-hidden">회사 선택</span>
+        <select id="company-select" aria-label="회사 선택" data-navigate>
+          {% for item in companies|default([]) %}
+            <option value="{{ item.id }}"
+                    data-url="{{ url_for('web.analysis', company_id=item.id) }}"
+                    {% if item.id == company.id %}selected{% endif %}>{{ item.name }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      <span class="badge {{ 'ok' if writable|default(false) else '' }}">
+        {{ '수정 가능' if writable|default(false) else '읽기 전용' }}
+      </span>
+      <details class="settings-menu">
+        <summary aria-label="설정">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M12 8.25A3.75 3.75 0 1 0 12 15.75 3.75 3.75 0 0 0 12 8.25ZM19.5 12a7.5 7.5 0 0 0-.12-1.34l2-1.56-2-3.46-2.48 1a7.6 7.6 0 0 0-2.32-1.34L14.2 2.66h-4l-.38 2.64A7.6 7.6 0 0 0 7.5 6.64l-2.48-1-2 3.46 2 1.56a7.6 7.6 0 0 0 0 2.68l-2 1.56 2 3.46 2.48-1a7.6 7.6 0 0 0 2.32 1.34l.38 2.64h4l.38-2.64a7.6 7.6 0 0 0 2.32-1.34l2.48 1 2-3.46-2-1.56A7.5 7.5 0 0 0 19.5 12Z"/>
+          </svg>
+        </summary>
+        <div class="settings-popover">
+          <strong>{{ company.name }}</strong>
+          <a href="{{ url_for('web.company', company_id=company.id) }}">회사 워크스페이스 · 설정</a>
+          <a href="{{ url_for('web.calibrations', company_id=company.id) }}">기기 · 채널 보정 관리</a>
+        </div>
+      </details>
+    {% endif %}
+  </header>
+  <main>
+    {% for category, message in get_flashed_messages(with_categories=true) %}
+      <div class="notice {{ category }}" role="{{ 'alert' if category == 'error' else 'status' }}">{{ message }}</div>
+    {% endfor %}
+    {% block content %}{% endblock %}
+  </main>
+  <footer>IndexCal · 공동 수치 검증 워크스페이스</footer>
+  <script>
+    document.addEventListener('change', function (event) {
+      var select = event.target.closest('select[data-navigate]');
+      if (!select) return;
+      var option = select.options[select.selectedIndex];
+      var target = option && (option.dataset.url || (select.id === 'batch-history' ? option.value : ''));
+      if (target) window.location.assign(target);
+    });
+  </script>
+</body>
+</html>

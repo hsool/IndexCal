@@ -1,1 +1,70 @@
-{% extends 'base.html' %}{% block content %}<div class="hero compact"><div class="eyebrow">COMPARISON</div><h1>농도별 Index 비교</h1><p>농도를 입력한 각 분석 결과를 표시합니다. 반복 분석은 별도 점입니다.</p><div class="actions"><a class="button secondary" href="{{ url_for('web.export_results',company_id=company.id,format='csv') }}">CSV</a><a class="button secondary" href="{{ url_for('web.export_results',company_id=company.id,format='xlsx') }}">Excel</a></div></div><section class="panel"><div id="comparison-plot" class="plot"></div><script type="application/json" id="comparison-data">[{% set comma = joiner(',') %}{% for r,s in rows if r.result and r.concentration is not none %}{{ comma() }}{{ {'id':r.id,'filename':s.filename,'concentration':r.concentration,'original':r.result.index_original,'t50':r.result.index_t50,'auc':r.result.index_auc}|tojson }}{% endfor %}]</script><script src="{{ url_for('web.plotly_js') }}" defer></script><script src="{{ url_for('static',filename='charts.js') }}" defer></script></section><section class="panel"><h2>전체 결과</h2><div class="table-wrap"><table><thead><tr><th>결과</th><th>농도 (pg/mL)</th><th>NormRSF</th><th>ΔT50</th><th>ΔAUC</th></tr></thead><tbody>{% for r,s in rows %}<tr><td><a href="{{ url_for('web.run',run_id=r.id) }}">#{{ r.id }} {{ s.filename }}</a></td><td>{{ r.concentration if r.concentration is not none else '미입력' }}</td>{% if r.result %}<td>{{ '%.4f'|format(r.result.index_original) }}</td><td class="accent">{{ '%.4f'|format(r.result.index_t50) }}</td><td>{{ '%.4f'|format(r.result.index_auc) }}</td>{% else %}<td colspan="3">{{ r.status }}</td>{% endif %}</tr>{% endfor %}</tbody></table></div></section>{% endblock %}
+{% extends 'base.html' %}
+{% block title %}결과 비교 · IndexCal{% endblock %}
+{% block content %}
+<div class="toolbar page-toolbar">
+  <h1>분석 결과 비교</h1>
+  <span class="muted">저장된 분석 이력을 조건별로 조회하고 선택해 비교합니다.</span>
+</div>
+
+<section class="panel filter-panel">
+  <form class="filter" method="get" action="{{ url_for('web.comparison', company_id=company.id) }}">
+    <label>
+      배치
+      <select name="batch_id">
+        <option value="">전체 배치</option>
+        {% for item in batches|default([]) %}
+          <option value="{{ item.id }}"
+                  {% if filter_values.batch_id|default('')|string == item.id|string %}selected{% endif %}>
+            #{{ item.id }} · {{ item.created_at }}
+          </option>
+        {% endfor %}
+      </select>
+    </label>
+    <label>
+      기기
+      <select name="serial">
+        <option value="">전체 기기</option>
+        {% for value in serials|default([]) %}
+          <option value="{{ value }}"
+                  {% if filter_values.serial|default('') == value %}selected{% endif %}>{{ value }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label>
+      채널
+      <select name="channel">
+        <option value="">전체 채널</option>
+        {% for value in channels|default([]) %}
+          <option value="{{ value }}"
+                  {% if filter_values.channel|default('') == value %}selected{% endif %}>{{ value }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label>
+      기간
+      <select name="period">
+        {% for value, label in [('all', '전체 기간'), ('7', '최근 7일'), ('30', '최근 30일'), ('90', '최근 90일')] %}
+          <option value="{{ value }}"
+                  {% if filter_values.period|default('all') == value %}selected{% endif %}>{{ label }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label>
+      재분석
+      <select name="version">
+        <option value="latest" {% if filter_values.version|default('latest') == 'latest' %}selected{% endif %}>
+          원본별 최신 결과
+        </option>
+        <option value="all" {% if filter_values.version|default('latest') == 'all' %}selected{% endif %}>
+          모든 버전
+        </option>
+      </select>
+    </label>
+    <span class="spacer"></span>
+    <button type="submit">필터 적용</button>
+    <a class="button secondary" href="{{ url_for('web.comparison', company_id=company.id) }}">초기화</a>
+  </form>
+</section>
+
+{% include 'dashboard.html' %}
+{% endblock %}

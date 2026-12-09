@@ -1,5 +1,8 @@
+from datetime import datetime, timedelta
 from pathlib import Path
 from threading import Thread
+import csv
+import math
 import os
 
 import pytest
@@ -22,6 +25,27 @@ def server(tmp_path):
         worker.join()
 
 
+def register(page, server, name):
+    page.goto(server)
+    page.get_by_label('회사 이름').fill(name)
+    password=page.get_by_label('공용 수정 비밀번호')
+    assert password.get_attribute('minlength')=='8'
+    password.fill('e2e-password')
+    page.get_by_role('button',name='워크스페이스 만들기').click()
+    expect(page.locator('#upload-form')).to_be_visible()
+    expect(page.locator('#upload-form')).to_have_attribute('data-ready','true')
+    assert page.locator('select[name=profile_id]').count()==0
+
+
+def concentration(page, number, value):
+    page.locator('#file-options tr').nth(number).locator('[data-option=concentration]').fill(str(value))
+
+
+def assert_charts(page):
+    expect(page.locator('#bar-chart .plotly')).to_be_visible(timeout=15000)
+    expect(page.locator('#linearity-chart .plotly')).to_be_visible(timeout=15000)
+
+
 def test_browser_actual_samples(server):
     directory = os.getenv('INDEXCAL_SAMPLE_DIR')
     if not directory:
@@ -33,42 +57,81 @@ def test_browser_actual_samples(server):
         page = browser.new_page(accept_downloads=True)
         js_errors = []
         page.on('pageerror', lambda error: js_errors.append(str(error)))
-        page.goto(server)
-        page.get_by_label('회사 이름').fill('E2E 회사')
-        page.get_by_label('공용 수정 비밀번호').fill('e2e-password')
-        page.get_by_role('button', name='워크스페이스 만들기').click()
-        expect(page.get_by_text('수정 가능')).to_be_visible()
-        page.get_by_label('새 프로필').fill('연구자')
-        page.get_by_role('button', name='등록', exact=True).click()
-        page.get_by_role('link', name='LOG 분석').click()
+        register(page,server,'E2E 회사')
         page.locator('#log-files').set_input_files([str(f) for f in logs])
-        expect(page.locator('.file-option')).to_have_count(4)
-        page.locator('[name=concentration_0]').fill('0')
-        page.locator('[name=concentration_1]').fill('1.5')
-        page.get_by_role('button', name='분석 실행').click()
-        expect(page.locator('tbody tr')).to_have_count(4)
-        expect(page.get_by_text('succeeded', exact=True)).to_have_count(4)
-        with page.expect_download() as csv:
-            page.get_by_role('link', name='CSV', exact=True).click()
-        assert csv.value.suggested_filename.endswith('.csv')
+        expect(page.locator('#file-options tr')).to_have_count(4)
+        concentration(page,0,0);concentration(page,1,1);concentration(page,2,2)
+        page.locator('#analysis-submit').click()
+        expect(page.locator('#result-rows tr')).to_have_count(4,timeout=30000)
+        assert_charts(page)
+        assert page.locator('#r2').inner_text() not in ('—','')
+        with page.expect_download() as csv_download:
+            page.locator('#export-selected-csv').click()
+        assert csv_download.value.suggested_filename.endswith('.csv')
         with page.expect_download() as excel:
-            page.get_by_role('link', name='Excel', exact=True).click()
+            page.locator('#export-selected-xlsx').click()
         assert excel.value.suggested_filename.endswith('.xlsx')
-        page.get_by_role('link', name=logs[0].name).click()
+        page.get_by_role('link', name=logs[0].name,exact=True).click()
         expect(page.locator('#raw-plot .plotly')).to_be_visible(timeout=15000)
         expect(page.locator('#normalized-plot .plotly')).to_be_visible(timeout=15000)
         expect(page.get_by_text('타임스탬프 복구 건수: 1')).to_be_visible()
         with page.expect_download() as original:
             page.get_by_role('link', name='원본 CSV').click()
         assert original.value.suggested_filename == logs[0].name
-        page.get_by_role('link', name='캘리브레이션', exact=True).click()
+        page.goto(server+'/companies/1/calibrations')
         page.get_by_label('기기 일련번호').fill('23003560002')
-        page.get_by_label('채널', exact=True).fill('CH1')
-        page.get_by_label('α', exact=True).fill('1.025')
-        page.get_by_role('button', name='새 이력 저장').click()
+        page.get_by_label('채널',exact=True).fill('CH1')
+        page.get_by_label('α',exact=True).fill('1.025')
+        page.get_by_role('button',name='새 이력 저장').click()
         expect(page.get_by_text('1.02500')).to_be_visible()
-        page.get_by_role('link', name='비교', exact=True).click()
-        expect(page.locator('#comparison-plot .plotly')).to_be_visible(timeout=15000)
-        assert page.locator('#comparison-data').evaluate('el=>JSON.parse(el.textContent).length') == 2
+        page.goto(server+'/companies/1/comparison')
+        assert_charts(page)
         assert js_errors == []
+        browser.close()
+
+
+def synthetic_log():
+    start=datetime(2026,12,8,17)
+    lines=['DATE,TIME,SEQ_NUM,TEST,RET']
+    for i in range(405):
+        t=start+timedelta(seconds=i); a=2000+48000/(1+math.exp(-.03*(i-170))); b=2000+48000/(1+math.exp(-.03*(i-180)))
+        lines.append(f'{t:%Y-%m-%d},{t:%H:%M:%S},1,{a:.8f},{b:.8f}')
+    return ('\n'.join(lines)+'\n').encode()
+
+
+def test_browser_bulk_64_retry_and_selected_stats(server):
+    data=synthetic_log()
+    files=[{'name':f'LOG_{i+1:011d}_CH1_20261208_170000.csv','mimeType':'text/csv','buffer': b'invalid CSV' if i in (22,47) else data} for i in range(64)]
+    with sync_playwright() as p:
+        browser=p.chromium.launch();page=browser.new_page(accept_downloads=True);errors=[];page.on('pageerror',lambda e: errors.append(str(e)))
+        register(page,server,'대량 테스트')
+        page.locator('#log-files').set_input_files(files)
+        expect(page.locator('#file-options tr')).to_have_count(64)
+        for i in range(64):concentration(page,i,i%4)
+        page.locator('#analysis-submit').click()
+        expect(page.locator('#result-rows tr')).to_have_count(64,timeout=60000)
+        expect(page.locator('#upload-status')).to_contain_text('성공 62개',timeout=60000)
+        assert_charts(page)
+        for i in (22,47):
+            with page.expect_file_chooser() as chooser:
+                page.locator('#file-options tr').nth(i).locator('[data-remove]').click()
+            chooser.value.set_files(dict(files[i],buffer=data))
+        page.locator('#retry-failed').click()
+        expect(page.locator('#upload-status')).to_contain_text('성공 64개',timeout=30000)
+        expect(page.locator('#result-rows tr')).to_have_count(64)
+        batch_url=page.url
+        response=page.request.get(batch_url+'/items').json()
+        assert len(response['rows'])==64 and all(r['status']=='succeeded' for r in response['rows'])
+        expect(page.locator('#stats-rows tr')).to_have_count(4)
+        assert page.locator('#stats-rows').inner_text().count('16')>=4
+        page.locator('#clear-results').click()
+        for index in (0,4,8):page.locator('#result-rows [data-select]').nth(index).check()
+        expect(page.locator('#stats-rows tr')).to_have_count(1)
+        assert page.locator('#r2').inner_text()=='—'
+        with page.expect_download() as dl:page.locator('#export-selected-csv').click()
+        with open(dl.value.path(),encoding='utf-8-sig',newline='') as f:assert len(list(csv.DictReader(f)))==3
+        page.reload();expect(page.locator('#result-rows tr')).to_have_count(64)
+        assert_charts(page)
+        page.goto(server+'/companies/1/comparison?version=latest');expect(page.locator('#result-rows tr')).to_have_count(64)
+        assert not errors,errors
         browser.close()

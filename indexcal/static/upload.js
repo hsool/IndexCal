@@ -1,29 +1,192 @@
-const input = document.querySelector('#log-files');
-const container = document.querySelector('#file-options');
-const template = document.querySelector('#file-option-template');
-input.addEventListener('change', () => {
-  container.replaceChildren();
-  [...input.files].forEach((file, i) => {
-    const node = template.content.cloneNode(true);
-    node.querySelector('[data-filename]').textContent = file.name;
-    for (const field of node.querySelectorAll('[data-option]')) field.name = `${field.dataset.option}_${i}`;
-    const mode = node.querySelector('[data-option="alpha_mode"]');
-    const history = node.querySelector('[data-history]');
-    const manual = node.querySelector('[data-manual]');
-    const match = /^LOG_(\d+_CH\d+)_/.exec(file.name);
-    for (const option of history.querySelectorAll('[data-channel]')) {
-      if (!match || option.dataset.channel !== match[1]) option.remove();
+(() => {
+  const form = document.querySelector('#upload-form');
+  if (!form) return;
+  const input = document.querySelector('#log-files');
+  const table = document.querySelector('#file-options');
+  const template = document.querySelector('#file-option-template');
+  const drop = document.querySelector('#drop-zone');
+  const count = document.querySelector('#upload-count');
+  const progress = document.querySelector('#upload-progress');
+  const status = document.querySelector('#upload-status');
+  const retry = document.querySelector('#retry-failed');
+  const submit = document.querySelector('#analysis-submit');
+  const reset = document.querySelector('#new-upload');
+  const csrf = form.querySelector('input[name=csrf_token]').value;
+  const maxFile = 2 * 1024 * 1024, maxBytes = 20 * 1024 * 1024, maxFiles = 20, maxItems = 500;
+  const queue = [];
+  let busy = false, uncertain = false, activeBatchId = null;
+  let displayedBatchId = Number(form.dataset.batchId) || null;
+  const labels = {pending:'대기',running:'분석 중',succeeded:'완료',failed:'실패',interrupted:'중단',uncertain:'상태 확인 필요'};
+  const retryable = item => ['failed','interrupted'].includes(item.state) && item.itemId;
+  const itemUrl = bid => form.dataset.itemsUrlTemplate.replace(/\/0\//, `/${bid}/`);
+  input.required = false;
+  const setStatus = text => { status.textContent = text; };
+  const canEdit = item => !busy && ['pending','failed','interrupted'].includes(item.state);
+  const control = (row, key) => row.querySelector(`[data-option="${key}"]`);
+  function options(item) {
+    const row = item.element;
+    const mode = control(row,'alpha_mode'), revision = control(row,'revision_id'), alpha = control(row,'alpha');
+    const enabled = canEdit(item);
+    mode.disabled = !enabled;
+    control(row,'concentration').disabled = !enabled;
+    revision.disabled = !enabled || mode.value !== 'history';
+    revision.required = enabled && mode.value === 'history';
+    alpha.disabled = !enabled || mode.value !== 'manual';
+    alpha.required = enabled && mode.value === 'manual';
+    revision.hidden = mode.value !== 'history';
+    alpha.hidden = mode.value !== 'manual';
+  }
+  function identify(item) {
+    const match = /^LOG_(\d+)_(CH\d+)_/.exec(item.file?.name || item.filename);
+    const key = match ? `${match[1]}_${match[2]}` : '';
+    item.element.querySelector('[data-filename]').textContent = item.file?.name || item.filename;
+    item.element.querySelector('[data-device]').textContent = match ? `${match[1]} / ${match[2]}` : '—';
+    item.element.querySelector('[data-size]').textContent = item.file ? `${(item.file.size/1024).toFixed(1)} KiB` : '—';
+    const select = control(item.element,'revision_id');
+    for (const option of select.querySelectorAll('[data-channel]')) {
+      option.hidden = option.dataset.channel !== key;
+      option.disabled = option.hidden;
+      if (option.selected && option.hidden) select.value = '';
     }
-    function update() {
-      history.hidden = mode.value !== 'history';
-      manual.hidden = mode.value !== 'manual';
-      history.querySelector('select').disabled = history.hidden;
-      history.querySelector('select').required = !history.hidden;
-      manual.querySelector('input').disabled = manual.hidden;
-      manual.querySelector('input').required = !manual.hidden;
+  }
+  function refresh() {
+    const finished = queue.filter(i=>['succeeded','failed','interrupted'].includes(i.state)).length;
+    const succeeded = queue.filter(i=>i.state==='succeeded').length;
+    count.textContent = `${queue.length}개 파일 · 최대 ${maxItems}개/작업`;
+    progress.max = Math.max(1, queue.length); progress.value = finished;
+    progress.setAttribute('aria-label', `${finished}/${queue.length} 처리 · 성공 ${succeeded}`);
+    submit.disabled = busy || uncertain || !queue.some(i=>i.state==='pending' && i.file);
+    const hasRetry = queue.some(retryable) || (queue.length===0&&displayedBatchId&&window.IndexCalDashboard.rows().some(r=>['failed','interrupted'].includes(r.status)));
+    retry.hidden = !hasRetry;
+    retry.disabled = busy || uncertain || !hasRetry;
+    if (reset) reset.disabled = busy;
+    input.disabled = busy || uncertain;
+    const bulk = document.querySelector('#bulk-concentration'), apply = document.querySelector('#apply-concentration');
+    const editableCount=queue.filter(canEdit).length;
+    if(bulk) bulk.disabled=busy || editableCount===0;
+    if(apply){apply.disabled=busy || editableCount===0;apply.textContent=`편집 가능한 ${editableCount}개 전체에 적용`;}
+    for(const item of queue){
+      options(item);
+      const cell=item.element.querySelector('[data-status]');
+      cell.textContent=labels[item.state] + (item.error ? ` · ${item.error}` : '');
+      cell.className=item.state==='succeeded'?'good':item.state==='failed'||item.state==='uncertain'||item.state==='interrupted'?'warn':'muted';
+      const remove=item.element.querySelector('[data-remove]');
+      remove.hidden=!canEdit(item); remove.disabled=busy; remove.textContent=item.itemId?'파일 교체':'제거';
     }
-    mode.addEventListener('change', update);
-    update();
-    container.append(node);
+  }
+  function addItem(file, previous=null) {
+    const node=template.content.cloneNode(true), row=node.querySelector('tr');
+    const item={file,filename:file?.name||previous.filename,element:row,state:previous?previous.status:'pending',itemId:previous?.item_id||null,error:previous?.error||null};
+    const concentration=control(row,'concentration'),mode=control(row,'alpha_mode'),revision=control(row,'revision_id'),alpha=control(row,'alpha');
+    if(previous){
+      concentration.value=previous.concentration??'';
+      if(previous.alpha_mode==null){const choice=document.createElement('option');choice.value='';choice.textContent='보정 방식 다시 선택';mode.prepend(choice);mode.required=true;mode.value='';}
+      else mode.value=['manual','history'].includes(previous.alpha_mode)?previous.alpha_mode:'latest';
+      revision.value=previous.revision_id??'';alpha.value=previous.alpha??'';
+    }
+    identify(item);
+    mode.addEventListener('change',()=>options(item));
+    row.querySelector('[data-remove]').addEventListener('click',()=>{
+      if(!canEdit(item))return;
+      if(item.itemId){
+        const replacement=document.createElement('input');replacement.type='file';replacement.accept='.csv';
+        replacement.addEventListener('change',()=>{const f=replacement.files[0];if(!f)return;if(f.size>maxFile){setStatus('파일당 2 MiB까지 지원합니다.');return;}item.file=f;identify(item);refresh();});replacement.click();
+      }else{queue.splice(queue.indexOf(item),1);row.remove();refresh();}
+    });
+    table.append(node);queue.push(item);options(item);
+  }
+  function addFiles(files) {
+    if(busy||uncertain)return;
+    let skipped=0;
+    for(const file of files){
+      if(queue.length>=maxItems||file.size>maxFile||!file.name.toLowerCase().endsWith('.csv')||queue.some(i=>i.file&&i.file.name===file.name&&i.file.size===file.size&&i.file.lastModified===file.lastModified)){skipped++;continue;}
+      addItem(file);
+    }
+    setStatus(skipped?`추가 완료 · 중복, 용량, 형식 또는 작업 한도로 제외된 파일 ${skipped}개`:'파일을 선택했습니다. 농도와 보정치를 확인하세요.');refresh();
+  }
+  input.addEventListener('change',()=>{addFiles(input.files);input.value='';});
+  drop.addEventListener('dragover',event=>event.preventDefault());
+  drop.addEventListener('drop',event=>{event.preventDefault();addFiles(event.dataTransfer.files);});
+  document.querySelector('#apply-concentration')?.addEventListener('click',()=>{
+    const bulk=document.querySelector('#bulk-concentration');if(!bulk.validity.valid)return;
+    queue.filter(canEdit).forEach(item=>{control(item.element,'concentration').value=bulk.value;});refresh();
   });
-});
+  function valid(items){
+    for(const item of items){
+      if(!item.file){setStatus('원본이 없는 실패 항목은 파일 교체 후 재시도하세요.');return false;}
+      for(const field of item.element.querySelectorAll('input,select'))if(!field.disabled&&!field.reportValidity())return false;
+    }
+    return true;
+  }
+  function chunks(items){
+    const list=[];let chunk=[],bytes=0;
+    for(const item of items){if(chunk.length&&(chunk.length===maxFiles||bytes+item.file.size>maxBytes)){list.push(chunk);chunk=[];bytes=0;}chunk.push(item);bytes+=item.file.size;}
+    if(chunk.length)list.push(chunk);return list;
+  }
+  async function jsonRequest(url,body){
+    const response=await fetch(url,{method:'POST',body,credentials:'same-origin'});
+    let json=null;try{json=await response.json();}catch{}
+    if(!response.ok)throw new Error(json?.error||`요청 실패 (${response.status})`);
+    if(!json)throw new Error('서버 응답을 확인할 수 없습니다.');return json;
+  }
+  function updateBatch(bid,url){
+    activeBatchId=displayedBatchId=bid;
+    if(url)history.replaceState(null,'',url);
+    const label=document.querySelector('#batch-label');if(label)label.textContent=`배치 #${bid}`;
+    const historySelect=document.querySelector('#batch-history');if(historySelect&&url){let option=[...historySelect.options].find(o=>o.value===String(bid));if(!option){option=document.createElement('option');option.value=String(bid);option.dataset.url=url;option.textContent=`배치 #${bid}`;historySelect.prepend(option);}historySelect.value=String(bid);}
+    document.querySelectorAll('[data-batch-export]').forEach(link=>{const href=new URL(link.getAttribute('href'),location.href);href.searchParams.delete('company_id');href.searchParams.set('batch_id',bid);link.href=href.toString();link.hidden=false;});
+  }
+  async function run(items) {
+    if(busy||uncertain||!items.length||!valid(items))return;
+    busy=true;refresh();
+    try{
+      if(activeBatchId===null){
+        const body=new FormData();body.set('csrf_token',csrf);
+        const created=await jsonRequest(form.dataset.createUrl,body);updateBatch(created.batch_id,created.url);window.IndexCalDashboard.replaceRows([]);
+      }
+      const parts=chunks(items);
+      for(const [index,chunk] of parts.entries()){
+        const payload=new FormData();payload.set('csrf_token',csrf);
+        chunk.forEach((item,i)=>{
+          payload.append('files',item.file,item.file.name);
+          for(const key of ['concentration','alpha_mode','revision_id','alpha']){
+            const field=control(item.element,key);if(key==='concentration'||key==='alpha_mode'||(key==='revision_id'&&control(item.element,'alpha_mode').value==='history')||(key==='alpha'&&control(item.element,'alpha_mode').value==='manual'))payload.set(`${key}_${i}`,field.value);
+          }
+          if(item.itemId)payload.set(`retry_item_id_${i}`,String(item.itemId));
+          item.state='running';item.error=null;
+        });
+        refresh();setStatus(`${index+1} / ${parts.length} 묶음 분석 중 · ${chunk.length}개 파일`);
+        let result;
+        try{result=await jsonRequest(itemUrl(activeBatchId),payload);}catch(error){
+          chunk.forEach(item=>{item.state='uncertain';item.error=error.message;});uncertain=true;throw error;
+        }
+        if(result.item_ids.length!==chunk.length){chunk.forEach(item=>item.state='uncertain');uncertain=true;throw new Error('파일별 저장 결과를 확인할 수 없습니다.');}
+        const saved=new Map(result.rows.map(r=>[r.item_id,r]));
+        chunk.forEach((item,i)=>{const data=saved.get(result.item_ids[i]);if(!data){item.state='uncertain';uncertain=true;return;}item.itemId=data.item_id;item.state=data.status;item.error=data.error||null;});
+        window.IndexCalDashboard.replaceRows(result.rows);refresh();
+        if(uncertain)throw new Error('파일별 저장 결과를 확인할 수 없습니다.');
+      }
+      const succeeded=queue.filter(i=>i.state==='succeeded').length, failed=queue.filter(i=>retryable(i)).length;
+      setStatus(`분석 완료 · 성공 ${succeeded}개 · 실패/중단 ${failed}개`);
+    }catch(error){
+      setStatus(`${error.message} · ${uncertain?'중복 저장을 막기 위해 자동 재전송하지 않습니다. 페이지를 다시 열어 저장 상태를 확인하세요.':'새 작업 상태를 확인하세요.'}`);
+      if(uncertain&&activeBatchId){try{const response=await fetch(itemUrl(activeBatchId));if(response.ok)window.IndexCalDashboard.replaceRows((await response.json()).rows);}catch{}}
+    }finally{busy=false;refresh();}
+  }
+  form.addEventListener('submit',event=>{event.preventDefault();run(queue.filter(i=>i.state==='pending'));});
+  retry.addEventListener('click',async()=>{
+    if(busy||uncertain)return;
+    if(queue.length===0&&displayedBatchId){
+      activeBatchId=displayedBatchId;busy=true;refresh();
+      try{for(const old of window.IndexCalDashboard.rows().filter(r=>['failed','interrupted'].includes(r.status))){let file=null;if(old.raw_url){try{const response=await fetch(old.raw_url);if(response.ok)file=new File([await response.blob()],old.filename,{type:'text/csv'});}catch{}}addItem(file,old);}}
+      finally{busy=false;refresh();}
+      setStatus('저장된 실패 항목을 복구했습니다. 필요한 경우 파일 교체 또는 옵션 수정 후 재시도하세요.');return;
+    }
+    run(queue.filter(retryable));
+  });
+  reset?.addEventListener('click',()=>{if(busy)return;queue.length=0;table.replaceChildren();activeBatchId=null;uncertain=false;setStatus('새 분석 작업 · LOG 파일을 추가하세요.');refresh();});
+  refresh();
+  document.addEventListener('indexcal:selection',refresh);
+  window.addEventListener('indexcal:selection',refresh);
+  form.dataset.ready = 'true';
+})();

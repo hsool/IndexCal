@@ -1,0 +1,125 @@
+<section id="dashboard"
+         class="dashboard"
+         data-company-id="{{ company.id }}"
+         data-export-url="{{ url_for('web.export_results') }}">
+  <input type="hidden" id="dashboard-csrf" value="{{ csrf_token() }}">
+  <script type="application/json" id="dashboard-data">{{ dashboard_rows|default([])|tojson }}</script>
+
+  <div class="toolbar results-toolbar">
+    <h1>{{ '분석 결과 비교' if active_tab|default('') in ('compare', 'comparison') else '분석 결과' }}</h1>
+    <span id="selected-count" class="chip">0개 선택</span>
+    <span class="spacer"></span>
+    <button type="button" id="export-selected-csv" class="secondary">선택 CSV</button>
+    <button type="button" id="export-selected-xlsx" class="secondary">선택 Excel</button>
+    {% if batch is defined and batch %}
+      <a class="button secondary" data-batch-export href="{{ url_for('web.export_results', batch_id=batch.id, format='csv') }}">전체 CSV</a>
+      <a class="button secondary" data-batch-export href="{{ url_for('web.export_results', batch_id=batch.id, format='xlsx') }}">전체 Excel</a>
+    {% else %}
+      <a class="button secondary" data-batch-export href="{{ url_for('web.export_results', company_id=company.id, format='csv') }}">전체 CSV</a>
+      <a class="button secondary" data-batch-export href="{{ url_for('web.export_results', company_id=company.id, format='xlsx') }}">전체 Excel</a>
+    {% endif %}
+  </div>
+
+  <div class="grid dashboard-grid">
+    <section class="panel">
+      <div class="panel-head">
+        <h2>Index 비교</h2>
+        <span class="muted">농도별 평균 ± 표본 SD</span>
+      </div>
+      <div class="panel-body">
+        <div class="legend" aria-hidden="true">
+          <span><i class="dot rsf"></i>Norm. RSF</span>
+          <span><i class="dot t50"></i>ΔT50</span>
+          <span><i class="dot auc"></i>ΔAUC</span>
+        </div>
+        <div id="bar-chart" class="plot" role="img" aria-label="농도별 Index 비교 차트"></div>
+        <p class="note">점선: Index 1.0 · 에러바: ± 표본 SD (n ≥ 2)</p>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2>농도별 선형성</h2>
+        <span class="spacer"></span>
+        <div id="metric-picker" class="metric-picker" aria-label="회귀 지표">
+          <button type="button" data-metric="index_original">Norm. RSF</button>
+          <button type="button" data-metric="index_t50" class="active">ΔT50</button>
+          <button type="button" data-metric="index_auc">ΔAUC</button>
+        </div>
+      </div>
+      <div class="panel-body">
+        <div class="row regression-summary">
+          <span class="stat">R² <b id="r2">—</b></span>
+          <span class="stat">n <b id="regression-n">—</b></span>
+          <span class="stat">농도 수 <b id="regression-levels">—</b></span>
+          <span id="regression-equation" class="muted">회귀를 계산할 수 없습니다.</span>
+        </div>
+        <div id="linearity-chart" class="plot" role="img" aria-label="농도별 선형회귀 차트"></div>
+        <p class="note">농도별 평균을 동일 가중치로 회귀 · 개별 측정값과 평균 ± 표본 SD 표시</p>
+        <div class="row lod-summary">
+          <span class="stat">추정 LOD <b id="lod">—</b></span>
+          <span id="lod-note" class="muted">0 농도 Blank 반복 측정을 지정하면 연구용 추정치를 표시합니다.</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel statistics-panel">
+      <div class="panel-head">
+        <h2>농도별 반복 측정 통계</h2>
+        <span class="muted">평균 · 표본 SD · CV (%)</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th rowspan="2">농도 (pg/mL)</th>
+              <th rowspan="2" class="num">n</th>
+              <th colspan="3" class="num">Norm. RSF</th>
+              <th colspan="3" class="num">ΔT50</th>
+              <th colspan="3" class="num">ΔAUC</th>
+            </tr>
+            <tr>
+              <th class="num">평균</th><th class="num">SD</th><th class="num">CV</th>
+              <th class="num">평균</th><th class="num">SD</th><th class="num">CV</th>
+              <th class="num">평균</th><th class="num">SD</th><th class="num">CV</th>
+            </tr>
+          </thead>
+          <tbody id="stats-rows"></tbody>
+        </table>
+      </div>
+      <p class="note">CV = SD / 평균 × 100 · n=1 또는 평균 ≤ 0이면 미산출 · 농도 미입력은 집계 제외</p>
+    </section>
+  </div>
+
+  <section class="panel results-panel">
+    <div class="panel-head">
+      <h2>파일별 결과</h2>
+      <label class="select-all"><input type="checkbox" id="select-all"> 전체 선택</label>
+      <button type="button" id="clear-results" class="mini secondary">선택 해제</button>
+    </div>
+    <div class="table-wrap results-table">
+      <table>
+        <thead>
+          <tr>
+            <th><span class="visually-hidden">선택</span></th>
+            <th>파일</th>
+            <th>기기 · 채널</th>
+            <th class="num">농도</th>
+            <th class="num">α</th>
+            <th class="num">Norm. RSF</th>
+            <th class="num">ΔT50</th>
+            <th class="num">ΔAUC</th>
+            <th>QC · Blank</th>
+            <th>상세 · 원본</th>
+          </tr>
+        </thead>
+        <tbody id="result-rows"></tbody>
+      </table>
+    </div>
+    <noscript><p class="notice error">결과 표와 그래프를 보려면 JavaScript가 필요합니다.</p></noscript>
+  </section>
+</section>
+<script src="{{ url_for('web.plotly_js') }}" defer></script>
+<script src="{{ url_for('static', filename='statistics.js') }}" defer></script>
+<script src="{{ url_for('static', filename='dashboard.js') }}" defer></script>
+<script src="{{ url_for('static', filename='dashboard-export.js') }}" defer></script>

@@ -1,0 +1,586 @@
+(function (root) {
+  'use strict';
+
+  const stats = root.IndexCalStats;
+  const metricLabels = {
+    index_original: 'NormRSF',
+    index_t50: 'ΔT50',
+    index_auc: 'ΔAUC',
+  };
+  const metricColors = {
+    index_original: '#718096',
+    index_t50: '#2871ce',
+    index_auc: '#118578',
+  };
+  const state = {
+    rows: [],
+    selected: new Set(),
+    blanks: new Set(),
+    metric: 'index_t50',
+    initialized: false,
+    externallyReplaced: false,
+  };
+  let elements = {};
+
+  function rowKey(row, index) {
+    if (row && row.item_id !== undefined && row.item_id !== null) {
+      return `${typeof row.item_id}:${String(row.item_id)}`;
+    }
+    return `index:${index}`;
+  }
+
+  function isSucceeded(row) {
+    return Boolean(row) && row.status === 'succeeded';
+  }
+
+  function isZeroConcentration(row) {
+    return Boolean(row) && row.concentration === 0;
+  }
+
+  function publicRow(row, index) {
+    return Object.assign({}, row, {blank: state.blanks.has(rowKey(row, index))});
+  }
+
+  function allRows() {
+    return state.rows.map(row => Object.assign({}, row));
+  }
+
+  function selectedRows() {
+    return state.rows
+      .map((row, index) => ({row, index, key: rowKey(row, index)}))
+      .filter(entry => isSucceeded(entry.row) && state.selected.has(entry.key))
+      .map(entry => publicRow(entry.row, entry.index));
+  }
+
+  function setRows(candidates) {
+    const previousEligible = new Set();
+    state.rows.forEach((row, index) => {
+      if (isSucceeded(row)) previousEligible.add(rowKey(row, index));
+    });
+    const previousSelected = new Set(state.selected);
+    const previousBlanks = new Set(state.blanks);
+
+    state.rows = (Array.isArray(candidates) ? candidates : []).map(row => (
+      row && typeof row === 'object' ? Object.assign({}, row) : {}
+    ));
+    state.selected.clear();
+    state.blanks.clear();
+
+    state.rows.forEach((row, index) => {
+      const key = rowKey(row, index);
+      if (isSucceeded(row) && (!previousEligible.has(key) || previousSelected.has(key))) {
+        state.selected.add(key);
+      }
+      if (isZeroConcentration(row) && (previousBlanks.has(key) || row.blank === true)) {
+        state.blanks.add(key);
+      }
+    });
+  }
+
+  function replaceRows(candidates) {
+    state.externallyReplaced = true;
+    setRows(candidates);
+    if (state.initialized) renderAll(true);
+  }
+
+  root.IndexCalDashboard = Object.freeze({replaceRows, rows: allRows, selectedRows});
+
+  function formatNumber(value, digits) {
+    if (!stats || !stats.finiteNumber(value)) return '—';
+    if (Object.is(value, -0)) value = 0;
+    const absolute = Math.abs(value);
+    if (absolute !== 0 && (absolute >= 1000000 || absolute < Math.pow(10, -digits))) {
+      return value.toExponential(Math.max(1, digits - 1));
+    }
+    return value.toFixed(digits).replace(/(?:\.0+|(\.\d*?[1-9])0+)$/, '$1');
+  }
+
+  function formatConcentration(value) {
+    return stats && stats.finiteNumber(value) ? formatNumber(value, 6) : '미입력';
+  }
+
+  function safeHref(value) {
+    if (typeof value !== 'string' || value.trim() === '') return null;
+    try {
+      const url = new URL(value, document.baseURI);
+      return url.protocol === 'http:' || url.protocol === 'https:' ? url.href : null;
+    } catch (_error) {
+      return null;
+    }
+  }
+
+  function appendLinkOrText(parent, text, href) {
+    const safe = safeHref(href);
+    if (!safe) {
+      const span = document.createElement('span');
+      span.textContent = text;
+      parent.appendChild(span);
+      return;
+    }
+    const link = document.createElement('a');
+    link.href = safe;
+    link.textContent = text;
+    parent.appendChild(link);
+  }
+
+  function warningParts(value) {
+    if (Array.isArray(value)) return value.filter(item => item !== null && item !== '').map(String);
+    if (value === undefined || value === null || value === '') return [];
+    if (typeof value === 'object') {
+      try {
+        return [JSON.stringify(value)];
+      } catch (_error) {
+        return [String(value)];
+      }
+    }
+    return [String(value)];
+  }
+
+  function qcText(row) {
+    const parts = [];
+    if (row.status === 'succeeded') parts.push('완료');
+    else if (row.status === 'failed') parts.push('실패');
+    else parts.push(row.status ? String(row.status) : '대기');
+
+    if (stats && stats.finiteNumber(row.repair_count) && row.repair_count > 0) {
+      parts.push(`시간 복구 ${formatNumber(row.repair_count, 0)}`);
+    }
+    parts.push(...warningParts(row.warnings));
+    if (row.error) parts.push(String(row.error));
+    return parts.join(' · ');
+  }
+
+  function makeCell(text, className) {
+    const cell = document.createElement('td');
+    if (className) cell.className = className;
+    cell.textContent = text;
+    return cell;
+  }
+
+  function renderResultRows() {
+    if (!elements.resultRows) return;
+    const fragment = document.createDocumentFragment();
+
+    state.rows.forEach((row, index) => {
+      const key = rowKey(row, index);
+      const result = isSucceeded(row);
+      const tableRow = document.createElement('tr');
+      tableRow.dataset.itemId = row.item_id === undefined || row.item_id === null ? '' : String(row.item_id);
+      if (!result) tableRow.classList.add('result-failed');
+
+      const selectCell = document.createElement('td');
+      const select = document.createElement('input');
+      select.type = 'checkbox';
+      select.dataset.select = '';
+      select.dataset.index = String(index);
+      select.checked = result && state.selected.has(key);
+      select.disabled = !result;
+      select.setAttribute('aria-label', `${row.filename || `결과 ${index + 1}`} 선택`);
+      selectCell.appendChild(select);
+      tableRow.appendChild(selectCell);
+
+      const filenameCell = document.createElement('td');
+      appendLinkOrText(filenameCell, String(row.filename || '이름 없음'), row.detail_url);
+      tableRow.appendChild(filenameCell);
+
+      const device = [row.serial, row.channel]
+        .map(value => value === undefined || value === null || value === '' ? '—' : String(value))
+        .join(' / ');
+      tableRow.appendChild(makeCell(device));
+
+      const concentrationCell = makeCell(formatConcentration(row.concentration), 'num');
+      if (isZeroConcentration(row)) {
+        concentrationCell.appendChild(document.createTextNode(' '));
+        const blankLabel = document.createElement('label');
+        blankLabel.className = 'blank-designation';
+        const blank = document.createElement('input');
+        blank.type = 'checkbox';
+        blank.dataset.blank = '';
+        blank.dataset.index = String(index);
+        blank.checked = state.blanks.has(key);
+        blank.disabled = !result;
+        blank.setAttribute('aria-label', `${row.filename || `결과 ${index + 1}`} Blank 지정`);
+        blankLabel.appendChild(blank);
+        blankLabel.appendChild(document.createTextNode(' Blank'));
+        concentrationCell.appendChild(blankLabel);
+      }
+      tableRow.appendChild(concentrationCell);
+
+      tableRow.appendChild(makeCell(formatNumber(row.alpha, 6), 'num'));
+      tableRow.appendChild(makeCell(formatNumber(row.index_original, 4), 'num'));
+      tableRow.appendChild(makeCell(formatNumber(row.index_t50, 4), 'num'));
+      tableRow.appendChild(makeCell(formatNumber(row.index_auc, 4), 'num'));
+
+      const qc = makeCell(qcText(row), row.status === 'failed' ? 'warn' : 'good');
+      tableRow.appendChild(qc);
+
+      const actionCell = document.createElement('td');
+      const detail = safeHref(row.detail_url);
+      const raw = safeHref(row.raw_url);
+      if (detail) appendLinkOrText(actionCell, '상세', detail);
+      if (detail && raw) actionCell.appendChild(document.createTextNode(' · '));
+      if (raw) appendLinkOrText(actionCell, '원본', raw);
+      if (!detail && !raw) actionCell.textContent = '—';
+      tableRow.appendChild(actionCell);
+
+      fragment.appendChild(tableRow);
+    });
+
+    elements.resultRows.replaceChildren(fragment);
+  }
+
+  function updateSelectionControls() {
+    const eligible = state.rows
+      .map((row, index) => isSucceeded(row) ? rowKey(row, index) : null)
+      .filter(Boolean);
+    const selectedCount = eligible.filter(key => state.selected.has(key)).length;
+    if (elements.selectedCount) elements.selectedCount.textContent = String(selectedCount);
+    if (!elements.selectAll) return;
+
+    const allSelected = eligible.length > 0 && selectedCount === eligible.length;
+    elements.selectAll.disabled = eligible.length === 0;
+    if (elements.selectAll instanceof HTMLInputElement && elements.selectAll.type === 'checkbox') {
+      elements.selectAll.checked = allSelected;
+      elements.selectAll.indeterminate = selectedCount > 0 && !allSelected;
+    } else {
+      elements.selectAll.setAttribute('aria-pressed', String(allSelected));
+    }
+  }
+
+  function chartLayout(title, xTitle, yTitle) {
+    return {
+      title: {text: title, x: 0.04, xanchor: 'left'},
+      autosize: true,
+      height: 340,
+      margin: {l: 58, r: 22, t: 52, b: 75},
+      paper_bgcolor: '#ffffff',
+      plot_bgcolor: '#ffffff',
+      font: {family: 'system-ui, sans-serif', color: '#263445'},
+      legend: {orientation: 'h', y: 1.12, x: 1, xanchor: 'right'},
+      xaxis: {title: {text: xTitle}, automargin: true},
+      yaxis: {title: {text: yTitle}, automargin: true, zeroline: false},
+      shapes: [{
+        type: 'line', xref: 'paper', x0: 0, x1: 1, yref: 'y', y0: 1, y1: 1,
+        line: {color: '#64748b', width: 1, dash: 'dot'},
+      }],
+    };
+  }
+
+  function plotConfig() {
+    return {responsive: true, displaylogo: false};
+  }
+
+  function renderNoData(element, title, message) {
+    if (!element) return;
+    if (!root.Plotly || typeof root.Plotly.react !== 'function') {
+      element.textContent = message;
+      return;
+    }
+    const layout = chartLayout(title, '', '');
+    layout.xaxis.visible = false;
+    layout.yaxis.visible = false;
+    layout.shapes = [];
+    layout.annotations = [{
+      text: message, showarrow: false, x: 0.5, y: 0.5, xref: 'paper', yref: 'paper',
+      font: {color: '#64748b', size: 15},
+    }];
+    root.Plotly.react(element, [], layout, plotConfig());
+  }
+
+  function renderBarChart(grouped) {
+    if (!elements.barChart) return;
+    if (grouped.length === 0) {
+      renderNoData(elements.barChart, 'Index 비교', '선택된 결과가 없습니다.');
+      return;
+    }
+    if (!root.Plotly || typeof root.Plotly.react !== 'function') {
+      elements.barChart.textContent = '차트를 표시할 수 없습니다.';
+      return;
+    }
+
+    const positions = grouped.map((_group, index) => index);
+    const traces = stats.METRICS.map(metric => ({
+      type: 'bar',
+      name: metricLabels[metric],
+      x: positions,
+      y: grouped.map(groupedRow => groupedRow.metrics[metric].mean),
+      marker: {color: metricColors[metric]},
+      error_y: {
+        type: 'data',
+        symmetric: true,
+        visible: true,
+        array: grouped.map(groupedRow => groupedRow.metrics[metric].sd ?? NaN),
+        color: '#263445',
+        thickness: 1.2,
+      },
+      hovertemplate: `${metricLabels[metric]}<br>Index %{y:.4f}<extra></extra>`,
+    }));
+    const layout = chartLayout('Index 비교', '농도', 'Index');
+    layout.barmode = 'group';
+    layout.xaxis.tickmode = 'array';
+    layout.xaxis.tickvals = positions;
+    layout.xaxis.ticktext = grouped.map(groupedRow => (
+      groupedRow.concentration === null ? groupedRow.label : `${formatConcentration(groupedRow.concentration)} (n=${groupedRow.n})`
+    ));
+    root.Plotly.react(elements.barChart, traces, layout, plotConfig());
+  }
+
+  function regressionEquation(result) {
+    if (result.slope === null || result.intercept === null) return '서로 다른 농도 3개 이상 필요';
+    const sign = result.intercept < 0 ? '−' : '+';
+    return `y = ${formatNumber(result.slope, 4)}x ${sign} ${formatNumber(Math.abs(result.intercept), 4)}`;
+  }
+
+  function renderLinearityChart(selected, grouped, result) {
+    if (!elements.linearityChart) return;
+    const finiteGroups = grouped.filter(groupedRow => (
+      groupedRow.concentration !== null && groupedRow.metrics[state.metric].mean !== null
+    ));
+    if (finiteGroups.length === 0) {
+      renderNoData(elements.linearityChart, '농도별 선형성', '회귀에 사용할 농도 입력 결과가 없습니다.');
+      return;
+    }
+    if (!root.Plotly || typeof root.Plotly.react !== 'function') {
+      elements.linearityChart.textContent = '차트를 표시할 수 없습니다.';
+      return;
+    }
+
+    const raw = selected.filter(row => (
+      stats.finiteNumber(row.concentration) && stats.finiteNumber(row[state.metric])
+    ));
+    const traces = [{
+      type: 'scatter',
+      mode: 'markers',
+      name: '개별 결과',
+      x: raw.map(row => row.concentration),
+      y: raw.map(row => row[state.metric]),
+      marker: {color: metricColors[state.metric], opacity: 0.35, size: 7},
+      hovertemplate: '농도 %{x}<br>Index %{y:.4f}<extra></extra>',
+    }, {
+      type: 'scatter',
+      mode: 'markers',
+      name: '농도별 평균 ± SD',
+      x: finiteGroups.map(groupedRow => groupedRow.concentration),
+      y: finiteGroups.map(groupedRow => groupedRow.metrics[state.metric].mean),
+      marker: {color: metricColors[state.metric], size: 10, line: {color: '#ffffff', width: 1.5}},
+      error_y: {
+        type: 'data',
+        symmetric: true,
+        visible: true,
+        array: finiteGroups.map(groupedRow => groupedRow.metrics[state.metric].sd ?? NaN),
+        color: metricColors[state.metric],
+        thickness: 1.5,
+      },
+      hovertemplate: '농도 %{x}<br>평균 %{y:.4f}<extra></extra>',
+    }];
+
+    if (result.slope !== null && result.intercept !== null) {
+      const xValues = finiteGroups.map(groupedRow => groupedRow.concentration);
+      const minimum = Math.min(...xValues);
+      const maximum = Math.max(...xValues);
+      traces.push({
+        type: 'scatter',
+        mode: 'lines',
+        name: '평균 회귀',
+        x: [minimum, maximum],
+        y: [minimum * result.slope + result.intercept, maximum * result.slope + result.intercept],
+        line: {color: metricColors[state.metric], width: 2},
+        hoverinfo: 'skip',
+      });
+    }
+
+    const layout = chartLayout('농도별 선형성', '농도', metricLabels[state.metric]);
+    root.Plotly.react(elements.linearityChart, traces, layout, plotConfig());
+  }
+
+  function appendStatisticCell(row, value, digits) {
+    row.appendChild(makeCell(value === null ? '—' : formatNumber(value, digits), 'num'));
+  }
+
+  function renderStatistics(grouped) {
+    if (!elements.statsRows) return;
+    const fragment = document.createDocumentFragment();
+    const known = grouped.filter(groupedRow => groupedRow.concentration !== null);
+    if (known.length === 0) {
+      const row = document.createElement('tr');
+      const cell = makeCell('통계를 계산할 농도 입력 결과가 없습니다.');
+      cell.colSpan = 11;
+      row.appendChild(cell);
+      fragment.appendChild(row);
+    } else {
+      for (const groupedRow of known) {
+        const row = document.createElement('tr');
+        row.appendChild(makeCell(formatConcentration(groupedRow.concentration), 'num'));
+        row.appendChild(makeCell(String(groupedRow.n), 'num'));
+        for (const metric of stats.METRICS) {
+          const summary = groupedRow.metrics[metric];
+          appendStatisticCell(row, summary.mean, 4);
+          appendStatisticCell(row, summary.sd, 4);
+          appendStatisticCell(row, summary.cv, 2);
+        }
+        fragment.appendChild(row);
+      }
+    }
+    elements.statsRows.replaceChildren(fragment);
+  }
+
+  function renderAnalysis() {
+    if (!stats) return;
+    const selected = selectedRows();
+    const grouped = stats.group(selected);
+    const result = stats.regression(grouped, state.metric);
+    const lodResult = stats.lod(selected, state.metric, result);
+
+    renderBarChart(grouped);
+    renderLinearityChart(selected, grouped, result);
+    renderStatistics(grouped);
+
+    if (elements.r2) elements.r2.textContent = result.r2 === null ? '—' : formatNumber(result.r2, 4);
+    if (elements.regressionEquation) elements.regressionEquation.textContent = regressionEquation(result);
+    if (elements.regressionN) elements.regressionN.textContent = String(result.n);
+    if (elements.regressionLevels) elements.regressionLevels.textContent = String(result.levels);
+    if (elements.lod) elements.lod.textContent = lodResult ? `${formatNumber(lodResult.value, 4)} pg/mL` : '—';
+    if (elements.lodNote) {
+      elements.lodNote.textContent = lodResult
+        ? `탐색적 계산값 · Blank n=${lodResult.blankN} · 검증된 LOD가 아닙니다.`
+        : '탐색적 계산값은 명시적으로 지정한 0 농도 Blank 반복 3개와 양의 회귀 기울기가 있을 때만 표시됩니다.';
+    }
+  }
+
+  function dispatchSelection() {
+    const target = elements.dashboard || document;
+    const rows = selectedRows();
+    target.dispatchEvent(new CustomEvent('indexcal:selection', {
+      bubbles: true,
+      detail: {rows, count: rows.length},
+    }));
+  }
+
+  function renderAll(notify) {
+    renderResultRows();
+    updateSelectionControls();
+    renderAnalysis();
+    if (notify) dispatchSelection();
+  }
+
+  function onResultChange(event) {
+    const control = event.target;
+    const index = Number(control && control.dataset && control.dataset.index);
+    if (!Number.isInteger(index) || index < 0 || index >= state.rows.length) return;
+    const row = state.rows[index];
+    const key = rowKey(row, index);
+
+    if (control.matches('[data-select]')) {
+      if (!isSucceeded(row)) return;
+      if (control.checked) state.selected.add(key);
+      else state.selected.delete(key);
+    } else if (control.matches('[data-blank]')) {
+      if (!isSucceeded(row) || !isZeroConcentration(row)) return;
+      if (control.checked) state.blanks.add(key);
+      else state.blanks.delete(key);
+    } else {
+      return;
+    }
+
+    updateSelectionControls();
+    renderAnalysis();
+    dispatchSelection();
+  }
+
+  function selectAll(checked) {
+    state.rows.forEach((row, index) => {
+      if (!isSucceeded(row)) return;
+      const key = rowKey(row, index);
+      if (checked) state.selected.add(key);
+      else state.selected.delete(key);
+    });
+    renderAll(true);
+  }
+
+  function bindEvents() {
+    if (elements.resultRows) elements.resultRows.addEventListener('change', onResultChange);
+    if (elements.selectAll) {
+      if (elements.selectAll instanceof HTMLInputElement && elements.selectAll.type === 'checkbox') {
+        elements.selectAll.addEventListener('change', () => selectAll(elements.selectAll.checked));
+      } else {
+        elements.selectAll.addEventListener('click', event => {
+          event.preventDefault();
+          selectAll(true);
+        });
+      }
+    }
+    if (elements.clearResults) {
+      elements.clearResults.addEventListener('click', event => {
+        event.preventDefault();
+        selectAll(false);
+      });
+    }
+    if (elements.metricPicker) {
+      elements.metricPicker.addEventListener('click', event => {
+        const button = event.target.closest('[data-metric]');
+        if (!button || !elements.metricPicker.contains(button)) return;
+        const metric = button.dataset.metric;
+        if (!stats.METRICS.includes(metric)) return;
+        event.preventDefault();
+        state.metric = metric;
+        elements.metricPicker.querySelectorAll('[data-metric]').forEach(candidate => {
+          const active = candidate === button;
+          candidate.classList.toggle('active', active);
+          candidate.setAttribute('aria-pressed', String(active));
+        });
+        renderAnalysis();
+      });
+    }
+  }
+
+  function parseInitialRows() {
+    const data = document.getElementById('dashboard-data');
+    if (!data) return [];
+    try {
+      const parsed = JSON.parse(data.textContent);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch (_error) {
+      return [];
+    }
+  }
+
+  function initialize() {
+    elements = {
+      dashboard: document.getElementById('dashboard'),
+      resultRows: document.getElementById('result-rows'),
+      selectedCount: document.getElementById('selected-count'),
+      selectAll: document.getElementById('select-all'),
+      clearResults: document.getElementById('clear-results'),
+      barChart: document.getElementById('bar-chart'),
+      linearityChart: document.getElementById('linearity-chart'),
+      statsRows: document.getElementById('stats-rows'),
+      metricPicker: document.getElementById('metric-picker'),
+      r2: document.getElementById('r2'),
+      regressionEquation: document.getElementById('regression-equation'),
+      regressionN: document.getElementById('regression-n'),
+      regressionLevels: document.getElementById('regression-levels'),
+      lod: document.getElementById('lod'),
+      lodNote: document.getElementById('lod-note'),
+    };
+    if (!elements.dashboard) return;
+
+    if (!state.externallyReplaced) setRows(parseInitialRows());
+    const activeMetric = elements.metricPicker && elements.metricPicker.querySelector('[data-metric].active');
+    if (activeMetric && stats.METRICS.includes(activeMetric.dataset.metric)) {
+      state.metric = activeMetric.dataset.metric;
+    }
+    if (elements.metricPicker) {
+      elements.metricPicker.querySelectorAll('[data-metric]').forEach(button => {
+        const active = button.dataset.metric === state.metric;
+        button.classList.toggle('active', active);
+        button.setAttribute('aria-pressed', String(active));
+      });
+    }
+    state.initialized = true;
+    bindEvents();
+    renderAll(true);
+  }
+
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', initialize, {once: true});
+  else initialize();
+}(window));

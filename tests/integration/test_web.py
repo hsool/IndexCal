@@ -7,6 +7,9 @@ from datetime import datetime, timedelta
 import numpy as np
 import pytest
 from openpyxl import load_workbook
+from indexcal.db import db_session
+from indexcal.models import AnalysisRun, BatchItem
+from sqlalchemy import select
 
 from indexcal import create_app
 
@@ -41,16 +44,16 @@ def post(client, path, data=None, **options):
 def create(client, name):
     response = post(client, '/companies', {'name': name, 'password': 'passphrase-' + name})
     assert response.status_code == 302
-    return int(response.location.rsplit('/', 1)[-1])
+    return int(response.location.split('/')[2])
 
 
 def test_company_access_raw_batch_exports_and_history(app):
     a, b = app.test_client(), app.test_client()
     aid, bid = create(a, 'a-company'), create(b, 'b-company')
     assert b.get(f'/companies/{aid}').status_code == 200
-    assert post(b, f'/companies/{aid}/profiles', {'name': 'blocked'}).status_code == 403
-    assert a.post(f'/companies/{aid}/profiles', data={'name': 'csrf blocked'}).status_code == 400
-    assert post(a, f'/companies/{aid}/profiles', {'name': 'tester'}).status_code == 302
+    assert post(b, f'/companies/{aid}/batches').status_code == 403
+    assert a.post(f'/companies/{aid}/batches').status_code == 400
+    assert post(a, f'/companies/{aid}/profiles', {'name': 'removed'}).status_code == 404
     raw = make_log()
     response = post(a, f'/companies/{aid}/analysis', {'files': [(io.BytesIO(raw), FILENAME), (io.BytesIO(b'bad'), 'bad.csv')], 'concentration_0': '0'})
     assert response.status_code == 302
@@ -88,3 +91,50 @@ def test_company_access_raw_batch_exports_and_history(app):
     assert a.get(f'/companies/{aid}/comparison').status_code == 200
     assert post(a, f'/companies/{aid}/lock').status_code == 302
     assert post(a, f'/logs/{sid}/concentration', {'concentration':'1', 'run_id':rid}).status_code == 403
+
+
+def test_chunked_batch_receipts_retry_and_selected_export(app):
+    a, b = app.test_client(), app.test_client()
+    aid, bid = create(a, 'batch-company'), create(b, 'other-company')
+    created = post(a, f'/companies/{aid}/batches')
+    assert created.status_code == 201
+    batch_id = created.json['batch_id']
+    path = f'/batches/{batch_id}/items'
+    assert b.get(path).json['rows'] == []
+    assert post(b, path, {'files': (io.BytesIO(make_log()), FILENAME)}).status_code == 403
+    first = post(a, path, {'files': [(io.BytesIO(make_log()), FILENAME), (io.BytesIO(b'bad'), 'bad.csv')], 'concentration_0':'0'})
+    assert first.status_code == 200
+    ids = first.json['item_ids']
+    assert len(ids) == 2
+    assert [r['status'] for r in first.json['rows']] == ['succeeded','failed']
+    assert first.json['rows'][0]['index_t50'] == pytest.approx(1)
+    assert first.json['rows'][0]['repair_count'] == 1
+    assert first.json['rows'][0]['concentration'] == 0
+    assert 'curves' not in first.json['rows'][0]
+    second = post(a, path, {'files': (io.BytesIO(make_log()), FILENAME), 'concentration_0':'1'})
+    assert second.status_code == 200 and len(second.json['rows']) == 3
+    retry = post(a, path, {'files': (io.BytesIO(make_log()), FILENAME), 'retry_item_id_0':str(ids[1]), 'concentration_0':'2'})
+    assert retry.status_code == 200 and retry.json['item_ids'] == [ids[1]]
+    assert len(retry.json['rows']) == 3 and all(r['status']=='succeeded' for r in retry.json['rows'])
+    assert retry.json['rows'][0] == first.json['rows'][0]
+    result = post(b, '/exports', {'company_id':str(aid), 'format':'csv','item_ids':[str(ids[1])]})
+    assert result.status_code == 200
+    exported = list(csv.DictReader(io.StringIO(result.data.decode('utf-8-sig'))))
+    assert len(exported) == 1 and float(exported[0]['concentration_pg_ml']) == 2
+    invalid = post(a, path, {'files':(io.BytesIO(make_log()), FILENAME),'retry_item_id_0':str(ids[0])})
+    assert invalid.status_code == 400
+    with app.app_context(), db_session() as db:
+        assert len(db.scalars(select(BatchItem).where(BatchItem.batch_id==batch_id)).all()) == 3
+        assert all(run.profile_id is None for run in db.scalars(select(AnalysisRun)).all())
+
+
+def test_source_only_failure_preserves_concentration_for_reload(app):
+    client=app.test_client()
+    cid=create(client,'source-failure')
+    batch_id=post(client,f'/companies/{cid}/batches').json['batch_id']
+    path=f'/batches/{batch_id}/items'
+    result=post(client,path,{'files':(io.BytesIO(make_log()),FILENAME),'concentration_0':'0.5','alpha_mode_0':'history','revision_id_0':'999'})
+    row=result.json['rows'][0]
+    assert row['status']=='failed' and row['run_id'] is None and row['source_id'] is not None
+    assert row['concentration']==0.5 and row['alpha_mode'] is None
+    assert client.get(path).json['rows'][0]==row

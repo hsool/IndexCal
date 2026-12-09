@@ -45,6 +45,7 @@ _ALLOWED_REANALYSIS_MODES = _ALLOWED_ANALYSIS_MODES | {"previous"}
 class _PreparedEntry:
     filename: str
     raw: bytes
+    retry_item_id: int | None
     concentration: float | None
     alpha_mode: str
     revision_id: int | None
@@ -172,8 +173,20 @@ def _prepare_analysis_entries(entries: object) -> list[_PreparedEntry]:
     checked = _bounded_entries(entries)
     max_rows = int(current_app.config["MAX_ROWS"])
     prepared: list[_PreparedEntry] = []
+    retry_item_ids: list[int | None] = []
+    seen_retry_item_ids: set[int] = set()
 
     for entry in checked:
+        retry_item_id = _optional_positive_id(
+            entry.get("retry_item_id"), "retry_item_id"
+        )
+        if retry_item_id is not None:
+            if retry_item_id in seen_retry_item_ids:
+                raise ValueError("retry_item_id values must not be duplicated")
+            seen_retry_item_ids.add(retry_item_id)
+        retry_item_ids.append(retry_item_id)
+
+    for entry, retry_item_id in zip(checked, retry_item_ids, strict=True):
         filename = entry["filename"]
         raw = entry["raw"]
         concentration = revision_id = alpha = None
@@ -203,6 +216,7 @@ def _prepare_analysis_entries(entries: object) -> list[_PreparedEntry]:
                 _PreparedEntry(
                     filename=_display_filename(filename),
                     raw=raw,
+                    retry_item_id=retry_item_id,
                     concentration=concentration,
                     alpha_mode=alpha_mode,
                     revision_id=revision_id,
@@ -225,6 +239,7 @@ def _prepare_analysis_entries(entries: object) -> list[_PreparedEntry]:
             _PreparedEntry(
                 filename=basename,
                 raw=raw,
+                retry_item_id=retry_item_id,
                 concentration=concentration,
                 alpha_mode=alpha_mode,
                 revision_id=revision_id,
@@ -402,35 +417,130 @@ def _execute_analysis(work: _AnalysisWork) -> None:
         _interrupt_analysis(work.run_id, work.item_id)
 
 
+def create_analysis_batch(company_id: int) -> int:
+    """Create an empty analysis batch for bounded chunked uploads."""
+    company_id = _positive_id(company_id, "company_id")
+    with write_session() as db:
+        require_write(db, company_id)
+        batch = Batch(company_id=company_id)
+        db.add(batch)
+        db.flush()
+        return batch.id
+
+
+def _store_batch_item(
+    db: Session,
+    *,
+    batch_id: int,
+    retry_item: BatchItem | None,
+    filename: str,
+    source_id: int | None,
+    run_id: int | None,
+    status: str,
+    error: str | None,
+) -> BatchItem:
+    if retry_item is None:
+        item = BatchItem(
+            batch_id=batch_id,
+            filename=filename,
+            source_id=source_id,
+            run_id=run_id,
+            status=status,
+            error=error,
+        )
+        db.add(item)
+    else:
+        item = retry_item
+        item.filename = filename
+        item.source_id = source_id
+        item.run_id = run_id
+        item.status = status
+        item.error = error
+    db.flush()
+    return item
+
+
 def upload_analysis(
-    company_id: int, profile_id: int | None, entries: list[dict[str, Any]]
-) -> int:
-    """Admit a bounded batch, freeze calibration inputs, and analyze each log."""
+    company_id: int,
+    profile_id: int | None,
+    entries: list[dict[str, Any]],
+    *,
+    batch_id: int | None = None,
+    return_items: bool = False,
+) -> int | tuple[int, list[int]]:
+    """Admit a bounded chunk, freeze calibration inputs, and analyze each log."""
     company_id = _positive_id(company_id, "company_id")
     profile_id = _optional_positive_id(profile_id, "profile_id")
+    batch_id = _optional_positive_id(batch_id, "batch_id")
     prepared = _prepare_analysis_entries(entries)
+    if batch_id is None and any(
+        entry.retry_item_id is not None for entry in prepared
+    ):
+        raise ValueError("retry_item_id requires an existing batch_id")
     work_items: list[_AnalysisWork] = []
+    admitted_item_ids: list[int] = []
 
     with write_session() as db:
         require_write(db, company_id)
         profile_name = _validate_company_profile(db, company_id, profile_id)
-        batch = Batch(company_id=company_id)
-        db.add(batch)
-        db.flush()
-        batch_id = batch.id
+        if batch_id is None:
+            batch = Batch(company_id=company_id)
+            db.add(batch)
+            db.flush()
+            batch_id = batch.id
+        else:
+            batch = db.get(Batch, batch_id)
+            if batch is None or batch.company_id != company_id:
+                raise ValueError("batch does not belong to the company")
+
+        retry_items: dict[int, BatchItem] = {}
+        for entry in prepared:
+            if entry.retry_item_id is None:
+                continue
+            item = db.get(BatchItem, entry.retry_item_id)
+            if item is None or item.batch_id != batch_id:
+                raise ValueError("retry item does not belong to the batch")
+            if item.status not in {"failed", "interrupted"}:
+                raise ValueError("retry item must be failed or interrupted")
+            retry_items[item.id] = item
+
+        max_batch_items = int(
+            current_app.config.get("MAX_BATCH_ITEMS", 500)
+        )
+        if max_batch_items <= 0:
+            raise RuntimeError("MAX_BATCH_ITEMS must be a positive integer")
+        existing_items = db.scalar(
+            select(func.count(BatchItem.id)).where(
+                BatchItem.batch_id == batch_id
+            )
+        )
+        added_items = sum(
+            entry.retry_item_id is None for entry in prepared
+        )
+        if int(existing_items or 0) + added_items > max_batch_items:
+            raise ValueError(
+                "a logical batch may contain at most "
+                f"{max_batch_items} items"
+            )
 
         for entry in prepared:
+            retry_item = (
+                retry_items.get(entry.retry_item_id)
+                if entry.retry_item_id is not None
+                else None
+            )
             if entry.serial is None or entry.channel is None:
-                db.add(
-                    BatchItem(
-                        batch_id=batch_id,
-                        filename=entry.filename,
-                        source_id=None,
-                        run_id=None,
-                        status="failed",
-                        error=entry.error,
-                    )
+                item = _store_batch_item(
+                    db,
+                    batch_id=batch_id,
+                    retry_item=retry_item,
+                    filename=entry.filename,
+                    source_id=None,
+                    run_id=None,
+                    status="failed",
+                    error=entry.error,
                 )
+                admitted_item_ids.append(item.id)
                 continue
 
             source = _new_source(
@@ -452,8 +562,17 @@ def upload_analysis(
                     alpha=entry.alpha,
                 )
             except ValueError as exc:
-                db.add(BatchItem(batch_id=batch_id, filename=entry.filename, source_id=source.id,
-                                 run_id=None, status="failed", error=str(exc)))
+                item = _store_batch_item(
+                    db,
+                    batch_id=batch_id,
+                    retry_item=retry_item,
+                    filename=entry.filename,
+                    source_id=source.id,
+                    run_id=None,
+                    status="failed",
+                    error=str(exc),
+                )
+                admitted_item_ids.append(item.id)
                 continue
             initial_status = "failed" if entry.error is not None else "pending"
             run = AnalysisRun(
@@ -474,16 +593,17 @@ def upload_analysis(
             )
             db.add(run)
             db.flush()
-            item = BatchItem(
+            item = _store_batch_item(
+                db,
                 batch_id=batch_id,
+                retry_item=retry_item,
                 filename=entry.filename,
                 source_id=source.id,
                 run_id=run.id,
                 status=initial_status,
                 error=entry.error,
             )
-            db.add(item)
-            db.flush()
+            admitted_item_ids.append(item.id)
             if entry.parsed is not None:
                 work_items.append(
                     _AnalysisWork(
@@ -497,6 +617,8 @@ def upload_analysis(
 
     for work in work_items:
         _execute_analysis(work)
+    if return_items:
+        return batch_id, admitted_item_ids
     return batch_id
 
 
@@ -703,6 +825,7 @@ def publish_blank(
         prepared = _PreparedEntry(
             filename=filename,
             raw=entry["raw"],
+            retry_item_id=None,
             concentration=None,
             alpha_mode="latest",
             revision_id=None,
@@ -806,6 +929,7 @@ def recover_interrupted() -> None:
 
 
 __all__ = [
+    "create_analysis_batch",
     "publish_blank",
     "publish_manual",
     "reanalyze",

@@ -218,6 +218,356 @@ def test_file_local_options_and_invalid_filename_date_preserve_siblings(app, mon
             assert db.get(SourceLog, items[1].source_id).raw_bytes == _raw()
 
 
+def test_chunked_batch_returns_ordered_item_ids_and_enforces_capacity(
+    app, monkeypatch
+):
+    monkeypatch.setattr(services, "analyze", _fake_result)
+    app.config["MAX_BATCH_ITEMS"] = 3
+    with app.test_request_context("/"):
+        company_id, profile_id = _company_and_profile("Chunked")
+        batch_id = services.create_analysis_batch(company_id)
+
+        first_batch_id, first_item_ids = services.upload_analysis(
+            company_id,
+            profile_id,
+            [
+                {"filename": _filename(second=0), "raw": _raw(0)},
+                {"filename": _filename(second=1), "raw": _raw(1)},
+            ],
+            batch_id=batch_id,
+            return_items=True,
+        )
+        second_batch_id, second_item_ids = services.upload_analysis(
+            company_id,
+            profile_id,
+            [{"filename": _filename(second=2), "raw": _raw(2)}],
+            batch_id=batch_id,
+            return_items=True,
+        )
+
+        assert first_batch_id == second_batch_id == batch_id
+        assert len(first_item_ids) == 2
+        assert len(second_item_ids) == 1
+        with db_session() as db:
+            items = db.scalars(
+                select(BatchItem)
+                .where(BatchItem.batch_id == batch_id)
+                .order_by(BatchItem.id)
+            ).all()
+            assert [item.id for item in items] == first_item_ids + second_item_ids
+            assert [item.status for item in items] == [
+                "succeeded",
+                "succeeded",
+                "succeeded",
+            ]
+            source_count = db.scalar(select(func.count(SourceLog.id)))
+            run_count = db.scalar(select(func.count(AnalysisRun.id)))
+
+        with pytest.raises(ValueError, match="at most 3 items"):
+            services.upload_analysis(
+                company_id,
+                profile_id,
+                [{"filename": _filename(second=3), "raw": _raw(3)}],
+                batch_id=batch_id,
+            )
+        with db_session() as db:
+            assert db.scalar(
+                select(func.count(BatchItem.id)).where(
+                    BatchItem.batch_id == batch_id
+                )
+            ) == 3
+            assert db.scalar(select(func.count(SourceLog.id))) == source_count
+            assert db.scalar(select(func.count(AnalysisRun.id))) == run_count
+
+
+def test_retry_reuses_item_id_preserves_old_records_and_successful_sibling(
+    app, monkeypatch
+):
+    with app.test_request_context("/"):
+        company_id, profile_id = _company_and_profile("Retry")
+
+        def fail_second(log, alpha, calibrated):
+            if log.filename == _filename(second=1):
+                raise ValueError("first attempt failed")
+            return _fake_result(log, alpha, calibrated)
+
+        monkeypatch.setattr(services, "analyze", fail_second)
+        batch_id, item_ids = services.upload_analysis(
+            company_id,
+            profile_id,
+            [
+                {"filename": _filename(second=0), "raw": _raw(0)},
+                {"filename": _filename(second=1), "raw": _raw(1)},
+            ],
+            return_items=True,
+        )
+        success_item_id, retry_item_id = item_ids
+        with db_session() as db:
+            success_item = db.get(BatchItem, success_item_id)
+            failed_item = db.get(BatchItem, retry_item_id)
+            success_source_id = success_item.source_id
+            success_run_id = success_item.run_id
+            success_result = dict(db.get(AnalysisRun, success_run_id).result)
+            old_source_id = failed_item.source_id
+            old_run_id = failed_item.run_id
+            assert failed_item.status == "failed"
+
+        invalid_batch_id, invalid_item_ids = services.upload_analysis(
+            company_id,
+            profile_id,
+            [
+                {
+                    "filename": "not-a-log.csv",
+                    "raw": b"invalid retry",
+                    "retry_item_id": retry_item_id,
+                }
+            ],
+            batch_id=batch_id,
+            return_items=True,
+        )
+        assert invalid_batch_id == batch_id
+        assert invalid_item_ids == [retry_item_id]
+        with db_session() as db:
+            item = db.get(BatchItem, retry_item_id)
+            assert item.status == "failed"
+            assert item.source_id is None
+            assert item.run_id is None
+            assert "invalid filename" in item.error
+            assert db.get(SourceLog, old_source_id).raw_bytes == _raw(1)
+            assert db.get(AnalysisRun, old_run_id).status == "failed"
+
+        _, option_item_ids = services.upload_analysis(
+            company_id,
+            profile_id,
+            [
+                {
+                    "filename": _filename(second=2),
+                    "raw": _raw(2),
+                    "concentration": "invalid",
+                    "retry_item_id": retry_item_id,
+                }
+            ],
+            batch_id=batch_id,
+            return_items=True,
+        )
+        assert option_item_ids == [retry_item_id]
+        with db_session() as db:
+            item = db.get(BatchItem, retry_item_id)
+            invalid_option_source_id = item.source_id
+            assert invalid_option_source_id is not None
+            assert item.run_id is None
+            assert item.status == "failed"
+            assert "concentration" in item.error
+
+        with write_session() as db:
+            require_write(db, company_id)
+            db.get(BatchItem, retry_item_id).status = "interrupted"
+
+        monkeypatch.setattr(services, "analyze", _fake_result)
+        retried_batch_id, retried_item_ids = services.upload_analysis(
+            company_id,
+            profile_id,
+            [
+                {
+                    "filename": _filename(second=3),
+                    "raw": _raw(3, 3.0, 4.0),
+                    "retry_item_id": retry_item_id,
+                }
+            ],
+            batch_id=batch_id,
+            return_items=True,
+        )
+        assert retried_batch_id == batch_id
+        assert retried_item_ids == [retry_item_id]
+
+        with db_session() as db:
+            items = db.scalars(
+                select(BatchItem)
+                .where(BatchItem.batch_id == batch_id)
+                .order_by(BatchItem.id)
+            ).all()
+            assert [item.id for item in items] == item_ids
+            success_item, retried_item = items
+            assert success_item.source_id == success_source_id
+            assert success_item.run_id == success_run_id
+            assert success_item.status == "succeeded"
+            assert db.get(SourceLog, success_source_id).raw_bytes == _raw(0)
+            assert db.get(AnalysisRun, success_run_id).result == success_result
+            assert retried_item.status == "succeeded"
+            assert retried_item.source_id not in {
+                old_source_id,
+                invalid_option_source_id,
+            }
+            assert retried_item.run_id != old_run_id
+            assert db.get(SourceLog, old_source_id).raw_bytes == _raw(1)
+            assert db.get(SourceLog, invalid_option_source_id) is not None
+            assert db.get(AnalysisRun, old_run_id).status == "failed"
+
+
+def test_retry_validation_and_batch_authorization_write_nothing(app, monkeypatch):
+    monkeypatch.setattr(services, "analyze", _fake_result)
+    with app.test_request_context("/"):
+        company_a, profile_a = _company_and_profile(
+            "Batch owner", "owner-password"
+        )
+        batch_a, item_ids = services.upload_analysis(
+            company_a,
+            profile_a,
+            [
+                {"filename": _filename(second=0), "raw": _raw(0)},
+                {"filename": "failed.csv", "raw": b"failed"},
+            ],
+            return_items=True,
+        )
+        success_id, failed_id = item_ids
+        other_batch, other_item_ids = services.upload_analysis(
+            company_a,
+            profile_a,
+            [{"filename": "other-failed.csv", "raw": b"failed"}],
+            return_items=True,
+        )
+
+        with pytest.raises(ValueError, match="must not be duplicated"):
+            services.upload_analysis(
+                company_a,
+                profile_a,
+                [
+                    {
+                        "filename": _filename(second=1),
+                        "raw": _raw(1),
+                        "retry_item_id": failed_id,
+                    },
+                    {
+                        "filename": _filename(second=2),
+                        "raw": _raw(2),
+                        "retry_item_id": failed_id,
+                    },
+                ],
+                batch_id=batch_a,
+            )
+        with pytest.raises(ValueError, match="failed or interrupted"):
+            services.upload_analysis(
+                company_a,
+                profile_a,
+                [
+                    {
+                        "filename": _filename(second=1),
+                        "raw": _raw(1),
+                        "retry_item_id": success_id,
+                    }
+                ],
+                batch_id=batch_a,
+            )
+        with write_session() as db:
+            require_write(db, company_a)
+            db.get(BatchItem, failed_id).status = "pending"
+        with pytest.raises(ValueError, match="failed or interrupted"):
+            services.upload_analysis(
+                company_a,
+                profile_a,
+                [
+                    {
+                        "filename": _filename(second=1),
+                        "raw": _raw(1),
+                        "retry_item_id": failed_id,
+                    }
+                ],
+                batch_id=batch_a,
+            )
+        with write_session() as db:
+            require_write(db, company_a)
+            db.get(BatchItem, failed_id).status = "failed"
+        with pytest.raises(ValueError, match="does not belong to the batch"):
+            services.upload_analysis(
+                company_a,
+                profile_a,
+                [
+                    {
+                        "filename": _filename(second=1),
+                        "raw": _raw(1),
+                        "retry_item_id": other_item_ids[0],
+                    }
+                ],
+                batch_id=batch_a,
+            )
+        with pytest.raises(ValueError, match="requires an existing batch_id"):
+            services.upload_analysis(
+                company_a,
+                profile_a,
+                [
+                    {
+                        "filename": _filename(second=1),
+                        "raw": _raw(1),
+                        "retry_item_id": failed_id,
+                    }
+                ],
+            )
+
+        with db_session() as db:
+            owner_source_count = db.scalar(
+                select(func.count(SourceLog.id)).where(
+                    SourceLog.company_id == company_a
+                )
+            )
+            owner_item_count = db.scalar(
+                select(func.count(BatchItem.id))
+                .join(Batch, Batch.id == BatchItem.batch_id)
+                .where(Batch.company_id == company_a)
+            )
+
+        company_b, profile_b = _company_and_profile(
+            "Other company", "other-password"
+        )
+        batch_b = services.create_analysis_batch(company_b)
+        with pytest.raises(Forbidden):
+            services.create_analysis_batch(company_a)
+        with pytest.raises(Forbidden):
+            services.upload_analysis(
+                company_a,
+                profile_a,
+                [{"filename": _filename(second=3), "raw": _raw(3)}],
+                batch_id=batch_a,
+            )
+        with pytest.raises(ValueError, match="batch does not belong"):
+            services.upload_analysis(
+                company_b,
+                profile_b,
+                [{"filename": _filename(second=3), "raw": _raw(3)}],
+                batch_id=batch_a,
+            )
+        with pytest.raises(ValueError, match="does not belong to the batch"):
+            services.upload_analysis(
+                company_b,
+                profile_b,
+                [
+                    {
+                        "filename": _filename(second=3),
+                        "raw": _raw(3),
+                        "retry_item_id": failed_id,
+                    }
+                ],
+                batch_id=batch_b,
+            )
+
+        with db_session() as db:
+            assert db.scalar(
+                select(func.count(SourceLog.id)).where(
+                    SourceLog.company_id == company_a
+                )
+            ) == owner_source_count
+            assert db.scalar(
+                select(func.count(BatchItem.id))
+                .join(Batch, Batch.id == BatchItem.batch_id)
+                .where(Batch.company_id == company_a)
+            ) == owner_item_count
+            assert db.scalar(
+                select(func.count(BatchItem.id)).where(
+                    BatchItem.batch_id == batch_b
+                )
+            ) == 0
+            assert db.get(Batch, other_batch).company_id == company_a
+
+
 def test_reanalysis_uses_same_source_and_preserves_old_snapshots(app, monkeypatch):
     monkeypatch.setattr(services, "analyze", _fake_result)
     with app.test_request_context("/"):

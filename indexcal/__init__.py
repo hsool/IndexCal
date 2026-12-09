@@ -23,6 +23,7 @@ def create_app(config=None):
         MAX_CONTENT_LENGTH=21 * 1024 * 1024,
         MAX_FORM_PARTS=200,
         MAX_FILES=20,
+        MAX_BATCH_ITEMS=500,
         MAX_FILE_BYTES=2 * 1024 * 1024,
         MAX_BATCH_BYTES=20 * 1024 * 1024,
         MAX_ROWS=20000,

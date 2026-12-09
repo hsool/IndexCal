@@ -1,12 +1,14 @@
-from flask import Blueprint, Response, abort, current_app, flash, redirect, render_template, request, send_file, url_for, session
-from sqlalchemy import select
-from io import BytesIO
+from datetime import datetime, timedelta, timezone
 from functools import lru_cache
+from io import BytesIO
+
+from flask import Blueprint, Response, abort, current_app, flash, jsonify, redirect, render_template, request, send_file, url_for, session
+from sqlalchemy import case, func, select
 
 from .db import db_session
-from .models import Company, Profile, SourceLog, Batch, BatchItem, CalibrationRevision, CalibrationMember, AnalysisRun
-from .auth import create_company, create_profile, rename_profile, unlock, lock, rotate_password, can_write
-from .services import upload_analysis, reanalyze, publish_manual, publish_blank, set_concentration
+from .models import Company, SourceLog, Batch, BatchItem, CalibrationRevision, CalibrationMember, AnalysisRun
+from .auth import create_company, unlock, lock, rotate_password, can_write
+from .services import create_analysis_batch, upload_analysis, reanalyze, publish_manual, publish_blank, set_concentration
 from .exports import export, record
 
 bp = Blueprint('web', __name__)
@@ -23,19 +25,18 @@ def _int(value):
     if value in (None, ''):
         return None
     try:
-        return int(value)
+        n = int(value)
+        if not 0 < n <= (1 << 63) - 1:
+            raise ValueError
+        return n
     except (TypeError, ValueError):
         raise ValueError('잘못된 식별자') from None
 
 
 def _company_context(db, company_id):
     company = get_or_404(db, Company, company_id)
-    profiles = db.scalars(select(Profile).where(Profile.company_id == company_id).order_by(Profile.name)).all()
-    return dict(company=company, profiles=profiles, writable=can_write(db, company_id), selected_profile=session.get('profile_id'))
-
-
-def _selected_profile():
-    return _int(request.form.get('profile_id') if 'profile_id' in request.form else session.get('profile_id'))
+    companies = db.scalars(select(Company).order_by(Company.name)).all()
+    return dict(company=company, companies=companies, writable=can_write(db, company_id))
 
 
 def _check_write(company_id):
@@ -61,6 +62,9 @@ def _uploads(with_options=True):
                          alpha_mode=request.form.get(f'alpha_mode_{i}', 'latest'),
                          revision_id=request.form.get(f'revision_id_{i}') or None,
                          alpha=request.form.get(f'alpha_{i}') or None)
+            retry_id = _int(request.form.get(f'retry_item_id_{i}'))
+            if retry_id is not None:
+                entry['retry_item_id'] = retry_id
         entries.append(entry)
     return entries
 
@@ -83,28 +87,27 @@ def company_create():
     cid = create_company(request.form.get('name', ''), password)
     unlock(cid, password)
     session.pop('profile_id', None)
-    return redirect(url_for('web.company', company_id=cid))
+    return redirect(url_for('web.analysis', company_id=cid))
 
 
 @bp.get('/companies/<int:company_id>')
 def company(company_id):
     with db_session() as db:
-        ctx = _company_context(db, company_id)
-        batches = db.scalars(select(Batch).where(Batch.company_id == company_id).order_by(Batch.id.desc()).limit(50)).all()
-        return render_template('company.html', **ctx, batches=batches)
+        return render_template('company.html', **_company_context(db, company_id), active_tab='settings')
 
 
 @bp.post('/companies/<int:company_id>/unlock')
 def company_unlock(company_id):
     if not unlock(company_id, request.form.get('password', '')):
         flash('잠금 해제 실패 또는 시도 제한', 'error')
-    return redirect(url_for('web.company', company_id=company_id))
+        return redirect(url_for('web.company', company_id=company_id))
+    return redirect(url_for('web.analysis', company_id=company_id))
 
 
 @bp.post('/companies/<int:company_id>/lock')
 def company_lock(company_id):
     lock()
-    return redirect(url_for('web.company', company_id=company_id))
+    return redirect(url_for('web.analysis', company_id=company_id))
 
 
 @bp.post('/companies/<int:company_id>/password')
@@ -114,49 +117,86 @@ def company_password(company_id):
     return redirect(url_for('web.company', company_id=company_id))
 
 
-@bp.post('/companies/<int:company_id>/profiles')
-def profile_create(company_id):
-    pid = create_profile(company_id, request.form.get('name', ''))
-    session['profile_id'] = pid
-    return redirect(url_for('web.company', company_id=company_id))
+def _recent_batches(db, company_id):
+    return db.scalars(select(Batch).where(Batch.company_id == company_id).order_by(Batch.id.desc())).all()
 
 
-@bp.post('/companies/<int:company_id>/profiles/<int:profile_id>')
-def profile_rename(company_id, profile_id):
-    rename_profile(company_id, profile_id, request.form.get('name', ''))
-    return redirect(url_for('web.company', company_id=company_id))
+def _summary_columns():
+    r, s = AnalysisRun, SourceLog
+    return (r.id.label('run_id'), s.id.label('source_id'), s.serial.label('serial'), s.channel.label('channel'),
+            case((r.id.is_(None), s.concentration), else_=r.concentration).label('concentration'), r.alpha.label('alpha'), r.created_at.label('created_at'),
+            r.alpha_mode.label('alpha_mode'), r.revision_id.label('revision_id'),
+            r.result['index_original'].as_float().label('index_original'),
+            r.result['index_t50'].as_float().label('index_t50'), r.result['index_auc'].as_float().label('index_auc'),
+            r.result['warnings'].label('warnings'), func.coalesce(func.json_array_length(r.repairs), 0).label('repair_count'))
 
 
-@bp.post('/companies/<int:company_id>/select-profile')
-def profile_select(company_id):
-    with db_session() as db:
-        profile = get_or_404(db, Profile, _int(request.form.get('profile_id')))
-        if profile.company_id != company_id:
-            abort(400)
-        session['profile_id'] = profile.id
-    return redirect(url_for('web.company', company_id=company_id))
+def _serialize_rows(db, query):
+    rows = []
+    for result in db.execute(query).mappings():
+        row = dict(result)
+        row['warnings'] = row.get('warnings') or []
+        row['detail_url'] = url_for('web.run', run_id=row['run_id']) if row['run_id'] else None
+        row['raw_url'] = url_for('web.raw_download', source_id=row['source_id']) if row['source_id'] else None
+        rows.append(row)
+    return rows
+
+
+def _batch_rows(db, batch_id):
+    item, r, s = BatchItem, AnalysisRun, SourceLog
+    stmt = (select(item.id.label('item_id'), item.batch_id, item.filename, item.status, item.error, *_summary_columns())
+            .select_from(item).outerjoin(r, r.id == item.run_id).outerjoin(s, s.id == item.source_id)
+            .where(item.batch_id == batch_id).order_by(item.id))
+    return _serialize_rows(db, stmt)
+
+
+def _analysis_view(db, company_id, current_batch=None):
+    ctx = _company_context(db, company_id)
+    revisions = db.scalars(select(CalibrationRevision).where(CalibrationRevision.company_id == company_id).order_by(CalibrationRevision.id.desc())).all()
+    return render_template('analysis.html', **ctx, active_tab='analysis', batch=current_batch, batches=_recent_batches(db, company_id),
+                           revisions=revisions, dashboard_rows=_batch_rows(db, current_batch.id) if current_batch else [])
 
 
 @bp.route('/companies/<int:company_id>/analysis', methods=['GET', 'POST'])
 def analysis(company_id):
     if request.method == 'POST':
         _check_write(company_id)
-        bid = upload_analysis(company_id, _selected_profile(), _uploads())
+        bid = upload_analysis(company_id, None, _uploads())
         return redirect(url_for('web.batch', batch_id=bid))
     with db_session() as db:
-        ctx = _company_context(db, company_id)
-        revisions = db.scalars(select(CalibrationRevision).where(CalibrationRevision.company_id == company_id).order_by(CalibrationRevision.id.desc())).all()
-        return render_template('analysis.html', **ctx, revisions=revisions)
+        get_or_404(db, Company, company_id)
+        latest = db.scalar(select(Batch).where(Batch.company_id == company_id).order_by(Batch.id.desc()).limit(1))
+        return _analysis_view(db, company_id, latest)
+
+
+@bp.post('/companies/<int:company_id>/batches')
+def create_batch(company_id):
+    _check_write(company_id)
+    bid = create_analysis_batch(company_id)
+    return jsonify(batch_id=bid, url=url_for('web.batch', batch_id=bid)), 201
+
+
+@bp.route('/batches/<int:batch_id>/items', methods=['GET', 'POST'])
+def batch_items(batch_id):
+    with db_session() as db:
+        cid = get_or_404(db, Batch, batch_id).company_id
+    item_ids = []
+    if request.method == 'POST':
+        _check_write(cid)
+        try:
+            _, item_ids = upload_analysis(cid, None, _uploads(), batch_id=batch_id, return_items=True)
+        except ValueError as exc:
+            return jsonify(error=str(exc)), 400
+    with db_session() as db:
+        rows = _batch_rows(db, batch_id)
+    return jsonify(batch_id=batch_id, item_ids=item_ids, rows=rows)
 
 
 @bp.get('/batches/<int:batch_id>')
 def batch(batch_id):
     with db_session() as db:
         b = get_or_404(db, Batch, batch_id)
-        ctx = _company_context(db, b.company_id)
-        items = db.scalars(select(BatchItem).where(BatchItem.batch_id == batch_id).order_by(BatchItem.id)).all()
-        rows = [(item, db.get(AnalysisRun, item.run_id) if item.run_id else None) for item in items]
-        return render_template('batch.html', **ctx, batch=b, rows=rows)
+        return _analysis_view(db, b.company_id, b)
 
 
 @bp.get('/runs/<int:run_id>')
@@ -167,12 +207,12 @@ def run(run_id):
         ctx = _company_context(db, item.company_id)
         revisions = db.scalars(select(CalibrationRevision).where(CalibrationRevision.company_id == item.company_id, CalibrationRevision.serial == source.serial, CalibrationRevision.channel == source.channel).order_by(CalibrationRevision.id.desc())).all()
         history = db.scalars(select(AnalysisRun).where(AnalysisRun.source_id == source.id).order_by(AnalysisRun.id.desc())).all()
-        return render_template('run.html', **ctx, run=item, source=source, revisions=revisions, history=history)
+        return render_template('run.html', **ctx, active_tab='analysis', run=item, source=source, revisions=revisions, history=history)
 
 
 @bp.post('/runs/<int:run_id>/reanalyze')
 def run_reanalyze(run_id):
-    rid = reanalyze(run_id, _selected_profile(), alpha_mode=request.form.get('alpha_mode', 'latest'),
+    rid = reanalyze(run_id, None, alpha_mode=request.form.get('alpha_mode', 'latest'),
                     revision_id=_int(request.form.get('revision_id')), alpha=request.form.get('alpha') or None)
     return redirect(url_for('web.run', run_id=rid))
 
@@ -189,24 +229,47 @@ def calibrations(company_id):
     if request.method == 'POST':
         _check_write(company_id)
         if request.form.get('kind') == 'manual':
-            publish_manual(company_id, _selected_profile(), request.form.get('serial', ''), request.form.get('channel', ''), request.form.get('alpha'), request.form.get('reason', ''))
+            publish_manual(company_id, None, request.form.get('serial', ''), request.form.get('channel', ''), request.form.get('alpha'), request.form.get('reason', ''))
         else:
-            publish_blank(company_id, _selected_profile(), _uploads(False))
+            publish_blank(company_id, None, _uploads(False))
         return redirect(url_for('web.calibrations', company_id=company_id))
     with db_session() as db:
         ctx = _company_context(db, company_id)
         revisions = db.scalars(select(CalibrationRevision).where(CalibrationRevision.company_id == company_id).order_by(CalibrationRevision.id.desc())).all()
         rows = [(r, db.scalars(select(CalibrationMember).where(CalibrationMember.revision_id == r.id)).all()) for r in revisions]
-        return render_template('calibrations.html', **ctx, rows=rows)
+        return render_template('calibrations.html', **ctx, active_tab='settings', rows=rows)
 
 
 @bp.get('/companies/<int:company_id>/comparison')
 def comparison(company_id):
     with db_session() as db:
         ctx = _company_context(db, company_id)
-        runs = db.scalars(select(AnalysisRun).where(AnalysisRun.company_id == company_id).order_by(AnalysisRun.id.desc())).all()
-        rows = [(r, db.get(SourceLog, r.source_id)) for r in runs]
-        return render_template('comparison.html', **ctx, rows=rows)
+        r, s = AnalysisRun, SourceLog
+        batch_key = select(BatchItem.batch_id).where(BatchItem.source_id == s.id).limit(1).correlate(s).scalar_subquery()
+        filters = {k:request.args.get(k, '') for k in ('batch_id','serial','channel','period','version')}
+        filters['version'] = filters['version'] or 'latest'
+        if filters['version'] not in ('latest','all') or filters['period'] not in ('','all','7','30','90'):
+            abort(400)
+        stmt = select(batch_key.label('batch_id'), s.filename, r.status, r.error, *_summary_columns()).select_from(r).join(s, s.id == r.source_id).where(r.company_id == company_id)
+        if filters['version'] == 'latest':
+            latest = select(func.max(r.id)).where(r.company_id == company_id).group_by(r.source_id)
+            stmt = stmt.where(r.id.in_(latest), r.status == 'succeeded')
+        if filters['batch_id']:
+            stmt = stmt.where(batch_key == _int(filters['batch_id']))
+        if filters['serial']:
+            stmt = stmt.where(s.serial == filters['serial'])
+        if filters['channel']:
+            stmt = stmt.where(s.channel == filters['channel'])
+        if filters['period'] not in ('','all'):
+            since = datetime.now(timezone.utc) - timedelta(days=int(filters['period']))
+            stmt = stmt.where(r.created_at >= since.isoformat())
+        rows = _serialize_rows(db, stmt.order_by(r.id.desc()))
+        for row in rows:
+            row['item_id'] = None
+        serials = db.scalars(select(s.serial).where(s.company_id == company_id).distinct().order_by(s.serial)).all()
+        channels = db.scalars(select(s.channel).where(s.company_id == company_id).distinct().order_by(s.channel)).all()
+        return render_template('comparison.html', **ctx, active_tab='comparison', dashboard_rows=rows, filter_values=filters,
+                               batches=_recent_batches(db, company_id), serials=serials, channels=channels)
 
 
 @bp.get('/logs/<int:source_id>/download')
@@ -227,28 +290,52 @@ def _plotly():
     return get_plotlyjs()
 
 
-@bp.get('/exports')
-def export_results():
-    fmt = request.args.get('format', 'csv')
-    if fmt not in ('csv', 'xlsx'):
-        abort(400)
-    selectors = [(name, _int(request.args.get(name))) for name in ('batch_id', 'run_id', 'company_id') if request.args.get(name)]
+def _export_pairs(db, args):
+    selectors = [(name, _int(args.get(name))) for name in ('batch_id', 'run_id', 'company_id') if args.get(name)]
     if len(selectors) != 1:
         abort(400)
     key, ident = selectors[0]
+    if key == 'batch_id':
+        b = get_or_404(db, Batch, ident)
+        items = db.scalars(select(BatchItem).where(BatchItem.batch_id == ident).order_by(BatchItem.id)).all()
+        return b.company_id, [(db.get(AnalysisRun, i.run_id) if i.run_id else None, i) for i in items], f'{key}-{ident}'
+    if key == 'run_id':
+        run = get_or_404(db, AnalysisRun, ident)
+        return run.company_id, [(run, None)], f'{key}-{ident}'
+    return ident, [(r, None) for r in db.scalars(select(AnalysisRun).where(AnalysisRun.company_id == ident).order_by(AnalysisRun.id)).all()], f'{key}-{ident}'
+
+
+def _selected_export_pairs(db, args):
+    cid = _int(args.get('company_id'))
+    if cid is None:
+        abort(400)
+    get_or_404(db, Company, cid)
+    item_ids = list(dict.fromkeys(_int(i) for i in args.getlist('item_ids')))
+    run_ids = list(dict.fromkeys(_int(i) for i in args.getlist('run_ids')))
+    if not (item_ids or run_ids) or (item_ids and run_ids) or len(item_ids)+len(run_ids)>2000:
+        abort(400)
+    pairs = []
+    for ident in item_ids:
+        item = get_or_404(db, BatchItem, ident)
+        if get_or_404(db, Batch, item.batch_id).company_id != cid:
+            abort(400)
+        pairs.append((db.get(AnalysisRun, item.run_id) if item.run_id else None, item))
+    for ident in run_ids:
+        run = get_or_404(db, AnalysisRun, ident)
+        if run.company_id != cid:
+            abort(400)
+        pairs.append((run, None))
+    return cid, pairs, f'selected-{cid}'
+
+
+@bp.route('/exports', methods=['GET', 'POST'])
+def export_results():
+    args = request.form if request.method == 'POST' else request.args
+    fmt = args.get('format', 'csv')
+    if fmt not in ('csv', 'xlsx'):
+        abort(400)
     with db_session() as db:
-        items = []
-        if key == 'batch_id':
-            b = get_or_404(db, Batch, ident)
-            cid = b.company_id
-            items = db.scalars(select(BatchItem).where(BatchItem.batch_id == ident).order_by(BatchItem.id)).all()
-            pairs = [(db.get(AnalysisRun, i.run_id) if i.run_id else None, i) for i in items]
-        elif key == 'run_id':
-            run = get_or_404(db, AnalysisRun, ident)
-            cid, pairs = run.company_id, [(run, None)]
-        else:
-            cid = ident
-            pairs = [(r, None) for r in db.scalars(select(AnalysisRun).where(AnalysisRun.company_id == cid).order_by(AnalysisRun.id)).all()]
+        cid, pairs, label = _selected_export_pairs(db, args) if request.method == 'POST' else _export_pairs(db, args)
         company = get_or_404(db, Company, cid)
         rows = []
         for run, item in pairs:
@@ -256,4 +343,4 @@ def export_results():
             source = db.get(SourceLog, source_id) if source_id else None
             rows.append(record(run, source, company, item))
         payload, mime = export(rows, fmt)
-        return send_file(BytesIO(payload), mimetype=mime, as_attachment=True, download_name=f'indexcal-{key}-{ident}.{fmt}')
+        return send_file(BytesIO(payload), mimetype=mime, as_attachment=True, download_name=f'indexcal-{label}.{fmt}')
