@@ -855,7 +855,8 @@ summary {
   justify-content: space-between;
 }
 
-.results-table .result-batch-header th {
+.results-table .result-batch-header th,
+.scenario-result-table .comparison-batch-header th {
   padding: 8px 12px;
   border-top: 2px solid #bacbe0;
   border-bottom: 1px solid #dbe4ef;
@@ -1345,6 +1346,40 @@ summary {
 .scenario-alpha-cell {
   text-align: right;
   white-space: nowrap;
+}
+
+.scenario-result-table thead tr:first-child th[data-sort-field] {
+  text-align: left;
+}
+
+.scenario-result-table thead tr:first-child th[data-sort-field="concentration"] {
+  text-align: right;
+}
+
+.comparison-sort-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 5px;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.comparison-sort-button:hover,
+.comparison-sort-button:focus-visible {
+  color: var(--accent);
+  background: transparent;
+}
+
+.comparison-sort-arrow {
+  color: var(--accent);
+  font-size: 10px;
 }
 
 .scenario-condition-heading {

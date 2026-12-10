@@ -24,6 +24,7 @@
     generation: 0,
     controller: null,
     requestError: '',
+    resultSort: 'serial:asc',
   };
   let elements = {};
 
@@ -182,31 +183,39 @@
   }
 
   function renderResults() {
+    const dashboard = root.IndexCalDashboard;
+    dashboard.updateSortHeaders(elements.resultHead, state.resultSort);
     const fragment = document.createDocumentFragment();
     if (!state.response) {
       const row = document.createElement('tr');
       const cell = makeCell(state.busy ? '선택 결과의 실험 지수를 계산하고 있습니다.' : '계산된 실험 지수가 없습니다.');
-      cell.colSpan = 12;
+      cell.colSpan = 13;
       row.appendChild(cell);
       fragment.appendChild(row);
     } else {
-      for (const result of state.response.results) {
-        const row = document.createElement('tr');
-        row.appendChild(makeCell(Number.isInteger(result.run_id) ? `#${result.run_id}` : '사용 불가'));
-        row.appendChild(makeCell(displayText(result.filename, '이름 없음')));
-        const source = result.source_id === undefined || result.source_id === null ? '원본 —' : `원본 #${result.source_id}`;
-        const batch = result.batch_id === undefined || result.batch_id === null ? '배치 —' : `배치 #${result.batch_id}`;
-        row.appendChild(makeCell(`${source} · ${batch}`));
-        row.appendChild(makeCell(`${displayText(result.serial, '—')} · ${displayText(result.channel, '—')}`));
-        row.appendChild(metricCell(result.concentration, 6));
-        METHODS.forEach(method => row.appendChild(metricCell(result[method.key], 5)));
-        row.appendChild(metricCell(result.raw_delta_t50, 5));
-        const diagnostic = softKDiagnostic(result);
-        row.appendChild(makeCell(diagnostic || '—', diagnostic ? '' : 'scenario-unavailable'));
-        const primaryMissing = METHODS.some(method => !finite(result[method.key]));
-        const error = typeof result.error === 'string' && result.error.trim() ? result.error.trim() : '';
-        row.appendChild(makeCell(error || (primaryMissing ? '일부 지수 사용 불가' : '완료'), error || primaryMissing ? 'scenario-unavailable' : 'good'));
-        fragment.appendChild(row);
+      for (const [batchId, entries] of dashboard.groupResults(state.response.results, state.resultSort)) {
+        fragment.appendChild(dashboard.batchHeader(batchId, entries, 13, 'comparison-batch-header'));
+        for (const {row: result} of entries) {
+          const row = document.createElement('tr');
+          row.dataset.runId = String(result.run_id);
+          row.dataset.batchId = batchId ?? '';
+          row.appendChild(makeCell(Number.isInteger(result.run_id) ? `#${result.run_id}` : '사용 불가'));
+          row.appendChild(makeCell(displayText(result.filename, '이름 없음')));
+          const source = result.source_id === undefined || result.source_id === null ? '원본 —' : `원본 #${result.source_id}`;
+          const batch = result.batch_id === undefined || result.batch_id === null ? '배치 —' : `배치 #${result.batch_id}`;
+          row.appendChild(makeCell(`${source} · ${batch}`));
+          row.appendChild(makeCell(displayText(result.serial, '—')));
+          row.appendChild(makeCell(displayText(result.channel, '—')));
+          row.appendChild(metricCell(result.concentration, 6));
+          METHODS.forEach(method => row.appendChild(metricCell(result[method.key], 5)));
+          row.appendChild(metricCell(result.raw_delta_t50, 5));
+          const diagnostic = softKDiagnostic(result);
+          row.appendChild(makeCell(diagnostic || '—', diagnostic ? '' : 'scenario-unavailable'));
+          const primaryMissing = METHODS.some(method => !finite(result[method.key]));
+          const error = typeof result.error === 'string' && result.error.trim() ? result.error.trim() : '';
+          row.appendChild(makeCell(error || (primaryMissing ? '일부 지수 사용 불가' : '완료'), error || primaryMissing ? 'scenario-unavailable' : 'good'));
+          fragment.appendChild(row);
+        }
       }
     }
     elements.resultRows.replaceChildren(fragment);
@@ -511,6 +520,12 @@
 
   function bindEvents() {
     elements.form.addEventListener('submit', calculate);
+    elements.resultHead.addEventListener('click', event => {
+      const button = event.target.closest('button[data-comparison-sort]');
+      if (!button) return;
+      state.resultSort = root.IndexCalDashboard.toggleSort(state.resultSort, button.dataset.comparisonSort);
+      renderResults();
+    });
     elements.dashboard.addEventListener('indexcal:selection', onSelectionChanged);
     elements.gamma.addEventListener('input', () => invalidate('γ'));
     elements.softLambda.addEventListener('input', () => invalidate('λ'));
@@ -538,6 +553,7 @@
       selectionCount: document.getElementById('index-comparison-selection-count'),
       methodVersion: document.getElementById('index-comparison-method-version'),
       exportCsv: document.getElementById('index-comparison-export-csv'),
+      resultHead: document.getElementById('index-comparison-result-head'),
       resultRows: document.getElementById('index-comparison-result-rows'),
       commonCount: document.getElementById('index-comparison-common-count'),
       barChart: document.getElementById('index-comparison-bar-chart'),

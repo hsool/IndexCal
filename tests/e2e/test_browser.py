@@ -128,7 +128,8 @@ def test_browser_actual_samples(server):
         assert len(experimental['results']) == 4
         assert all(row['error'] is None for row in experimental['results'])
         assert any(row['index_k_adjusted'] != pytest.approx(row['index_original']) for row in experimental['results'])
-        expect(page.locator('#index-comparison-result-rows tr')).to_have_count(4)
+        expect(page.locator('#index-comparison-result-rows tr[data-run-id]')).to_have_count(4)
+        expect(page.locator('#index-comparison-result-rows .comparison-batch-header')).to_have_text('배치 #1 · 4개 결과')
         expect(page.locator('#index-comparison-bar-chart .plotly')).to_be_visible(timeout=15000)
         regression_cells = page.locator('#index-comparison-regression-rows td').all_inner_texts()
         assert len(regression_cells) == 5 and regression_cells[0] == '농도별 평균 회귀 R²'
@@ -268,6 +269,53 @@ def test_browser_upload_and_result_sorting(server):
         expect(results).to_have_count(5)
         sort.select_option('concentration:asc')
         expect(result_names).to_have_text(orders['concentration:asc'])
+        page.goto(server+'/companies/1/analysis')
+        expect(page.locator('#upload-form')).to_have_attribute('data-ready','true')
+        new_three = 'LOG_3_CH10_20261208_180000.csv'
+        new_ten = 'LOG_10_CH2_20261208_180000.csv'
+        page.locator('#log-files').set_input_files([file(new_ten), file(new_three)])
+        expect(names).to_have_text([new_three, new_ten])
+        concentration(page, 0, 5)
+        concentration(page, 1, 1)
+        page.locator('#analysis-submit').click()
+        expect(page.locator('#upload-status')).to_contain_text('성공 2개')
+        page.goto(server+'/companies/1/comparison')
+        expect(results).to_have_count(7)
+        page.locator('#open-scenarios').click()
+        page.locator('#open-experiment-parameters').click()
+        page.locator('#index-comparison-calculate').click()
+        expect(page.locator('#index-comparison-export-csv')).to_be_enabled()
+        selected = page.evaluate('IndexCalDashboard.selectedRows().map(r=>r.run_id)')
+        for prefix, device_col, channel_col, concentration_col in (
+            ('scenario', 2, 3, 4), ('index-comparison', 3, 4, 5),
+        ):
+            body = page.locator(f'#{prefix}-result-rows')
+            head = page.locator(f'#{prefix}-result-head')
+            rows = body.locator('tr[data-run-id]')
+            expect(body.locator('.comparison-batch-header')).to_have_text(['배치 #2 · 2개 결과','배치 #1 · 5개 결과'])
+            expect(rows).to_have_count(7)
+            before = rows.evaluate_all('rows=>Object.fromEntries(rows.map(row=>[row.dataset.runId,row.textContent]))')
+            checks = [
+                ('serial', device_col, ['3','10','1','2','2','2','20'], ['10','3','20','2','2','2','1']),
+                ('channel', channel_col, ['CH2','CH10','CH1','CH2','CH2','CH2','CH10'], ['CH10','CH2','CH10','CH2','CH2','CH2','CH1']),
+                ('concentration', concentration_col, ['1','5','0','2','3','9',None], ['5','1','9','3','2','0',None]),
+            ]
+            for field, col, ascending, descending in checks:
+                th = head.locator(f'th[data-sort-field={field}]')
+                button = th.locator('button')
+                if th.get_attribute('aria-sort') != 'ascending':
+                    button.click()
+                expect(th).to_have_attribute('aria-sort', 'ascending')
+                values = rows.locator(f'td:nth-child({col + 1})').all_inner_texts()
+                assert [None if value in ('미입력','사용 불가','—') else value for value in values] == ascending
+                button.click()
+                expect(th).to_have_attribute('aria-sort', 'descending')
+                values = rows.locator(f'td:nth-child({col + 1})').all_inner_texts()
+                assert [None if value in ('미입력','사용 불가','—') else value for value in values] == descending
+                assert rows.evaluate_all('rows=>rows.map(row=>row.dataset.batchId)') == ['2','2'] + ['1']*5
+            assert rows.evaluate_all('rows=>Object.fromEntries(rows.map(row=>[row.dataset.runId,row.textContent]))') == before
+        assert page.evaluate('IndexCalDashboard.selectedRows().map(r=>r.run_id)') == selected
+        expect(page.locator('#index-comparison-export-csv')).to_be_enabled()
         browser.close()
 
 
@@ -315,7 +363,7 @@ def test_browser_calibration_scenarios(server):
             result=page.request.post(server+'/companies/1/calibrations',form={'csrf_token':csrf,'kind':'manual','serial':serial,'channel':'CH1','alpha':alpha})
             assert result.ok
         page.locator('#open-scenarios').click()
-        expect(page.locator('#scenario-result-rows tr')).to_have_count(3)
+        expect(page.locator('#scenario-result-rows tr[data-run-id]')).to_have_count(3)
         expect(page.locator('#scenario-bar-chart .plotly')).to_be_visible()
         expect(page.locator('#scenario-line-chart .plotly')).to_be_visible()
         expect(page.locator('#scenario-condition-count')).to_have_text('2 / 5')
@@ -354,7 +402,7 @@ def test_browser_calibration_scenarios(server):
         expect(page.locator('#scenario-result-head')).to_contain_text('비교용 1.01')
         assert page.request.get(batch_url+'/items').json()['rows']==original
         page.locator('#result-rows [data-select]').first.uncheck()
-        expect(page.locator('#scenario-result-rows tr')).to_have_count(2)
+        expect(page.locator('#scenario-result-rows tr[data-run-id]')).to_have_count(2)
         with page.expect_download() as download:
             page.locator('#scenario-export-csv').click()
         with open(download.value.path(),encoding='utf-8-sig',newline='') as stream:
@@ -369,7 +417,7 @@ def test_browser_calibration_scenarios(server):
         expect(page.locator('#scenario-condition-count')).to_have_text('3 / 5')
         page.goto(server+'/companies/1/comparison')
         page.locator('#scenario-panel summary').click()
-        expect(page.locator('#scenario-result-rows tr')).to_have_count(3)
+        expect(page.locator('#scenario-result-rows tr[data-run-id]')).to_have_count(3)
         expect(page.locator('#scenario-saved option')).to_have_count(2)
         csrf=page.locator('#dashboard-csrf').input_value()
         reanalyzed=page.request.post(server+f"/runs/{original[0]['run_id']}/reanalyze",form={'csrf_token':csrf,'alpha_mode':'previous'})

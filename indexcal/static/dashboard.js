@@ -89,7 +89,8 @@
     if (state.initialized) renderAll(true);
   }
 
-  root.IndexCalDashboard = Object.freeze({replaceRows, rows: allRows, selectedRows, resultView: () => state.resultView});
+  root.IndexCalDashboard = Object.freeze({replaceRows, rows: allRows, selectedRows, resultView: () => state.resultView,
+    groupResults, batchHeader, updateSortHeaders, toggleSort});
 
   function formatNumber(value, digits) {
     if (!stats || !stats.finiteNumber(value)) return '—';
@@ -225,9 +226,9 @@
     return direction * order;
   }
 
-  function compareResults(a, b) {
-    if (state.resultSort === 'original') return a.index - b.index;
-    const [field, order] = state.resultSort.split(':');
+  function compareResults(a, b, sort) {
+    if (sort === 'original') return a.index - b.index;
+    const [field, order] = sort.split(':');
     return compareResultValues(a.row[field], b.row[field], field, order === 'desc' ? -1 : 1)
       || compareResultValues(a.row.serial, b.row.serial, 'serial')
       || compareResultValues(a.row.channel, b.row.channel, 'channel')
@@ -235,12 +236,9 @@
       || a.index - b.index;
   }
 
-  function renderResultRows() {
-    if (!elements.resultRows) return;
-    const fragment = document.createDocumentFragment();
-
+  function groupResults(rows, sort) {
     const batches = new Map();
-    state.rows.forEach((row, index) => {
+    rows.forEach((row, index) => {
       const batchId = row.batch_id ?? null;
       if (!batches.has(batchId)) batches.set(batchId, []);
       batches.get(batchId).push({row, index});
@@ -248,19 +246,58 @@
     // Keep reanalysis results with their original batch, even when their run
     // IDs are newer than the other batches displayed on this screen.
     const groups = [...batches.entries()].sort(([a], [b]) => (b ?? -1) - (a ?? -1));
-    for (const [, entries] of groups) entries.sort(compareResults);
+    for (const [, entries] of groups) entries.sort((a, b) => compareResults(a, b, sort));
+    return groups;
+  }
+
+  function batchHeader(batchId, entries, columns, className) {
+    const header = document.createElement('tr');
+    header.className = className;
+    const label = document.createElement('th');
+    label.colSpan = columns;
+    label.textContent = `${batchId === null ? '배치 정보 없음' : `배치 #${batchId}`} · ${entries.length}개 결과${entries.some(entry => entry.row.batch_visibility === 'hidden') ? ' · 숨김' : ''}`;
+    header.appendChild(label);
+    return header;
+  }
+
+  function toggleSort(sort, field) {
+    return `${field}:${sort === `${field}:asc` ? 'desc' : 'asc'}`;
+  }
+
+  function updateSortHeaders(head, sort) {
+    const [field, direction] = sort.split(':');
+    for (const th of head.querySelectorAll('th[data-sort-field]')) {
+      let button = th.querySelector('button[data-comparison-sort]');
+      if (!button) {
+        button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'comparison-sort-button';
+        button.dataset.comparisonSort = th.dataset.sortField;
+        button.textContent = th.textContent;
+        const arrow = document.createElement('span');
+        arrow.className = 'comparison-sort-arrow';
+        arrow.setAttribute('aria-hidden', 'true');
+        button.appendChild(arrow);
+        th.replaceChildren(button);
+      }
+      const active = th.dataset.sortField === field;
+      th.setAttribute('aria-sort', active ? (direction === 'asc' ? 'ascending' : 'descending') : 'none');
+      button.lastElementChild.textContent = active ? (direction === 'asc' ? '▲' : '▼') : '↕';
+      button.title = active && direction === 'asc' ? '내림차순 정렬' : '오름차순 정렬';
+    }
+  }
+
+  function renderResultRows() {
+    if (!elements.resultRows) return;
+    const fragment = document.createDocumentFragment();
+    const groups = groupResults(state.rows, state.resultSort);
+    const batches = new Map(groups);
     let previousBatch = undefined;
     for (const {row: storedRow, index} of groups.flatMap(([, entries]) => entries)) {
       const row = displayedRow(storedRow);
       const batchId = row.batch_id ?? null;
       if (batchId !== previousBatch) {
-        const header = document.createElement('tr');
-        header.className = 'result-batch-header';
-        const label = document.createElement('th');
-        label.colSpan = 11;
-        label.textContent = `${batchId === null ? '배치 정보 없음' : `배치 #${batchId}`} · ${batches.get(batchId).length}개 결과${row.batch_visibility === 'hidden' ? ' · 숨김' : ''}`;
-        header.appendChild(label);
-        fragment.appendChild(header);
+        fragment.appendChild(batchHeader(batchId, batches.get(batchId), 11, 'result-batch-header'));
         previousBatch = batchId;
       }
       const key = rowKey(row, index);

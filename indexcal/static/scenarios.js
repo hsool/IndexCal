@@ -31,6 +31,7 @@
     renderedChannelMode: '',
     writable: false,
     nextCondition: 1,
+    resultSort: 'serial:asc',
   };
   let elements = {};
 
@@ -400,8 +401,7 @@
     row.appendChild(cell);
   }
 
-  function renderResultTable(conditions) {
-    if (!elements.resultHead || !elements.resultRows) return;
+  function renderResultHead(conditions) {
     const first = document.createElement('tr');
     const file = makeHeader('파일');
     file.rowSpan = 2;
@@ -409,11 +409,17 @@
     const run = makeHeader('기준 분석');
     run.rowSpan = 2;
     first.appendChild(run);
-    const device = makeHeader('기기 / 채널');
+    const device = makeHeader('기기');
     device.rowSpan = 2;
+    device.dataset.sortField = 'serial';
     first.appendChild(device);
+    const channel = makeHeader('채널');
+    channel.rowSpan = 2;
+    channel.dataset.sortField = 'channel';
+    first.appendChild(channel);
     const concentration = makeHeader('농도', 'num');
     concentration.rowSpan = 2;
+    concentration.dataset.sortField = 'concentration';
     first.appendChild(concentration);
     const original = makeHeader('Norm. RSF', 'num');
     original.rowSpan = 2;
@@ -432,34 +438,47 @@
       second.appendChild(makeHeader('ΔAUC', 'num'));
     }
     elements.resultHead.replaceChildren(first, second);
+  }
 
+  function renderResultTable(conditions, rebuildHead = true) {
+    if (!elements.resultHead || !elements.resultRows) return;
+    const dashboard = root.IndexCalDashboard;
+    if (rebuildHead) renderResultHead(conditions);
+    dashboard.updateSortHeaders(elements.resultHead, state.resultSort);
+    const columns = 6 + conditions.length * 3;
     const maps = conditions.map(conditionMap);
     const duplicates = duplicateSources(state.selectedRows);
     const fragment = document.createDocumentFragment();
     if (!state.selectedRows.length) {
       const row = document.createElement('tr');
       const cell = makeCell('선택된 성공 결과가 없습니다.');
-      cell.colSpan = 5 + conditions.length * 3;
+      cell.colSpan = columns;
       row.appendChild(cell);
       fragment.appendChild(row);
     } else {
-      for (const base of state.selectedRows) {
-        const row = document.createElement('tr');
-        if (duplicates.has(sourceKey(base))) row.classList.add('scenario-duplicate-source');
-        row.appendChild(makeCell(base.filename ? String(base.filename) : '이름 없음'));
-        row.appendChild(makeCell(Number.isInteger(base.run_id) ? `#${base.run_id}` : '사용 불가'));
-        const serial = base.serial === undefined || base.serial === null || base.serial === '' ? '미입력' : String(base.serial);
-        const channel = base.channel === undefined || base.channel === null || base.channel === '' ? '미입력' : String(base.channel);
-        row.appendChild(makeCell(`${serial} / ${channel}`));
-        row.appendChild(makeCell(formatConcentration(base.concentration), 'num'));
-        appendValueCell(row, base.index_original, 4);
-        maps.forEach(map => {
-          const result = Number.isInteger(base.run_id) ? map.get(String(base.run_id)) : null;
-          appendAlphaCell(row, result);
-          appendValueCell(row, result && result.index_t50, 4);
-          appendValueCell(row, result && result.index_auc, 4);
-        });
-        fragment.appendChild(row);
+      for (const [batchId, entries] of dashboard.groupResults(state.selectedRows, state.resultSort)) {
+        fragment.appendChild(dashboard.batchHeader(batchId, entries, columns, 'comparison-batch-header'));
+        for (const {row: base} of entries) {
+          const row = document.createElement('tr');
+          row.dataset.runId = String(base.run_id);
+          row.dataset.batchId = batchId ?? '';
+          if (duplicates.has(sourceKey(base))) row.classList.add('scenario-duplicate-source');
+          row.appendChild(makeCell(base.filename ? String(base.filename) : '이름 없음'));
+          row.appendChild(makeCell(Number.isInteger(base.run_id) ? `#${base.run_id}` : '사용 불가'));
+          const serial = base.serial === undefined || base.serial === null || base.serial === '' ? '미입력' : String(base.serial);
+          const channel = base.channel === undefined || base.channel === null || base.channel === '' ? '미입력' : String(base.channel);
+          row.appendChild(makeCell(serial));
+          row.appendChild(makeCell(channel));
+          row.appendChild(makeCell(formatConcentration(base.concentration), 'num'));
+          appendValueCell(row, base.index_original, 4);
+          maps.forEach(map => {
+            const result = Number.isInteger(base.run_id) ? map.get(String(base.run_id)) : null;
+            appendAlphaCell(row, result);
+            appendValueCell(row, result && result.index_t50, 4);
+            appendValueCell(row, result && result.index_auc, 4);
+          });
+          fragment.appendChild(row);
+        }
       }
     }
     elements.resultRows.replaceChildren(fragment);
@@ -922,6 +941,12 @@
       elements.load.disabled = state.requestBusy || !elements.saved.value;
     });
     elements.load.addEventListener('click', loadSavedCondition);
+    elements.resultHead.addEventListener('click', event => {
+      const button = event.target.closest('button[data-comparison-sort]');
+      if (!button) return;
+      state.resultSort = root.IndexCalDashboard.toggleSort(state.resultSort, button.dataset.comparisonSort);
+      renderResultTable(activeConditions(), false);
+    });
     elements.metricPicker.addEventListener('click', event => {
       const button = event.target.closest('[data-scenario-metric]');
       if (!button || !elements.metricPicker.contains(button)) return;
