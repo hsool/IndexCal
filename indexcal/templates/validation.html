@@ -1,0 +1,193 @@
+{% extends 'base.html' %}
+{% block title %}Index 검증 · IndexCal{% endblock %}
+{% block content %}
+<div class="toolbar page-toolbar validation-toolbar">
+  <div>
+    <h1>{{ '회사 Index 검증' if company is defined and company else '공동 Index 검증' }}</h1>
+    <p class="muted">보관된 측정값에 사용자가 직접 입력한 수치 설정만 비교합니다. 추천이나 임상적 판정은 제공하지 않습니다.</p>
+  </div>
+  <span class="spacer"></span>
+  {% if company is not defined or not company %}
+    <a class="button secondary" href="{{ url_for('web.shared') }}">공동 자료 보관함</a>
+  {% endif %}
+</div>
+
+<input type="hidden" id="validation-csrf" value="{{ csrf_token() }}">
+<section id="validation-workspace"
+         data-company-id="{{ company.id if company is defined and company else '' }}"
+         data-data-url="{{ url_for('validation_web.data') }}"
+         data-preview-url="{{ url_for('validation_web.preview') }}"
+         data-records-url="{{ url_for('validation_web.save') }}"
+         data-record-url-template="{{ url_for('validation_web.record', record_id=0) }}"
+         data-export-url-template="{{ url_for('validation_web.export_record', record_id=0) }}"
+         data-settings-url="{{ url_for('validation_web.confirm') }}"
+         data-jobs-url="{{ url_for('validation_web.start_job') }}"
+         data-job-url-template="{{ url_for('validation_web.job', job_id=0) }}"
+         data-retry-url-template="{{ url_for('validation_web.retry', job_id=0) }}"
+         data-operator-unlock-url="{{ url_for('validation_web.operator_unlock') }}"
+         data-operator-lock-url="{{ url_for('validation_web.operator_lock') }}">
+  <section class="panel validation-scope-panel">
+    <div class="panel-head">
+      <h2>1. 검증 범위와 보관 측정값</h2>
+      <span class="chip" data-scope-label>{{ company.name if company is defined and company else '공동 범위' }}</span>
+      <span class="spacer"></span>
+      <span class="muted" role="status" aria-live="polite" data-workspace-status>자료를 불러오는 중입니다.</span>
+    </div>
+    <div class="panel-body validation-scope-controls">
+      <label for="validation-analyte">
+        분석 대상 · 카테고리
+        <select id="validation-analyte" data-analyte>
+          <option value="">분석 대상을 선택하세요</option>
+        </select>
+      </label>
+      <p class="muted" data-access-note></p>
+    </div>
+    <div class="table-wrap">
+      <table class="validation-member-table">
+        <thead>
+          <tr>
+            <th><span class="visually-hidden">선택</span></th>
+            <th>ID · 입력 판본 · 출처</th>
+            <th>회사 · 배치</th>
+            <th>파일</th>
+            <th>기기 · 채널</th>
+            <th>시료</th>
+            <th class="num">농도</th>
+          </tr>
+        </thead>
+        <tbody data-member-rows></tbody>
+      </table>
+    </div>
+    <div class="validation-empty" data-member-empty hidden>이 분석 대상에 사용할 수 있는 보관 측정값이 없습니다.</div>
+    <div class="panel-body validation-selection-note">
+      <strong data-selection-count>0개 선택</strong>
+      <span class="muted">한 원본 출처(source)에서는 실제 계산 판본 하나만 선택할 수 있습니다.</span>
+    </div>
+  </section>
+
+  {% if company is not defined or not company %}
+  <section class="panel validation-operator-panel">
+    <div class="panel-head">
+      <h2>공동 설정 운영자</h2>
+      <span class="chip" data-operator-state>상태 확인 중</span>
+    </div>
+    <div class="panel-body validation-operator-controls">
+      <label for="validation-operator-password">
+        운영자 비밀번호
+        <input id="validation-operator-password" type="password" autocomplete="current-password" data-operator-password>
+      </label>
+      <button type="button" data-operator-unlock>운영자 잠금 해제</button>
+      <button type="button" class="secondary" data-operator-lock>운영자 잠금</button>
+      <span class="muted" role="status" aria-live="polite" data-operator-status></span>
+    </div>
+    <p class="panel-body muted">공동 범위에서 비교 기록 저장은 쓰기 권한으로 가능하지만, 설정 확정과 재계산은 운영자만 수행할 수 있습니다.</p>
+  </section>
+  {% endif %}
+
+  <section class="panel validation-config-panel">
+    <div class="panel-head">
+      <h2>2. 수치 후보 입력과 미리보기</h2>
+      <span class="spacer"></span>
+      <span class="chip" data-preview-state>미리보기 없음</span>
+    </div>
+    <div class="panel-body validation-config-grid">
+      <label for="validation-metric">
+        계산 지표
+        <select id="validation-metric" data-metric>
+          <option value="">지표를 선택하세요</option>
+          <option value="index_original">NormRSF · 보존값</option>
+          <option value="index_k_adjusted">K-adjusted RSF · gamma</option>
+          <option value="index_soft_k">Soft-K RSF · soft lambda</option>
+          <option value="index_t50">T50 · alpha 모드</option>
+        </select>
+      </label>
+      <label for="validation-name">
+        비교 기록 이름
+        <input id="validation-name" type="text" maxlength="120" placeholder="예: TnI gamma 수치 비교" data-comparison-name>
+      </label>
+    </div>
+    <div class="panel-body validation-candidate-section">
+      <div class="validation-candidate-heading">
+        <div>
+          <strong>사용자 입력 후보</strong>
+          <p class="muted" data-candidate-help>지표를 선택한 뒤 비교할 수치를 직접 추가하세요.</p>
+        </div>
+        <button type="button" class="secondary" data-add-candidate disabled>수치 후보 추가</button>
+      </div>
+      <div class="validation-candidates" data-candidates></div>
+    </div>
+    <div class="panel-body validation-primary-actions">
+      <button type="button" data-preview>미리보기 계산</button>
+      <button type="button" class="secondary" data-save disabled>표시된 미리보기 저장</button>
+      <span class="muted" role="status" aria-live="polite" data-action-status></span>
+    </div>
+    <p class="panel-body muted validation-separation-note">
+      저장은 현재 화면의 고정된 결과와 미리보기 토큰을 보관할 뿐 설정을 바꾸지 않습니다.
+      설정 확정과 보관 결과 재계산은 아래에서 각각 별도로 실행합니다.
+    </p>
+  </section>
+
+  <section class="panel validation-preview-panel" data-preview-panel hidden>
+    <div class="panel-head">
+      <h2 data-preview-title>비교 결과</h2>
+      <span class="chip" data-preview-origin></span>
+      <span class="spacer"></span>
+      <span class="muted" data-preview-created></span>
+    </div>
+    <div class="panel-body validation-preview-meta">
+      <dl><dt>지표</dt><dd data-preview-metric>—</dd></dl>
+      <dl><dt>농도 범위</dt><dd data-preview-range>—</dd></dl>
+      <dl><dt>전체 공통 유효 측정값</dt><dd data-preview-common>—</dd></dl>
+      <dl><dt>범위 해당 측정값</dt><dd data-preview-range-members>—</dd></dl>
+      <dl><dt>표시 통계 공통 유효 측정값</dt><dd data-preview-scoped-common>—</dd></dl>
+      <dl><dt>기준 설정</dt><dd data-preview-baseline>—</dd></dl>
+      <dl><dt>후보 수</dt><dd data-preview-candidate-count>—</dd></dl>
+    </div>
+    <div class="table-wrap">
+      <table class="validation-result-table">
+        <thead data-result-head></thead>
+        <tbody data-result-rows></tbody>
+      </table>
+    </div>
+    <div class="panel-body validation-statistics">
+      <h3>기록된 표시 범위 공통 유효 측정값의 기존 기초 통계</h3>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>설정</th><th class="num">n</th><th class="num">평균</th><th class="num">표본 SD</th><th class="num">CV (%)</th></tr></thead>
+          <tbody data-statistic-rows></tbody>
+        </table>
+      </div>
+      <div class="validation-plot" data-preview-plot aria-label="측정값별 기준과 후보 계산값 그래프"></div>
+      <p class="muted">그래프와 통계는 저장된 농도 범위가 있으면 range_common_ids, 없으면 common_ids만 사용하며, 추천이나 우월성 판정이 아닙니다.</p>
+    </div>
+    <div class="panel-body validation-record-actions" data-record-actions></div>
+    <div class="panel-body validation-confirmations" data-confirmations></div>
+  </section>
+
+  <div class="validation-history-grid">
+    <section class="panel validation-history-panel">
+      <div class="panel-head"><h2>저장된 비교 스냅샷</h2><span class="chip" data-comparison-count>0건</span></div>
+      <div class="panel-body validation-history-list" data-comparison-list></div>
+    </section>
+    <section class="panel validation-settings-panel">
+      <div class="panel-head"><h2>설정 판본 이력</h2><span class="chip" data-setting-count>0건</span></div>
+      <div class="panel-body validation-history-list" data-setting-list></div>
+    </section>
+  </div>
+
+  <section class="panel validation-jobs-panel">
+    <div class="panel-head"><h2>재계산 작업</h2><span class="chip" data-job-count>0건</span></div>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>작업</th><th>설정</th><th>상태</th><th>항목</th><th>생성 시각</th><th><span class="visually-hidden">작업</span></th></tr></thead>
+        <tbody data-job-rows></tbody>
+      </table>
+    </div>
+    <div class="validation-empty" data-job-empty hidden>이 분석 대상의 재계산 작업이 없습니다.</div>
+  </section>
+</section>
+
+<script src="{{ url_for('web.plotly_js') }}" defer></script>
+<script src="{{ url_for('static', filename='statistics.js') }}" defer></script>
+<script src="{{ url_for('static', filename='validation.js') }}" defer></script>
+{% endblock %}

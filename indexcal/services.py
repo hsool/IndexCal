@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import hashlib
 import math
 import re
@@ -28,14 +29,21 @@ from .models import (
     AnalysisRun,
     Batch,
     BatchItem,
+    BatchSettingPin,
     CalibrationMember,
     CalibrationRevision,
     Company,
+    DerivedResult,
     ExperimentalIndex,
+    NotebookRevision,
     Profile,
+    SettingRevision,
+    SharedCopy,
+    SharedEvent,
     SourceLog,
     utc_now,
 )
+from .notebook import append_batch_notebook
 
 PRODUCER_VERSION = "0.1.1"
 _INTERRUPTED_ERROR = "processing was interrupted by an application restart"
@@ -75,6 +83,23 @@ class _AnalysisWork:
     log: ParsedLog
     alpha: float
     calibrated: bool | None
+    settings: tuple[_SettingSnapshot, ...]
+    member: dict[str, object]
+
+
+@dataclass(frozen=True, slots=True)
+class _SettingSnapshot:
+    id: int
+    metric: str
+    value: object
+
+
+@dataclass(frozen=True, slots=True)
+class _DerivedSnapshot:
+    setting_id: int
+    value: float | None
+    error: str | None
+    details: dict[str, object]
 
 
 def _positive_id(value: object, name: str) -> int:
@@ -403,12 +428,255 @@ def get_default_experimental(
     return db.get(ExperimentalIndex, (run_id, METHOD_VERSION))
 
 
+def shared_copies_for_ids(
+    db: Session, analyte: str, ids: list[int]
+) -> list[SharedCopy]:
+    """Return visible shared copies in caller order, rejecting partial scopes."""
+    if (
+        not isinstance(analyte, str)
+        or not analyte
+        or len(analyte) > 120
+        or analyte != analyte.strip()
+    ):
+        raise ValueError("analyte is invalid")
+    if not isinstance(ids, list) or not ids:
+        raise ValueError("shared copy IDs must be a non-empty list")
+    copy_ids = [_positive_id(value, "copy_id") for value in ids]
+    if len(set(copy_ids)) != len(copy_ids):
+        raise ValueError("shared copy IDs must be unique")
+
+    from .shared_records import shared_visible_predicate
+
+    copies = db.scalars(
+        select(SharedCopy).where(
+            SharedCopy.id.in_(copy_ids),
+            SharedCopy.analyte == analyte,
+            shared_visible_predicate(),
+        )
+    ).all()
+    by_id = {shared_copy.id: shared_copy for shared_copy in copies}
+    if len(by_id) != len(copy_ids):
+        raise ValueError("shared copies are unavailable")
+    return [by_id[copy_id] for copy_id in copy_ids]
+
+
+def _current_setting_snapshots(
+    db: Session, company_id: int, analyte: str
+) -> tuple[_SettingSnapshot, ...]:
+    from .validation import current_settings
+
+    settings = current_settings(db, company_id, analyte)
+    return tuple(
+        _SettingSnapshot(
+            id=setting.id,
+            metric=setting.metric,
+            value=copy.deepcopy(setting.value),
+        )
+        for setting in sorted(settings.values(), key=lambda item: item.metric)
+    )
+
+
+def _pinned_setting_snapshots(
+    db: Session, pin: BatchSettingPin
+) -> tuple[_SettingSnapshot, ...]:
+    setting_ids = pin.setting_ids
+    if (
+        not isinstance(setting_ids, list)
+        or any(
+            isinstance(setting_id, bool)
+            or not isinstance(setting_id, int)
+            or setting_id <= 0
+            for setting_id in setting_ids
+        )
+        or len(set(setting_ids)) != len(setting_ids)
+    ):
+        raise RuntimeError("batch setting pin is invalid")
+    if not setting_ids:
+        return ()
+    settings = db.scalars(
+        select(SettingRevision).where(SettingRevision.id.in_(setting_ids))
+    ).all()
+    by_id = {setting.id: setting for setting in settings}
+    if len(by_id) != len(setting_ids):
+        raise RuntimeError("batch setting pin references a missing setting")
+    return tuple(
+        _SettingSnapshot(
+            id=by_id[setting_id].id,
+            metric=by_id[setting_id].metric,
+            value=copy.deepcopy(by_id[setting_id].value),
+        )
+        for setting_id in setting_ids
+    )
+
+
+def _pin_batch_settings(
+    db: Session, batch: Batch, analyte: str | None
+) -> tuple[BatchSettingPin, tuple[_SettingSnapshot, ...]]:
+    pin = db.get(BatchSettingPin, batch.id)
+    if pin is not None:
+        return pin, _pinned_setting_snapshots(db, pin)
+
+    snapshots = (
+        _current_setting_snapshots(db, batch.company_id, analyte)
+        if analyte is not None
+        else ()
+    )
+    pin = BatchSettingPin(
+        batch_id=batch.id,
+        analyte=analyte,
+        setting_ids=[setting.id for setting in snapshots],
+    )
+    db.add(pin)
+    db.flush()
+    return pin, snapshots
+
+
+def _notebook_snapshot(db: Session, batch_id: int | None) -> dict[str, object]:
+    if batch_id is None:
+        return {"id": None, "analyte": None, "profile_id": None, "record": {}}
+    revision = db.scalar(
+        select(NotebookRevision)
+        .where(NotebookRevision.batch_id == batch_id)
+        .order_by(NotebookRevision.id.desc())
+        .limit(1)
+    )
+    if revision is None:
+        return {"id": None, "analyte": None, "profile_id": None, "record": {}}
+    return {
+        "id": revision.id,
+        "analyte": revision.analyte,
+        "profile_id": revision.profile_id,
+        "record": copy.deepcopy(revision.record),
+    }
+
+
+def _analysis_member(
+    run: AnalysisRun,
+    source: SourceLog,
+    *,
+    batch_id: int | None,
+    analyte: str | None,
+    notebook: dict[str, object],
+) -> dict[str, object]:
+    return {
+        "id": run.id,
+        "company_id": run.company_id,
+        "batch_id": batch_id,
+        "source_id": source.id,
+        "run_id": run.id,
+        "copy_id": None,
+        "analyte": analyte,
+        "filename": source.filename,
+        "serial": source.serial,
+        "channel": source.channel,
+        "concentration": run.concentration,
+        "unit": "pg/mL",
+        "sha256": source.sha256,
+        "version": run.version,
+        "alpha": run.alpha,
+        "alpha_mode": run.alpha_mode,
+        "revision_id": run.revision_id,
+        "registered_at": run.created_at,
+        "notebook": copy.deepcopy(notebook),
+        "result": None,
+        "experimental": None,
+    }
+
+
+def _derived_details(
+    work: _AnalysisWork,
+    setting: _SettingSnapshot,
+    *,
+    value: float | None,
+    details: dict[str, object],
+) -> dict[str, object]:
+    member = work.member
+    return {
+        **copy.deepcopy(details),
+        "producer_version": member["version"],
+        "actual_value": value,
+        "setting_id": setting.id,
+        "setting_metric": setting.metric,
+        "setting_value": copy.deepcopy(setting.value),
+        "provenance": {
+            "company_id": member["company_id"],
+            "batch_id": member["batch_id"],
+            "source_id": member["source_id"],
+            "run_id": work.run_id,
+            "analyte": member["analyte"],
+            "notebook_revision_id": member["notebook"]["id"],
+            "notebook_analyte": member["notebook"]["analyte"],
+            "filename": member["filename"],
+            "sha256": member["sha256"],
+            "analysis_version": member["version"],
+            "alpha": member["alpha"],
+            "alpha_mode": member["alpha_mode"],
+            "revision_id": member["revision_id"],
+        },
+    }
+
+
+def _evaluate_pinned_settings(
+    work: _AnalysisWork,
+    result: dict[str, object],
+    experimental: dict[str, object],
+) -> tuple[_DerivedSnapshot, ...]:
+    from .validation import evaluate_member
+
+    member = {
+        **work.member,
+        "result": result,
+        "experimental": {
+            "run_id": work.run_id,
+            "method_version": METHOD_VERSION,
+            **experimental,
+        },
+    }
+    derived: list[_DerivedSnapshot] = []
+    for setting in work.settings:
+        try:
+            evaluated = evaluate_member(member, setting.metric, setting.value)
+            value = evaluated["value"]
+            error = evaluated["error"]
+            details = evaluated["details"]
+            if value is not None and (
+                isinstance(value, bool) or not isinstance(value, (int, float))
+            ):
+                raise ValueError("derived setting returned an invalid value")
+            if error is not None and not isinstance(error, str):
+                raise ValueError("derived setting returned an invalid error")
+            if not isinstance(details, dict):
+                raise ValueError("derived setting returned invalid details")
+            if error is not None:
+                value = None
+        except Exception as exc:
+            value = None
+            detail = str(exc).strip() or type(exc).__name__
+            error = f"Derived setting: {detail}"[:500]
+            details = {}
+        derived.append(
+            _DerivedSnapshot(
+                setting_id=setting.id,
+                value=float(value) if value is not None else None,
+                error=error,
+                details=_derived_details(
+                    work,
+                    setting,
+                    value=float(value) if value is not None else None,
+                    details=details,
+                ),
+            )
+        )
+    return tuple(derived)
+
+
 def _complete_analysis(
     work: _AnalysisWork,
     *,
     result: dict[str, object] | None,
     error: str | None,
     experimental: dict[str, object] | None,
+    derived: tuple[_DerivedSnapshot, ...],
 ) -> None:
     with write_session() as db:
         run = db.get(AnalysisRun, work.run_id)
@@ -430,6 +698,17 @@ def _complete_analysis(
                     **experimental,
                 )
             )
+            for calculated in derived:
+                db.add(
+                    DerivedResult(
+                        setting_id=calculated.setting_id,
+                        run_id=run.id,
+                        copy_id=None,
+                        value=calculated.value,
+                        error=calculated.error,
+                        details=calculated.details,
+                    )
+                )
 
         if work.item_id is not None:
             item = db.get(BatchItem, work.item_id)
@@ -471,14 +750,17 @@ def _execute_analysis(work: _AnalysisWork) -> None:
                 result=None,
                 error=_safe_error(exc),
                 experimental=None,
+                derived=(),
             )
         else:
             experimental = _default_experimental_candidate(result)
+            derived = _evaluate_pinned_settings(work, result, experimental)
             _complete_analysis(
                 work,
                 result=result,
                 error=None,
                 experimental=experimental,
+                derived=derived,
             )
     except Forbidden:
         _interrupt_analysis(work.run_id, work.item_id)
@@ -521,7 +803,11 @@ def _batch_has_active_work(db: Session, batch_id: int) -> bool:
     return active_run_id is not None
 
 
-def create_analysis_batch(company_id: int, memo: str = "") -> int:
+def create_analysis_batch(
+    company_id: int,
+    memo: str = "",
+    notebook: object | None = None,
+) -> int:
     """Create an empty analysis batch for bounded chunked uploads."""
     company_id = _positive_id(company_id, "company_id")
     with write_session() as db:
@@ -529,6 +815,11 @@ def create_analysis_batch(company_id: int, memo: str = "") -> int:
         batch = Batch(company_id=company_id, memo=_batch_memo(memo))
         db.add(batch)
         db.flush()
+        analyte = None
+        if notebook is not None:
+            revision = append_batch_notebook(db, batch, notebook)
+            analyte = revision.analyte
+        _pin_batch_settings(db, batch, analyte)
         return batch.id
 
 
@@ -561,6 +852,24 @@ def set_batch_visibility(batch_id: int, visibility: str) -> None:
             raise ValueError(
                 "batch visibility cannot change while work is pending or running"
             )
+        if visibility in {"hidden", "deleted"}:
+            company = db.get(Company, batch.company_id)
+            copies = db.scalars(
+                select(SharedCopy).where(
+                    SharedCopy.batch_id == batch.id,
+                    SharedCopy.active.is_(True),
+                )
+            ).all()
+            for shared_copy in copies:
+                shared_copy.active = False
+                db.add(
+                    SharedEvent(
+                        copy_id=shared_copy.id,
+                        action="deactivated",
+                        actor=company.name if company is not None else f"company:{batch.company_id}",
+                        reason=f"batch visibility changed to {visibility}",
+                    )
+                )
         batch.visibility = visibility
 
 
@@ -630,6 +939,9 @@ def upload_analysis(
                 raise ValueError("batch does not belong to the company")
             if batch.visibility == "deleted":
                 raise ValueError("batch not found")
+
+        notebook_snapshot = _notebook_snapshot(db, batch.id)
+        setting_pin, pinned_settings = _pin_batch_settings(db, batch, notebook_snapshot["analyte"])
 
         retry_items: dict[int, BatchItem] = {}
         for entry in prepared:
@@ -753,6 +1065,14 @@ def upload_analysis(
                         log=entry.parsed,
                         alpha=effective_alpha,
                         calibrated=calibrated,
+                        settings=pinned_settings,
+                        member=_analysis_member(
+                            run,
+                            source,
+                            batch_id=batch.id,
+                            analyte=setting_pin.analyte,
+                            notebook=notebook_snapshot,
+                        ),
                     )
                 )
 
@@ -804,6 +1124,13 @@ def reanalyze(
                 or batch.visibility == "deleted"
             ):
                 raise ValueError("analysis source is unavailable")
+        notebook_snapshot = _notebook_snapshot(db, source.batch_id)
+        analyte = notebook_snapshot["analyte"]
+        pinned_settings = (
+            _current_setting_snapshots(db, parent.company_id, analyte)
+            if analyte is not None
+            else ()
+        )
         profile_name = _validate_company_profile(
             db, parent.company_id, profile_id
         )
@@ -838,6 +1165,13 @@ def reanalyze(
         child_id = child.id
         filename = source.filename
         raw = source.raw_bytes
+        member_snapshot = _analysis_member(
+            child,
+            source,
+            batch_id=source.batch_id,
+            analyte=analyte,
+            notebook=notebook_snapshot,
+        )
 
     try:
         parsed = parse_log(
@@ -876,6 +1210,8 @@ def reanalyze(
             log=parsed,
             alpha=effective_alpha,
             calibrated=calibrated,
+            settings=pinned_settings,
+            member=member_snapshot,
         )
     )
     return child_id

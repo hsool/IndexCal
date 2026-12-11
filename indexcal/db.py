@@ -19,9 +19,40 @@ from sqlalchemy import (
 from sqlalchemy.engine import Engine, URL
 from sqlalchemy.orm import Session
 
-from .models import Base, ExperimentalIndex, Scenario, utc_now
+from .models import (
+    Base,
+    BatchReview,
+    BatchSettingPin,
+    ComparisonRecord,
+    DerivedResult,
+    ExperimentalIndex,
+    NotebookProfile,
+    NotebookRevision,
+    OperatorCredential,
+    RecalculationJob,
+    Scenario,
+    SettingRevision,
+    SharedCopy,
+    SharedEvent,
+    utc_now,
+)
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 7
+
+_SCHEMA_V6_MODELS = (
+    NotebookProfile,
+    NotebookRevision,
+    BatchReview,
+    SharedCopy,
+    SharedEvent,
+    SettingRevision,
+    ComparisonRecord,
+    DerivedResult,
+    RecalculationJob,
+    OperatorCredential,
+)
+
+_SCHEMA_V7_MODELS = (BatchSettingPin,)
 
 schema_version = Table(
     "indexcal_schema_version",
@@ -89,6 +120,8 @@ def init_db(app: Flask) -> Engine:
                     migratable_tables = {
                         ExperimentalIndex.__tablename__,
                         Scenario.__tablename__,
+                        *(model.__tablename__ for model in _SCHEMA_V6_MODELS),
+                        *(model.__tablename__ for model in _SCHEMA_V7_MODELS),
                     }
                     unexpected_missing = missing - migratable_tables
                     if unexpected_missing:
@@ -116,6 +149,28 @@ def init_db(app: Flask) -> Engine:
                         raise RuntimeError(
                             "IndexCal database schema is incomplete; missing: "
                             f"{ExperimentalIndex.__tablename__}"
+                        )
+                    missing_v6_tables = {
+                        model.__tablename__
+                        for model in _SCHEMA_V6_MODELS
+                        if model.__tablename__ in missing
+                    }
+                    if missing_v6_tables and version not in (1, 2, 3, 4, 5):
+                        missing_names = ", ".join(sorted(missing_v6_tables))
+                        raise RuntimeError(
+                            "IndexCal database schema is incomplete; missing: "
+                            f"{missing_names}"
+                        )
+                    missing_v7_tables = {
+                        model.__tablename__
+                        for model in _SCHEMA_V7_MODELS
+                        if model.__tablename__ in missing
+                    }
+                    if missing_v7_tables and version not in (1, 2, 3, 4, 5, 6):
+                        missing_names = ", ".join(sorted(missing_v7_tables))
+                        raise RuntimeError(
+                            "IndexCal database schema is incomplete; missing: "
+                            f"{missing_names}"
                         )
                     if version == 1:
                         connection.exec_driver_sql("ALTER TABLE batches ADD COLUMN memo TEXT NOT NULL DEFAULT ''")
@@ -182,6 +237,26 @@ def init_db(app: Flask) -> Engine:
                             .values(version=5, applied_at=utc_now())
                         )
                         version = 5
+                    if version == 5:
+                        for model in _SCHEMA_V6_MODELS:
+                            if model.__tablename__ in missing:
+                                model.__table__.create(connection)
+                        connection.execute(
+                            schema_version.update()
+                            .where(schema_version.c.singleton == 1)
+                            .values(version=6, applied_at=utc_now())
+                        )
+                        version = 6
+                    if version == 6:
+                        for model in _SCHEMA_V7_MODELS:
+                            if model.__tablename__ in missing:
+                                model.__table__.create(connection)
+                        connection.execute(
+                            schema_version.update()
+                            .where(schema_version.c.singleton == 1)
+                            .values(version=7, applied_at=utc_now())
+                        )
+                        version = 7
                     if version != SCHEMA_VERSION:
                         raise RuntimeError(
                             "Unsupported IndexCal database schema version "

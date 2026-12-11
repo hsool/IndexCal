@@ -29,6 +29,12 @@
   const itemUrl = bid => form.dataset.itemsUrlTemplate.replace(/\/0\//, `/${bid}/`);
   input.required = false;
   const setStatus = text => { status.textContent = text; };
+  const reviewChange = (batchId, pending) => {
+    const id = Number(batchId);
+    if (Number.isSafeInteger(id) && id > 0) {
+      document.dispatchEvent(new CustomEvent('indexcal:review-change', {detail: {batchId: id, pending}}));
+    }
+  };
   const canEdit = item => !busy && ['pending','failed','interrupted'].includes(item.state);
   const control = (row, key) => row.querySelector(`[data-option="${key}"]`);
   const filenameOrder = new Intl.Collator('en', {numeric: true});
@@ -162,6 +168,7 @@
   }
   function updateBatch(bid,url,memo,displayTime){
     activeBatchId=displayedBatchId=bid;
+    window.IndexCalNotebook?.lockUpload();
     if(url)history.replaceState(null,'',url);
     const label=document.querySelector('#batch-label');if(label)label.textContent=`배치 #${bid}`;
     const historySelect=document.querySelector('#batch-history');if(historySelect&&url){let option=[...historySelect.options].find(o=>o.value===String(bid));if(!option){option=document.createElement('option');option.value=String(bid);option.dataset.url=url;option.textContent=`배치 #${bid} · ${displayTime}`;historySelect.prepend(option);}historySelect.value=String(bid);}
@@ -173,15 +180,24 @@
     memoStatus.textContent='';
     document.querySelector('#batch-memo-panel').hidden=false;
     document.querySelectorAll('[data-batch-export]').forEach(link=>{const href=new URL(link.getAttribute('href'),location.href);href.searchParams.delete('company_id');href.searchParams.set('batch_id',bid);href.searchParams.set('view',window.IndexCalDashboard.resultView());link.href=href.toString();link.hidden=false;});
+    window.IndexCalNotebook?.reloadBatch(bid);
   }
   async function run(items) {
     if(busy||savingMemo||uncertain||!items.length||!valid(items))return;
+    let reviewBatchId = null;
     busy=true;refresh();
     try{
       if(activeBatchId===null){
         const body=new FormData();body.set('csrf_token',csrf);body.set('memo',newMemo.value);
-        const created=await jsonRequest(form.dataset.createUrl,body);updateBatch(created.batch_id,created.url,created.memo,created.display_time);window.IndexCalDashboard.replaceRows([]);
+        const notebook=await window.IndexCalNotebook?.serializeUpload();
+        if(notebook)body.set('notebook',JSON.stringify(notebook));
+        window.IndexCalNotebook?.setCreatingBatch(true);
+        try {
+          const created=await jsonRequest(form.dataset.createUrl,body);updateBatch(created.batch_id,created.url,created.memo,created.display_time);window.IndexCalDashboard.replaceRows([]);
+        } finally { window.IndexCalNotebook?.setCreatingBatch(false); }
       }
+      reviewBatchId = Number(activeBatchId);
+      reviewChange(reviewBatchId, true);
       const parts=chunks(items);
       for(const [index,chunk] of parts.entries()){
         const payload=new FormData();payload.set('csrf_token',csrf);
@@ -209,13 +225,16 @@
     }catch(error){
       setStatus(`${error.message} · ${uncertain?'중복 저장을 막기 위해 자동 재전송하지 않습니다. 페이지를 다시 열어 저장 상태를 확인하세요.':'새 작업 상태를 확인하세요.'}`);
       if(uncertain&&activeBatchId){try{const response=await fetch(itemUrl(activeBatchId));if(response.ok)window.IndexCalDashboard.replaceRows((await response.json()).rows);}catch{}}
-    }finally{busy=false;refresh();}
+    }finally{
+      if(reviewBatchId)reviewChange(reviewBatchId, false);
+      busy=false;refresh();
+    }
   }
   form.addEventListener('submit',event=>{event.preventDefault();run(queue.filter(i=>i.state==='pending'));});
   retry.addEventListener('click',async()=>{
     if(busy||uncertain)return;
     if(queue.length===0&&displayedBatchId){
-      activeBatchId=displayedBatchId;busy=true;refresh();
+      activeBatchId=displayedBatchId;window.IndexCalNotebook?.lockUpload();busy=true;refresh();
       try{for(const old of window.IndexCalDashboard.rows().filter(r=>['failed','interrupted'].includes(r.status))){let file=null;if(old.raw_url){try{const response=await fetch(old.raw_url);if(response.ok)file=new File([await response.blob()],old.filename,{type:'text/csv'});}catch{}}addItem(file,old);}}
       finally{busy=false;refresh();}
       setStatus('저장된 실패 항목을 복구했습니다. 필요한 경우 파일 교체 또는 옵션 수정 후 재시도하세요.');return;
@@ -236,7 +255,7 @@
     if(busy||savingMemo||!displayedBatchId){event.preventDefault();return;}
     if(event.submitter?.value==='deleted'&&!window.confirm('이 배치를 작업 이력에서 삭제할까요? 모든 조회 및 내보내기에서 제거되며 웹에서는 되돌릴 수 없습니다. 원본은 관리자 백업용으로 보존됩니다.'))event.preventDefault();
   });
-  reset?.addEventListener('click',()=>{if(busy)return;queue.length=0;table.replaceChildren();activeBatchId=null;newMemo.value='';uncertain=false;setStatus('새 분석 작업 · LOG 파일을 추가하세요.');refresh();});
+  reset?.addEventListener('click',()=>{if(busy)return;document.querySelector('#upload-panel').open=true;queue.length=0;table.replaceChildren();activeBatchId=null;newMemo.value='';window.IndexCalNotebook?.resetUpload();uncertain=false;setStatus('새 분석 작업 · LOG 파일을 추가하세요.');refresh();});
   refresh();
   document.addEventListener('indexcal:selection',refresh);
   window.addEventListener('indexcal:selection',refresh);

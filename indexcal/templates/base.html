@@ -5,24 +5,33 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{% block title %}IndexCal{% endblock %}</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}">
+  <link rel="stylesheet" href="{{ url_for('static', filename='validation.css') }}">
 </head>
 <body>
   <header class="app-header">
     <a class="brand" href="{{ url_for('web.home') }}">IndexCal</a>
-    {% if company is defined and company %}
-      <nav class="main-tabs" aria-label="주요 화면">
+    <nav class="main-tabs" aria-label="주요 화면">
+      {% if company is defined and company %}
         <a class="{{ 'active' if active_tab|default('') == 'analysis' else '' }}"
            href="{{ url_for('web.analysis', company_id=company.id) }}">분석</a>
         <a class="{{ 'active' if active_tab|default('') in ('compare', 'comparison') else '' }}"
            href="{{ url_for('web.comparison', company_id=company.id) }}">비교</a>
-      </nav>
-      <span class="spacer"></span>
+        <a class="{{ 'active' if active_tab|default('') == 'validation' else '' }}"
+           href="{{ url_for('validation_web.page', company_id=company.id) }}">Index 검증</a>
+      {% endif %}
+      <a class="{{ 'active' if active_tab|default('') == 'shared' else '' }}"
+         href="{{ url_for('web.shared') }}">공동 자료</a>
+      <a class="{{ 'active' if active_tab|default('') == 'shared_validation' else '' }}"
+         href="{{ url_for('validation_web.page') }}">공동 검증</a>
+    </nav>
+    <span class="spacer"></span>
+    {% if company is defined and company %}
       <label class="company-picker">
         <span class="visually-hidden">회사 선택</span>
         <select id="company-select" aria-label="회사 선택" data-navigate>
           {% for item in companies|default([]) %}
             <option value="{{ item.id }}"
-                    data-url="{{ url_for('web.analysis', company_id=item.id) }}"
+                    data-url="{{ url_for('validation_web.page', company_id=item.id) if active_tab|default('') == 'validation' else url_for('web.analysis', company_id=item.id) }}"
                     {% if item.id == company.id %}selected{% endif %}>{{ item.name }}</option>
           {% endfor %}
         </select>

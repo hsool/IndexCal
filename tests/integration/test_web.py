@@ -20,6 +20,19 @@ from indexcal.calc.logio import parse_log
 
 
 FILENAME = 'LOG_00000002_CH1_20261208_170000.csv'
+V6_TABLES = {
+    'batch_reviews',
+    'comparison_records',
+    'derived_results',
+    'notebook_profiles',
+    'notebook_revisions',
+    'operator_credentials',
+    'recalculation_jobs',
+    'setting_revisions',
+    'shared_copies',
+    'shared_events',
+}
+V7_TABLES = {'batch_setting_pins'}
 
 
 def make_log():
@@ -159,6 +172,15 @@ def test_company_access_raw_batch_exports_and_history(app):
     assert ok['sha256'] == hashlib.sha256(raw).hexdigest()
     rid, sid = int(ok['run_id']), int(ok['source_id'])
     assert a.get(f'/runs/{rid}').status_code == 200
+    stored_focus = a.get(f'/runs/{rid}/focus?view=stored')
+    raw_focus = a.get(f'/runs/{rid}/focus?view=raw')
+    assert stored_focus.status_code == raw_focus.status_code == 200
+    assert stored_focus.json['run_id'] == raw_focus.json['run_id'] == rid
+    assert stored_focus.json['result']['index_t50'] == pytest.approx(float(ok['index_t50']))
+    assert raw_focus.json['result']['index_auc'] == pytest.approx(1)
+    assert raw_focus.json['alpha'] == 1
+    assert raw_focus.json['derived'] is None and raw_focus.json['error'] is None
+    assert a.get(f'/runs/{rid}/focus?view=derived:not-an-id').status_code == 400
     assert b.get(f'/logs/{sid}/download').data == raw
     workbook = load_workbook(io.BytesIO(a.get(f'/exports?batch_id={batch_id}&format=xlsx').data), read_only=True)
     values = list(workbook.active.values)
@@ -412,7 +434,7 @@ def test_default_off_ignores_registered_calibration_and_preserves_history(app):
         assert 'CALIBRATION_MISSING' not in continued.result['warnings']
 
 
-@pytest.mark.parametrize('old_version',[1,2,3,4])
+@pytest.mark.parametrize('old_version',[1,2,3,4,5,6])
 def test_existing_database_upgrades_without_losing_results(app, old_version):
     client = app.test_client()
     cid = create(client, 'migration-company')
@@ -429,7 +451,13 @@ def test_existing_database_upgrades_without_losing_results(app, old_version):
         assert len(db.scalars(select(ExperimentalIndex)).all()) == 2
     app.extensions['indexcal_engine'].dispose()
     with sqlite3.connect(app.config['DATA_DIR'] / 'indexcal.sqlite3') as db:
-        db.execute('DROP TABLE experimental_indices')
+        for table_name in V7_TABLES:
+            db.execute(f'DROP TABLE {table_name}')
+        if old_version < 6:
+            for table_name in V6_TABLES:
+                db.execute(f'DROP TABLE {table_name}')
+        if old_version < 5:
+            db.execute('DROP TABLE experimental_indices')
         if old_version < 4:
             db.execute('DROP TABLE calibration_scenarios')
         if old_version >= 3:
@@ -463,7 +491,14 @@ def test_existing_database_upgrades_without_losing_results(app, old_version):
     assert reader.get(old_attempt['detail_url']).status_code==(200 if old_version >= 3 else 404)
     assert reader.get(f'/logs/{calibration_source}/download').data == raw
     with sqlite3.connect(app.config['DATA_DIR'] / 'indexcal.sqlite3') as db:
-        assert db.execute('SELECT version FROM indexcal_schema_version').fetchone() == (5,)
+        assert db.execute('SELECT version FROM indexcal_schema_version').fetchone() == (7,)
+        tables = {
+            row[0]
+            for row in db.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            )
+        }
+        assert V6_TABLES | V7_TABLES <= tables
     upgraded.extensions['indexcal_engine'].dispose()
     restarted = create_app(dict(DATA_DIR=app.config['DATA_DIR'], SECRET_KEY='test-key', TESTING=True, SESSION_COOKIE_SECURE=False))
     with restarted.app_context(), db_session() as db:

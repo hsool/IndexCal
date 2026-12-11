@@ -1,0 +1,156 @@
+{% macro analyte_control(scope, disabled=false) -%}
+  <label class="notebook-analyte-field" for="{{ scope }}-notebook-analyte">분석 대상
+    <select id="{{ scope }}-notebook-analyte" data-notebook-analyte {% if disabled %}disabled{% endif %}>
+      <option value="">선택 안 함</option>
+      <option value="TnI">TnI</option>
+      <option value="Aβ42 oligomer">Aβ42 oligomer</option>
+      <option value="__other__">기타 · 기존 텍스트</option>
+    </select>
+  </label>
+  <label class="notebook-analyte-other" data-notebook-analyte-other-wrap hidden for="{{ scope }}-notebook-analyte-other">기타 분석 대상
+    <input id="{{ scope }}-notebook-analyte-other" type="text" maxlength="120" data-notebook-analyte-other {% if disabled %}disabled{% endif %}>
+  </label>
+{%- endmacro %}
+
+{% macro editor(company, scope, writable, batch_id='') -%}
+<div class="notebook-editor"
+     data-notebook-editor="{{ scope }}"
+     data-writable="{{ 'true' if writable else 'false' }}"
+     data-company-notebook-url="{{ url_for('web.company_notebook', company_id=company.id) }}"
+     data-profiles-url="{{ url_for('web.notebook_profile', company_id=company.id) }}"
+     data-batch-url-template="{{ url_for('web.batch_notebook', batch_id=0) }}"
+     {% if batch_id %}data-batch-id="{{ batch_id }}" data-batch-url="{{ url_for('web.batch_notebook', batch_id=batch_id) }}"{% endif %}>
+  <fieldset class="notebook-controls" data-notebook-controls>
+  <div class="notebook-toolbar">
+    {{ analyte_control(scope, not writable) }}
+    <label for="{{ scope }}-notebook-profile">저장 프로파일
+      <select id="{{ scope }}-notebook-profile" data-notebook-profile {% if not writable %}disabled{% endif %}>
+        <option value="">프로파일 선택 안 함</option>
+      </select>
+    </label>
+    {% if writable %}
+      <label for="{{ scope }}-notebook-profile-name">현재 값으로 프로파일 저장
+        <input id="{{ scope }}-notebook-profile-name" type="text" maxlength="120" data-notebook-profile-name placeholder="프로파일 이름">
+      </label>
+      <button type="button" class="secondary notebook-profile-save" data-notebook-save-profile>프로파일 저장</button>
+    {% endif %}
+  </div>
+
+  <div class="notebook-fields">
+    <label>시료 종류 · ID · 로트
+      <textarea rows="2" maxlength="4000" data-record-field="sample" {% if not writable %}readonly{% endif %}></textarea>
+    </label>
+    <label>검출 물질
+      <textarea rows="2" maxlength="4000" data-record-field="detector" {% if not writable %}readonly{% endif %}></textarea>
+    </label>
+    <label>검출 물질 농도
+      <span class="notebook-compound-field">
+        <input type="number" min="0" max="1000000000000" step="any" inputmode="decimal" data-record-field="detector_concentration" {% if not writable %}disabled{% endif %}>
+        <input type="text" maxlength="120" aria-label="검출 물질 농도 단위" data-record-field="detector_unit" value="µg/mL" {% if not writable %}disabled{% endif %}>
+      </span>
+    </label>
+    <label>프로그램 명칭 · 버전
+      <textarea rows="2" maxlength="4000" data-record-field="program" {% if not writable %}readonly{% endif %}></textarea>
+    </label>
+    <label class="notebook-notes-field">자유 메모
+      <textarea rows="3" maxlength="4000" data-record-field="notes" {% if not writable %}readonly{% endif %}></textarea>
+    </label>
+  </div>
+
+  <div class="notebook-section-head">
+    <div><h3>웰 기록</h3><p class="muted">실제로 사용한 내용과 값을 보관합니다.</p></div>
+  </div>
+  <div class="notebook-well-layout">
+    <div class="notebook-well-grid" aria-label="9웰 배치">
+      {% for key, label in [('tip', '팁 보관'), ('1', '1'), ('2', '2'), ('3', '3'), ('4', '4'), ('5', '5'), ('6', '6'), ('7', '7 TEST'), ('8', '8 REF')] %}
+        <button type="button" class="notebook-well" data-well-focus="{{ key }}" aria-pressed="false">{{ label }}</button>
+      {% endfor %}
+    </div>
+    <div class="table-wrap notebook-well-table">
+      <table>
+        <thead><tr><th>웰</th><th>내용</th><th>볼륨</th><th>단위</th><th>조성 · 메모</th><th>Mix Speed (%)</th><th>Mix Count</th></tr></thead>
+        <tbody>
+          {% for key, label in [('tip', '팁 보관'), ('1', '1'), ('2', '2'), ('3', '3'), ('4', '4'), ('5', '5'), ('6', '6'), ('7', '7 TEST'), ('8', '8 REF')] %}
+          <tr data-well-row="{{ key }}">
+            <th scope="row">{{ label }}</th>
+            <td><textarea rows="2" maxlength="4000" aria-label="{{ label }} 내용" data-well-field="content" {% if not writable %}readonly{% endif %}></textarea></td>
+            <td><input type="number" min="0" max="1000000000000" step="any" inputmode="decimal" aria-label="{{ label }} 볼륨" data-well-field="volume" {% if not writable %}disabled{% endif %}></td>
+            <td><input type="text" maxlength="120" aria-label="{{ label }} 볼륨 단위" data-well-field="unit" {% if not writable %}disabled{% endif %}></td>
+            <td><textarea rows="2" maxlength="4000" aria-label="{{ label }} 조성 또는 메모" data-well-field="notes" {% if not writable %}readonly{% endif %}></textarea></td>
+            <td><input type="number" min="0" max="100" step="any" inputmode="decimal" aria-label="{{ label }} Mix Speed" data-well-field="mix_speed" {% if not writable %}disabled{% endif %}></td>
+            <td><input type="number" min="0" max="1000000000" step="1" inputmode="numeric" aria-label="{{ label }} Mix Count" data-well-field="mix_count" {% if not writable %}disabled{% endif %}></td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="notebook-section-head">
+    <div><h3>실제 수행 순서</h3><p class="muted">웰 재방문을 포함해 수행한 순서와 메모를 기록합니다.</p></div>
+    {% if writable %}<button type="button" class="secondary mini" data-notebook-add-step>단계 추가</button>{% endif %}
+  </div>
+  <div class="table-wrap notebook-step-table">
+    <table>
+      <thead><tr><th class="num">순서</th><th>웰</th><th>메모</th>{% if writable %}<th>정렬 · 삭제</th>{% endif %}</tr></thead>
+      <tbody data-notebook-steps></tbody>
+    </table>
+  </div>
+
+  <div class="notebook-record-actions">
+    {% if scope == 'current' and writable %}<button type="button" data-notebook-save-record>배치 기록 저장</button>{% endif %}
+    <span class="muted" role="status" aria-live="polite" data-notebook-status></span>
+  </div>
+  </fieldset>
+</div>
+{%- endmacro %}
+
+{% macro upload_panel(company) -%}
+<details class="notebook-upload-details" data-notebook-upload-panel>
+  <summary class="notebook-summary">
+    <span>새 배치 기록 (선택)</span>
+    <span class="muted">분석 대상과 사용자 제공 실험 메타데이터</span>
+  </summary>
+  <div class="notebook-body">
+    {{ editor(company, 'upload', true) }}
+  </div>
+</details>
+{%- endmacro %}
+
+{% macro current_panel(company, batch, writable) -%}
+<details id="batch-notebook-panel" class="panel notebook-panel" {% if not batch %}hidden{% endif %}>
+  <summary class="notebook-summary">
+    <span>배치 연구노트</span>
+    <span class="muted">사용자가 기록한 보관용 메타데이터</span>
+  </summary>
+  <div class="notebook-body">
+    {{ editor(company, 'current', writable, batch.id if batch else '') }}
+  </div>
+</details>
+{%- endmacro %}
+
+{% macro classify_panel(company, batches) -%}
+<details class="panel notebook-panel notebook-classify-panel">
+  <summary class="notebook-summary">
+    <span>기존 배치 분석 대상 일괄 분류</span>
+    <span class="muted">선택한 기존 배치에 사용자가 확인한 분석 대상을 기록합니다.</span>
+  </summary>
+  <div class="notebook-body" data-notebook-classify data-classify-url="{{ url_for('web.notebook_classify', company_id=company.id) }}">
+    <div class="notebook-classify-target">
+      {{ analyte_control('classify') }}
+    </div>
+    <div class="notebook-classify-list" aria-label="분류할 배치">
+      {% for item in batches %}
+        <label><input type="checkbox" value="{{ item.id }}" data-classify-batch> 배치 #{{ item.id }} · {{ item.created_at|batch_time }}</label>
+      {% else %}
+        <span class="muted">분류할 배치가 없습니다.</span>
+      {% endfor %}
+    </div>
+    <div class="notebook-record-actions">
+      <button type="button" class="secondary" data-classify-all>전체 선택</button>
+      <button type="button" data-classify-save>선택 배치 분류</button>
+      <span class="muted" role="status" aria-live="polite" data-classify-status></span>
+    </div>
+  </div>
+</details>
+{%- endmacro %}

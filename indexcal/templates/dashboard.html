@@ -24,30 +24,34 @@
       <a class="button secondary" data-batch-export href="{{ url_for('web.export_results', company_id=company.id, format='xlsx', view='raw') }}">전체 Excel</a>
     {% endif %}
   </div>
-
   {% if active_tab|default('') == 'analysis' %}
   <section class="panel batch-memo-panel" id="batch-memo-panel" {% if not batch %}hidden{% endif %}>
-    <div class="row"><h2>배치 메모</h2><span class="muted">실험 특이사항 및 기록</span><span class="spacer"></span>
-      <span id="batch-visibility-status" class="chip {{ 'warn' if batch and batch.visibility == 'hidden' else '' }}">{{ '숨김 · 수정 권한자만 조회' if batch and batch.visibility == 'hidden' else '공개' }}</span>
-    </div>
-    {% if writable %}
-      <form id="batch-memo-form" method="post" action="{{ url_for('web.batch_memo', batch_id=batch.id if batch else 0) }}" data-url-template="{{ url_for('web.batch_memo', batch_id=0) }}">
-        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-        <textarea id="saved-memo" name="memo" rows="2" maxlength="4000" aria-label="배치 메모" placeholder="실험 중 특이사항을 기록하세요.">{{ batch.memo if batch else '' }}</textarea>
-        <div class="row"><button type="submit" class="secondary">메모 저장</button><span id="memo-status" role="status" class="muted"></span></div>
-      </form>
-      <form id="batch-visibility-form" class="row batch-actions" method="post" action="{{ url_for('web.batch_visibility', batch_id=batch.id if batch else 0) }}" data-url-template="{{ url_for('web.batch_visibility', batch_id=0) }}">
-        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-        <button type="submit" class="mini secondary" id="batch-visibility-toggle" name="visibility" value="{{ 'public' if batch and batch.visibility == 'hidden' else 'hidden' }}">{{ '다시 공개' if batch and batch.visibility == 'hidden' else '배치 숨기기' }}</button>
-        <button type="submit" class="mini danger-button" name="visibility" value="deleted">배치 삭제</button>
-      </form>
-    {% else %}<p class="memo-text">{{ batch.memo or '등록된 메모 없음' if batch else '' }}</p>{% endif %}
+    <details class="batch-memo-details">
+      <summary class="row"><strong>배치 메모</strong><span class="muted">실험 특이사항 및 기록</span><span class="spacer"></span>
+        <span id="batch-visibility-status" class="chip {{ 'warn' if batch and batch.visibility == 'hidden' else '' }}">{{ '숨김 · 수정 권한자만 조회' if batch and batch.visibility == 'hidden' else '공개' }}</span>
+      </summary>
+      <div class="batch-memo-body">
+        {% if writable %}
+          <form id="batch-memo-form" method="post" action="{{ url_for('web.batch_memo', batch_id=batch.id if batch else 0) }}" data-url-template="{{ url_for('web.batch_memo', batch_id=0) }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <textarea id="saved-memo" name="memo" rows="2" maxlength="4000" aria-label="배치 메모" placeholder="실험 중 특이사항을 기록하세요.">{{ batch.memo if batch else '' }}</textarea>
+            <div class="row"><button type="submit" class="secondary">메모 저장</button><span id="memo-status" role="status" class="muted"></span></div>
+          </form>
+          <form id="batch-visibility-form" class="row batch-actions" method="post" action="{{ url_for('web.batch_visibility', batch_id=batch.id if batch else 0) }}" data-url-template="{{ url_for('web.batch_visibility', batch_id=0) }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <button type="submit" class="mini secondary" id="batch-visibility-toggle" name="visibility" value="{{ 'public' if batch and batch.visibility == 'hidden' else 'hidden' }}">{{ '다시 공개' if batch and batch.visibility == 'hidden' else '배치 숨기기' }}</button>
+            <button type="submit" class="mini danger-button" name="visibility" value="deleted">배치 삭제</button>
+          </form>
+        {% else %}<p class="memo-text">{{ batch.memo or '등록된 메모 없음' if batch else '' }}</p>{% endif %}
+      </div>
+    </details>
   </section>
   {% endif %}
+  <p id="result-view-provenance" class="view-provenance muted">보정 OFF (α=1) 기준을 표시합니다.</p>
 
   <div class="dashboard-method-note" role="note">
-    <span><strong>기본 γ=0.86 / λ=1</strong> · K-adj RSF와 Soft-K RSF는 α 및 원본/저장값 전환과 독립적으로 표시됩니다.</span>
-    <button type="button" id="open-experiment-parameters" class="mini secondary">γ·λ 사용자 설정 열기</button>
+    <span id="dashboard-method-note-text">K-adj RSF와 Soft-K RSF는 기본 저장 계산값이며 현재 표시 기준과 독립적입니다.</span>
+    <button type="button" id="open-experiment-parameters" class="mini secondary">기본 γ·λ 계산 열기</button>
   </div>
 
   {% include 'scenario_panel.html' %}
@@ -85,6 +89,11 @@
         <label class="axis-picker" for="concentration-scale">농도축
           <select id="concentration-scale"><option value="linear">선형</option><option value="log">로그 (log₁₀)</option></select>
         </label>
+        <fieldset class="regression-range" aria-label="회귀 농도 범위">
+          <legend>회귀 범위</legend>
+          <label for="regression-min">최소 <input id="regression-min" type="number" inputmode="decimal" step="any" placeholder="전체"></label>
+          <label for="regression-max">최대 <input id="regression-max" type="number" inputmode="decimal" step="any" placeholder="전체"></label>
+        </fieldset>
       </div>
       <div class="panel-body">
         <div class="row regression-summary">
@@ -94,6 +103,7 @@
           <span class="stat" title="농도별 반복 측정 횟수의 범위">반복 n <b id="regression-replicates">—</b></span>
           <span id="regression-equation" class="muted">회귀를 계산할 수 없습니다.</span>
         </div>
+        <p id="regression-range-status" class="note regression-range-status" role="status">전체 농도 범위 · 포함 0개 / 0개 농도</p>
         <div id="linearity-chart" class="plot" role="img" aria-label="농도별 선형회귀 차트"></div>
         <p class="note">농도별 평균을 동일 가중치로 회귀 · 개별 측정값과 평균 ± 표본 SD 표시</p>
         <p class="note" id="axis-note" hidden></p>
@@ -104,38 +114,80 @@
       </div>
     </section>
 
+    <section class="panel focus-panel" id="result-focus-panel" aria-labelledby="focus-heading">
+      <div class="panel-head">
+        <div class="focus-title">
+          <h2 id="focus-heading">선택 파일 · 반응곡선</h2>
+          <span id="focus-run" class="muted">결과 행이나 개별 측정점을 선택하세요.</span>
+        </div>
+        <span class="spacer"></span>
+        <span id="focus-view" class="chip">보정 OFF</span>
+        <span id="focus-links" class="focus-links"></span>
+      </div>
+      <div class="panel-body">
+        <p id="focus-status" class="muted" role="status">표의 첫 번째 완료 결과를 불러옵니다.</p>
+        <p id="focus-provenance" class="focus-provenance muted" hidden></p>
+        <div class="grid two focus-plots">
+          <div id="focus-raw-plot" class="plot focus-plot" role="img" aria-label="선택 파일 TEST 및 Ref 원 신호"></div>
+          <div id="focus-normalized-plot" class="plot focus-plot" role="img" aria-label="선택 파일 TEST 및 Ref 정규화 반응곡선"></div>
+        </div>
+        <div id="focus-warnings" class="focus-warnings"></div>
+        <details class="focus-calculation-details">
+          <summary>피팅 파라미터 · 계산 중간값 · 시간 복구 이력</summary>
+          <div class="focus-detail-grid">
+            <div>
+              <h3>4PL 피팅 파라미터</h3>
+              <div class="table-wrap"><table class="focus-fit-table">
+                <thead><tr><th>값</th><th class="num">TEST</th><th class="num">Ref</th></tr></thead>
+                <tbody id="focus-fit-rows"></tbody>
+              </table></div>
+            </div>
+            <div>
+              <h3>계산 중간값</h3>
+              <dl id="focus-intermediate"></dl>
+            </div>
+          </div>
+          <h3>시간 복구 이력</h3>
+          <div id="focus-repairs"></div>
+        </details>
+      </div>
+    </section>
+
     <section class="panel statistics-panel">
       <div class="panel-head">
         <h2>농도별 반복 측정 통계</h2>
         <span class="muted">평균 · 표본 SD · CV (%)</span>
       </div>
-      <div class="table-wrap">
-        <table class="statistics-table">
-          <colgroup span="2"></colgroup>
-          <colgroup class="metric-group" span="3"></colgroup>
-          <colgroup class="metric-group" span="3"></colgroup>
-          <colgroup class="metric-group" span="3"></colgroup>
-          <colgroup class="metric-group" span="3"></colgroup>
-          <thead>
-            <tr>
-              <th rowspan="2">농도 (pg/mL)</th>
-              <th rowspan="2" class="num">n</th>
-              <th colspan="3" scope="colgroup" class="metric-heading rsf-heading">NormRSF</th>
-              <th colspan="3" scope="colgroup" class="metric-heading k-adjusted-heading">K-adj RSF</th>
-              <th colspan="3" scope="colgroup" class="metric-heading soft-k-heading">Soft-K RSF</th>
-              <th colspan="3" scope="colgroup" class="metric-heading t50-heading">ΔT50</th>
-            </tr>
-            <tr>
-              <th class="num">평균</th><th class="num">SD</th><th class="num">CV</th>
-              <th class="num">평균</th><th class="num">SD</th><th class="num">CV</th>
-              <th class="num">평균</th><th class="num">SD</th><th class="num">CV</th>
-              <th class="num">평균</th><th class="num">SD</th><th class="num">CV</th>
-            </tr>
-          </thead>
-          <tbody id="stats-rows"></tbody>
-        </table>
-      </div>
-      <p class="note">n은 해당 농도의 선택 결과 수이며, 지표 누락 시 평균 아래에 지표별 유효 n을 표시합니다. CV = SD / 평균 × 100 · 유효 n=1 또는 평균 ≤ 0이면 미산출 · 농도 미입력은 집계 제외</p>
+      <details id="statistics-details" class="statistics-details" open>
+        <summary id="statistics-summary">반복 측정 통계 표</summary>
+        <div class="table-wrap">
+          <table class="statistics-table">
+            <colgroup span="2"></colgroup>
+            <colgroup class="metric-group" span="3"></colgroup>
+            <colgroup class="metric-group" span="3"></colgroup>
+            <colgroup class="metric-group" span="3"></colgroup>
+            <colgroup class="metric-group" span="3"></colgroup>
+            <thead>
+              <tr>
+                <th rowspan="2">농도 (pg/mL)</th>
+                <th rowspan="2" class="num">n</th>
+                <th colspan="3" scope="colgroup" class="metric-heading rsf-heading">NormRSF</th>
+                <th colspan="3" scope="colgroup" class="metric-heading k-adjusted-heading">K-adj RSF</th>
+                <th colspan="3" scope="colgroup" class="metric-heading soft-k-heading">Soft-K RSF</th>
+                <th colspan="3" scope="colgroup" class="metric-heading t50-heading">ΔT50</th>
+              </tr>
+              <tr>
+                <th class="num">평균</th><th class="num">SD</th><th class="num">CV</th>
+                <th class="num">평균</th><th class="num">SD</th><th class="num">CV</th>
+                <th class="num">평균</th><th class="num">SD</th><th class="num">CV</th>
+                <th class="num">평균</th><th class="num">SD</th><th class="num">CV</th>
+              </tr>
+            </thead>
+            <tbody id="stats-rows"></tbody>
+          </table>
+        </div>
+        <p class="note">n은 해당 농도의 선택 결과 수이며, 지표 누락 시 평균 아래에 지표별 유효 n을 표시합니다. CV = SD / 평균 × 100 · 유효 n=1 또는 평균 ≤ 0이면 미산출 · 농도 미입력은 집계 제외</p>
+      </details>
     </section>
   </div>
 
@@ -186,6 +238,7 @@
 <script src="{{ url_for('web.plotly_js') }}" defer></script>
 <script src="{{ url_for('static', filename='statistics.js') }}" defer></script>
 <script src="{{ url_for('static', filename='qc-labels.js') }}" defer></script>
+<script src="{{ url_for('static', filename='charts.js') }}" defer></script>
 <script src="{{ url_for('static', filename='dashboard.js') }}" defer></script>
 <script src="{{ url_for('static', filename='dashboard-export.js') }}" defer></script>
 <script src="{{ url_for('static', filename='scenarios.js') }}" defer></script>

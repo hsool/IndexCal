@@ -1,4 +1,5 @@
 {% extends 'base.html' %}
+{% import 'notebook_panel.html' as notebook %}
 {% block title %}LOG 분석 · IndexCal{% endblock %}
 {% block content %}
 <div class="toolbar page-toolbar">
@@ -24,7 +25,8 @@
 </div>
 
 {% if writable %}
-  <section class="panel upload-panel">
+  <details class="panel upload-panel" id="upload-panel" {% if not batch %}open{% endif %}>
+    <summary class="panel-head">LOG 입력 · 분석 대기열</summary>
     <form id="upload-form"
           method="post"
           action="{{ url_for('web.create_batch', company_id=company.id) }}"
@@ -37,6 +39,7 @@
         <label for="new-batch-memo">새 분석 메모 (선택)</label>
         <textarea id="new-batch-memo" name="memo" maxlength="4000" rows="2" placeholder="새로 생성할 배치에 기록할 실험 특이사항"></textarea>
       </div>
+      {{ notebook.upload_panel(company) }}
       <div class="panel-body upload-controls">
         <div id="drop-zone" class="drop-zone">
           <div>
@@ -85,7 +88,7 @@
         <span id="upload-status" class="muted" role="status" aria-live="polite">파일을 추가하세요.</span>
       </div>
     </form>
-  </section>
+  </details>
 
   <template id="file-option-template">
     <tr>
@@ -129,6 +132,60 @@
   </div>
 {% endif %}
 
+<input type="hidden" id="notebook-csrf" value="{{ csrf_token() }}">
+{{ notebook.current_panel(company, batch|default(none), writable) }}
+{% if writable %}{{ notebook.classify_panel(company, batches|default([])) }}{% endif %}
+
+{% if writable %}
+  <details id="batch-review-panel"
+           class="panel shared-review-panel"
+           data-batch-id="{{ batch.id if batch is defined and batch else '' }}"
+           data-review-url-template="{{ url_for('web.batch_review', batch_id=0) }}"
+           data-share-url-template="{{ url_for('web.batch_share', batch_id=0) }}"
+           data-withdraw-url-template="{{ url_for('web.shared_copy_withdraw', copy_id=0) }}"
+           {% if not (batch is defined and batch) %}hidden{% endif %}>
+    <summary class="panel-head">공동 자료 등록 검토</summary>
+    <div class="panel-head">
+      <h2>공동 자료 등록 검토</h2>
+      <span class="chip" data-review-state>불러오는 중</span>
+      <span class="muted" data-review-analyte></span>
+      <span class="spacer"></span>
+      <button type="button" class="secondary mini" data-review-refresh>새로고침</button>
+    </div>
+    <div class="panel-body shared-review-intro">
+      <p>성공한 파일을 명시적으로 검토한 뒤 승인된 일부만 독립 사본으로 등록합니다. 제외할 파일에는 사유가 필요합니다.</p>
+      <p class="muted">등록된 공동 사본은 원본과 별도로 보존되며, 원본 수정으로 자동 변경되지 않습니다.</p>
+    </div>
+    <div class="table-wrap shared-review-table">
+      <table>
+        <thead>
+          <tr>
+            <th>검토 승인</th>
+            <th>파일</th>
+            <th>출처</th>
+            <th>분석 상태</th>
+            <th>제외 사유</th>
+            <th>등록 선택</th>
+          </tr>
+        </thead>
+        <tbody data-review-items></tbody>
+      </table>
+    </div>
+    <div class="panel-body shared-review-actions">
+      <button type="button" data-review-submit>현재 목록 검토 완료</button>
+      <button type="button" class="secondary" data-share-submit disabled>선택 승인 자료 등록</button>
+      <span class="muted" role="status" aria-live="polite" data-review-status></span>
+    </div>
+    <div class="panel-body shared-active-copies" data-active-copy-section hidden>
+      <strong>이 배치의 활성 공동 사본</strong>
+      <p class="muted">철회할 사본마다 사유를 입력하세요. 철회된 사본은 공동 목록에서 제외됩니다.</p>
+      <div data-active-copies></div>
+    </div>
+  </details>
+{% endif %}
+
 {% include 'dashboard.html' %}
+<script src="{{ url_for('static', filename='notebook.js') }}" defer></script>
 {% if writable %}<script src="{{ url_for('static', filename='upload.js') }}" defer></script>{% endif %}
+{% if writable %}<script src="{{ url_for('static', filename='shared-records.js') }}" defer></script>{% endif %}
 {% endblock %}

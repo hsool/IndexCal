@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 from werkzeug.security import check_password_hash, generate_password_hash
 
 from .db import db_session, write_session
-from .models import Company, Profile
+from .models import Company, OperatorCredential, Profile
 
 MAX_NAME_LENGTH = 120
 MIN_PASSWORD_LENGTH = 8
@@ -21,6 +21,7 @@ MAX_PASSWORD_LENGTH = 256
 MAX_SQLITE_ID = (1 << 63) - 1
 
 _WRITE_GRANT_KEY = "indexcal_write_grant"
+_OPERATOR_GRANT_KEY = "indexcal_operator_grant"
 _DEFAULT_GRANT_TTL_SECONDS = 30 * 60
 _MAX_GRANT_TTL_SECONDS = 24 * 60 * 60
 _MAX_FAILURES = 5
@@ -38,6 +39,8 @@ class _AttemptState:
 
 _attempts: OrderedDict[tuple[int, str], _AttemptState] = OrderedDict()
 _attempts_lock = Lock()
+_operator_attempts: dict[str, _AttemptState] = {}
+_operator_attempts_lock = Lock()
 
 
 def _positive_int(value: object) -> int | None:
@@ -152,6 +155,10 @@ def _clear_grant() -> None:
     session.pop(_WRITE_GRANT_KEY, None)
 
 
+def _clear_operator_grant() -> None:
+    session.pop(_OPERATOR_GRANT_KEY, None)
+
+
 def create_company(name: str, password: str) -> int:
     company_name = _validate_name(name, "company name")
     new_password = _validate_new_password(password)
@@ -211,6 +218,53 @@ def lock() -> None:
     _clear_grant()
 
 
+def unlock_operator(password: str) -> bool:
+    """Verify the local operator credential and install its own session grant."""
+    key = _client_ip()
+    # Operator logins are infrequent. Serialize verification and accounting so
+    # in-flight checks cannot exceed the separate operator failure budget.
+    with _operator_attempts_lock:
+        now = monotonic()
+        for ip, previous in list(_operator_attempts.items()):
+            while previous.failures and now - previous.failures[0] > _FAILURE_WINDOW_SECONDS:
+                previous.failures.popleft()
+            if not previous.failures and previous.blocked_until <= now:
+                del _operator_attempts[ip]
+        state = _operator_attempts.get(key)
+        if state is None:
+            if len(_operator_attempts) >= _MAX_ATTEMPT_KEYS:
+                return False
+            state = _operator_attempts[key] = _AttemptState()
+        if state.blocked_until > now:
+            return False
+        candidate = _password_candidate(password)
+        with db_session() as db:
+            credential = db.get(OperatorCredential, 1)
+            password_hash = (
+                credential.password_hash
+                if credential is not None and credential.password_hash is not None
+                else _DUMMY_PASSWORD_HASH
+            )
+            valid = candidate is not None and check_password_hash(password_hash, candidate)
+        if not valid or credential is None or credential.password_hash is None:
+            state.failures.append(monotonic())
+            if len(state.failures) >= _MAX_FAILURES:
+                state.failures.clear()
+                state.blocked_until = monotonic() + _LOCKOUT_SECONDS
+            return False
+        del _operator_attempts[key]
+    session[_OPERATOR_GRANT_KEY] = {
+        "credential_epoch": credential.credential_epoch,
+        "expires_at": time() + _grant_ttl_seconds(),
+    }
+    session.modified = True
+    return True
+
+
+def lock_operator() -> None:
+    _clear_operator_grant()
+
+
 def can_write(db: Session, company_id: int) -> bool:
     parsed_company_id = _positive_int(company_id)
     if parsed_company_id is None:
@@ -249,8 +303,61 @@ def can_write(db: Session, company_id: int) -> bool:
     return True
 
 
+def current_company_grant(db: Session) -> int | None:
+    grant = session.get(_WRITE_GRANT_KEY)
+    if not isinstance(grant, dict):
+        if grant is not None:
+            _clear_grant()
+        return None
+
+    company_id = _positive_int(grant.get("company_id"))
+    if company_id is None:
+        _clear_grant()
+        return None
+    if not can_write(db, company_id):
+        return None
+    return company_id
+
+
+def can_operate(db: Session) -> bool:
+    grant = session.get(_OPERATOR_GRANT_KEY)
+    if not isinstance(grant, dict):
+        if grant is not None:
+            _clear_operator_grant()
+        return False
+
+    grant_epoch = _positive_int(grant.get("credential_epoch"))
+    expires_at = grant.get("expires_at")
+    if (
+        grant_epoch is None
+        or isinstance(expires_at, bool)
+        or not isinstance(expires_at, (int, float))
+        or not isfinite(expires_at)
+    ):
+        _clear_operator_grant()
+        return False
+    if expires_at <= time():
+        _clear_operator_grant()
+        return False
+
+    credential = db.get(OperatorCredential, 1)
+    if (
+        credential is None
+        or credential.password_hash is None
+        or credential.credential_epoch != grant_epoch
+    ):
+        _clear_operator_grant()
+        return False
+    return True
+
+
 def require_write(db: Session, company_id: int) -> None:
     if not can_write(db, company_id):
+        abort(403)
+
+
+def require_operator(db: Session) -> None:
+    if not can_operate(db):
         abort(403)
 
 

@@ -46,6 +46,12 @@ def assert_charts(page):
     expect(page.locator('#linearity-chart .plotly')).to_be_visible(timeout=15000)
 
 
+def open_batch_memo(page):
+    details = page.locator('#batch-memo-panel details')
+    if details.count() and details.get_attribute('open') is None:
+        details.locator('summary').click()
+
+
 def test_browser_actual_samples(server):
     directory = os.getenv('INDEXCAL_SAMPLE_DIR')
     if not directory:
@@ -70,15 +76,18 @@ def test_browser_actual_samples(server):
         assert len(page.locator('#batch-history option:checked').inner_text().split(' · ')[1].strip()) == 16
         expect(page.locator('#result-rows .measurement-time')).to_have_count(4)
         expect(page.locator('#result-rows .measurement-time').first).to_have_text('2026-12-08 17:16')
+        open_batch_memo(page)
         page.locator('#saved-memo').fill('추가 메모')
         page.get_by_role('button',name='메모 저장').click()
         expect(page.locator('#memo-status')).to_have_text('저장되었습니다.')
         page.reload()
         expect(page.locator('#saved-memo')).to_have_value('추가 메모')
         assert page.locator('#batch-memo-panel').evaluate('el=>el.previousElementSibling.classList.contains("results-toolbar")')
+        open_batch_memo(page)
         page.get_by_role('button',name='배치 숨기기').click()
         expect(page.locator('#batch-visibility-status')).to_contain_text('숨김')
         expect(page.locator('.result-batch-header')).to_contain_text('숨김')
+        open_batch_memo(page)
         page.get_by_role('button',name='다시 공개').click()
         expect(page.locator('#batch-visibility-status')).to_have_text('공개')
         expect(page.locator('#saved-memo')).to_have_value('추가 메모')
@@ -271,6 +280,8 @@ def test_browser_upload_and_result_sorting(server):
         expect(result_names).to_have_text(orders['concentration:asc'])
         page.goto(server+'/companies/1/analysis')
         expect(page.locator('#upload-form')).to_have_attribute('data-ready','true')
+        expect(page.locator('#upload-panel')).not_to_have_attribute('open', '')
+        page.locator('#new-upload').click()
         new_three = 'LOG_3_CH10_20261208_180000.csv'
         new_ten = 'LOG_10_CH2_20261208_180000.csv'
         page.locator('#log-files').set_input_files([file(new_ten), file(new_three)])
@@ -475,6 +486,7 @@ def test_browser_bulk_64_retry_and_selected_stats(server):
         expect(page.locator('.result-batch-header')).to_have_text('배치 #1 · 64개 결과')
         page.goto(server+'/companies/1/analysis')
         expect(page.locator('#upload-form')).to_have_attribute('data-ready','true')
+        page.locator('#new-upload').click()
         page.locator('#log-files').set_input_files([dict(files[0],name='LOG_999_CH1_20261208_180000.csv')])
         concentration(page,0,1)
         page.locator('#analysis-submit').click()
@@ -494,6 +506,7 @@ def test_browser_bulk_64_retry_and_selected_stats(server):
         assert page.evaluate('IndexCalDashboard.selectedRows()[0].batch_id')==2
         page.goto(server+'/batches/2')
         expect(page.locator('#upload-form')).to_have_attribute('data-ready','true')
+        open_batch_memo(page)
         page.once('dialog',lambda dialog:dialog.dismiss())
         page.get_by_role('button',name='배치 삭제').click()
         assert page.url.endswith('/batches/2')
@@ -502,4 +515,545 @@ def test_browser_bulk_64_retry_and_selected_stats(server):
         expect(page.locator('.result-batch-header')).to_have_text('배치 #1 · 64개 결과')
         assert page.request.get(server+'/batches/2').status==404
         assert not errors,errors
+        browser.close()
+
+
+def notebook_test_record(sample):
+    return {
+        'sample': sample,
+        'detector': '',
+        'detector_concentration': None,
+        'detector_unit': 'µg/mL',
+        'notes': '',
+        'program': '',
+        'wells': [],
+        'steps': [],
+    }
+
+
+def test_browser_notebook_upload_validation_lock_and_history(server):
+    data = synthetic_log()
+    file = {
+        'name': 'LOG_1_CH1_20261208_170000.csv',
+        'mimeType': 'text/csv',
+        'buffer': data,
+    }
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page()
+        register(page, server, '연구노트 수명주기')
+        upload = page.locator('[data-notebook-editor="upload"]')
+        upload_controls = upload.locator('[data-notebook-controls]')
+
+        page.locator('#log-files').set_input_files(file)
+        concentration(page, 0, 1)
+        page.locator('#analysis-submit').click()
+        expect(page.locator('.result-batch-header')).to_have_text('배치 #1 · 1개 결과', timeout=30000)
+        assert page.request.get(server + '/batches/1/notebook').json()['id'] is None
+        expect(upload_controls).to_have_attribute('disabled', '')
+        expect(upload.locator('[data-notebook-status]')).to_contain_text('새 분석을 눌러')
+
+        page.locator('#new-upload').click()
+        expect(upload_controls).not_to_have_attribute('disabled', '')
+        page.locator('[data-notebook-upload-panel] summary').click()
+        upload.locator('[data-record-field="sample"]').fill('분석 대상 없는 기록')
+        page.locator('#log-files').set_input_files(file)
+        concentration(page, 0, 2)
+        page.locator('#analysis-submit').click()
+        expect(upload.locator('[data-notebook-status]')).to_contain_text('분석 대상을 선택')
+        expect(page.locator('#batch-history option')).to_have_count(2)
+
+        upload.locator('[data-notebook-analyte]').select_option('TnI')
+        expect(upload.locator('[data-notebook-status]')).to_contain_text('입력한 연구노트 기록을 유지했습니다')
+        expect(upload.locator('[data-record-field="sample"]')).to_have_value('분석 대상 없는 기록')
+        upload.locator('[data-record-field="sample"]').fill('보관할 긴 시료 기록')
+        upload.locator('[data-notebook-profile-name]').fill('기준 프로파일')
+        upload.locator('[data-notebook-save-profile]').click()
+        expect(upload.locator('[data-notebook-status]')).to_contain_text('새 프로파일 판본')
+        profile_id = int(upload.locator('[data-notebook-profile]').input_value())
+
+        page.evaluate('''() => {
+          const original = window.fetch.bind(window);
+          window.fetch = (input, options = {}) => {
+            if (String(input).endsWith('/companies/1/batches') && options.method === 'POST') {
+              return new Promise((resolve, reject) => {
+                window.releaseCreate = () => original(input, options).then(resolve, reject);
+              });
+            }
+            return original(input, options);
+          };
+        }''')
+        page.locator('#analysis-submit').click()
+        page.wait_for_function('typeof window.releaseCreate === "function"')
+        expect(upload_controls).to_have_attribute('disabled', '')
+        page.evaluate('window.releaseCreate(); void 0')
+        expect(page.locator('.result-batch-header')).to_have_text('배치 #2 · 1개 결과', timeout=30000)
+        expect(upload_controls).to_have_attribute('disabled', '')
+        stored = page.request.get(server + '/batches/2/notebook').json()
+        assert stored['analyte'] == 'TnI'
+        assert stored['profile_id'] == profile_id
+        assert stored['record']['sample'] == '보관할 긴 시료 기록'
+        current = page.locator('[data-notebook-editor="current"]')
+        page.locator('#batch-notebook-panel').evaluate('panel => { panel.open = true; }')
+        expect(current.locator('[data-record-field="sample"]')).to_have_value('보관할 긴 시료 기록')
+
+        csrf = page.locator('#notebook-csrf').input_value()
+        newer = page.request.post(
+            server + '/companies/1/notebook/profiles',
+            data={
+                'analyte': 'TnI',
+                'name': '기준 프로파일',
+                'record': notebook_test_record('새 프로파일 판본'),
+            },
+            headers={'X-CSRFToken': csrf},
+        )
+        assert newer.ok
+        assert page.evaluate('IndexCalNotebook.reloadBatch(2)') is True
+        historical = current.locator('[data-notebook-profile] option[data-historical-profile]')
+        expect(historical).to_have_count(1)
+        expect(historical).to_be_disabled()
+        assert historical.evaluate('option => option.selected')
+        assert historical.get_attribute('value') == f'historical:{profile_id}'
+
+        long_record = '긴 기록 줄\n' * 100
+        current.locator('[data-record-field="sample"]').fill(long_record)
+        current.locator('[data-notebook-save-record]').click()
+        expect(current.locator('[data-notebook-status]')).to_contain_text('배치 기록을 저장했습니다')
+        assert page.request.get(server + '/batches/2/notebook').json()['profile_id'] == profile_id
+        assert page.request.get(server + '/batches/2/notebook').json()['record']['sample'] == long_record
+
+        reader = browser.new_page()
+        reader.goto(server + '/batches/2')
+        readonly_sample = reader.locator('[data-notebook-editor="current"] [data-record-field="sample"]')
+        expect(readonly_sample).to_have_attribute('readonly', '')
+        expect(readonly_sample).to_have_value(long_record)
+        assert readonly_sample.evaluate(
+            "el => {const style=getComputedStyle(el); return style.whiteSpace==='pre-wrap' && style.userSelect==='text';}"
+        )
+        reader.close()
+        browser.close()
+
+
+def test_browser_dashboard_focus_range_and_version_view(server):
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page(accept_downloads=True)
+        errors = []
+        page.on('pageerror', lambda error: errors.append(str(error)))
+        register(page, server, '결과 판독 테스트')
+        page.locator('#log-files').set_input_files([
+            {'name': f'LOG_{i}_CH1_20261208_170000.csv', 'mimeType': 'text/csv', 'buffer': synthetic_log(166 + i)}
+            for i in (1, 2, 3)
+        ])
+        for i in range(3):
+            concentration(page, i, i)
+        page.locator('#analysis-submit').click()
+        rows = page.locator('#result-rows tr[data-item-id]')
+        expect(rows).to_have_count(3, timeout=30000)
+        second_id = int(rows.nth(1).get_attribute('data-run-id'))
+        rows.nth(1).locator('[data-select]').uncheck()
+        rows.nth(1).locator('td').nth(2).click()
+        expect(page.locator('#focus-run')).to_contain_text(f'결과 #{second_id}')
+        expect(page.locator('#focus-raw-plot .plotly')).to_be_visible()
+        expect(page.locator('#focus-normalized-plot .plotly')).to_be_visible()
+        expect(page.locator('#selected-count')).to_have_text('2개 선택')
+        rows.nth(1).locator('[data-select]').check()
+        page.locator('#regression-min').fill('1')
+        page.locator('#regression-max').fill('2')
+        expect(page.locator('#regression-levels')).to_have_text('2')
+        expect(page.locator('#regression-n')).to_have_text('2')
+        expect(page.locator('#r2')).to_have_text('—')
+        page.locator('#regression-min').fill('3')
+        expect(page.locator('#regression-min')).to_have_attribute('aria-invalid', 'true')
+        page.locator('#regression-min').fill('')
+        page.locator('#regression-max').fill('')
+        expect(page.locator('#regression-levels')).to_have_text('3')
+        page.locator('#regression-min').fill('10')
+        expect(page.locator('#regression-n')).to_have_text('0')
+        page.wait_for_function("document.querySelector('#linearity-chart').data?.some(trace => trace.name === '회귀 범위 밖' && trace.customdata.length === 3)")
+        page.evaluate("document.querySelector('#linearity-chart').emit('plotly_click', {points: [{customdata: Number(document.querySelector('#result-rows tr[data-item-id]').dataset.runId)}]})")
+        first_id = rows.first.get_attribute('data-run-id')
+        expect(page.locator('#focus-run')).to_contain_text(f'결과 #{first_id}')
+        expect(page.locator('#selected-count')).to_have_text('3개 선택')
+        page.locator('#regression-min').fill('')
+
+        csrf = page.locator('#dashboard-csrf').input_value()
+        headers = {'X-CSRFToken': csrf}
+        note = page.request.post(server + '/batches/1/notebook', data={'analyte': 'TnI', 'profile_id': None, 'record': notebook_test_record('sample')}, headers=headers)
+        assert note.ok
+        scope = '?company_id=1&analyte=TnI'
+        payload = {'metric': 'index_k_adjusted', 'member_ids': [second_id], 'candidates': [{'gamma': .4}], 'name': 'Display version'}
+        preview = page.request.post(server + '/validation/preview' + scope, data=payload, headers=headers)
+        assert preview.ok
+        expected = preview.json()['candidates'][0]['results'][0]['value']
+        record = page.request.post(server + '/validation/records' + scope, data={**payload, 'preview_token': preview.json()['preview_token']}, headers=headers)
+        assert record.ok
+        confirmed = page.request.post(server + '/validation/settings' + scope,
+                                      data={'comparison_id': record.json()['id'], 'candidate_index': 0, 'expected_setting_id': None, 'confirm': True}, headers=headers)
+        assert confirmed.ok
+        setting_id = confirmed.json()['id']
+        job = page.request.post(server + '/validation/jobs' + scope, data={'setting_id': setting_id, 'member_ids': [second_id]}, headers=headers)
+        assert job.ok and job.json()['status'] == 'succeeded'
+        page.reload()
+        expect(page.locator('#upload-panel')).not_to_have_attribute('open', '')
+        page.locator('#result-view').select_option(f'derived:{setting_id}')
+        rows.nth(1).locator('td').nth(2).click()
+        expect(page.locator('#focus-run')).to_contain_text(f'결과 #{second_id}')
+        value = page.request.get(server + f'/runs/{second_id}/focus?view=derived:{setting_id}').json()
+        assert value['derived']['value'] == pytest.approx(expected)
+        assert float(rows.nth(1).locator('td').nth(6).inner_text().split()[0]) == pytest.approx(expected, abs=0.0001)
+        expect(rows.first.locator('td').nth(6)).to_contain_text('계산값이 없습니다')
+        with page.expect_download() as downloaded:
+            page.locator('#export-selected-csv').click()
+        with open(downloaded.value.path(), encoding='utf-8-sig', newline='') as stream:
+            exported = list(csv.DictReader(stream))
+        chosen = next(row for row in exported if row['run_id'] == str(second_id))
+        assert float(chosen['index_k_adjusted']) == pytest.approx(expected)
+        page.set_viewport_size({'width': 400, 'height': 900})
+        page.wait_for_function('document.documentElement.scrollWidth <= window.innerWidth + 1')
+        expect(page.locator('#focus-run')).to_be_visible()
+        expect(page.locator('#result-view')).to_be_visible()
+        assert not errors, errors
+        browser.close()
+
+
+def test_browser_notebook_late_failed_and_cross_batch_responses(server):
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page()
+        register(page, server, '연구노트 응답 순서')
+        upload = page.locator('[data-notebook-editor="upload"]')
+        page.locator('[data-notebook-upload-panel] summary').click()
+        page.evaluate(
+            """() => {
+              const original = window.fetch.bind(window);
+              window.__holdCompanyNotebook = true;
+              window.__holdBatchNotebook = false;
+              window.__holdNotebookSave = false;
+              window.__companyNotebookRequests = [];
+              window.__batchNotebookRequests = [];
+              window.__notebookSaveRequests = [];
+              window.fetch = (input, options = {}) => {
+                const url = String(input);
+                const method = String(options.method || 'GET').toUpperCase();
+                if (window.__holdCompanyNotebook && method === 'GET' && url.includes('/companies/1/notebook?')) {
+                  return new Promise(resolve => window.__companyNotebookRequests.push({url, resolve}));
+                }
+                if (window.__holdBatchNotebook && method === 'GET' && /\\/batches\\/\\d+\\/notebook$/.test(url)) {
+                  return new Promise(resolve => window.__batchNotebookRequests.push({url, resolve}));
+                }
+                if (window.__holdNotebookSave && method === 'POST' && /\\/batches\\/\\d+\\/notebook$/.test(url)) {
+                  return new Promise(resolve => window.__notebookSaveRequests.push({url, resolve}));
+                }
+                return original(input, options);
+              };
+            }"""
+        )
+
+        upload.locator('[data-notebook-analyte]').select_option('TnI')
+        page.wait_for_function('window.__companyNotebookRequests.length === 1')
+        expect(upload.locator('[data-record-field="sample"]')).to_be_disabled()
+        upload.locator('[data-notebook-analyte]').select_option('Aβ42 oligomer')
+        page.wait_for_function('window.__companyNotebookRequests.length === 2')
+        page.evaluate(
+            """() => window.__companyNotebookRequests[1].resolve(new Response(JSON.stringify({
+              recent: {sample: '새 분석 대상 기록'},
+              profiles: [{id: 22, name: '새 프로파일', revision: 1, record: {sample: '새 프로파일 기록'}}]
+            }), {status: 200, headers: {'Content-Type': 'application/json'}}))"""
+        )
+        expect(upload.locator('[data-record-field="sample"]')).to_have_value('새 분석 대상 기록')
+        upload.locator('[data-record-field="sample"]').fill('응답 뒤 사용자 수정')
+        page.evaluate(
+            """() => window.__companyNotebookRequests[0].resolve(new Response(JSON.stringify({
+              recent: {sample: '늦게 도착한 이전 기록'},
+              profiles: [{id: 11, name: '이전 프로파일', revision: 1, record: {sample: '이전 값'}}]
+            }), {status: 200, headers: {'Content-Type': 'application/json'}}))"""
+        )
+        page.evaluate('new Promise(resolve => setTimeout(resolve, 0))')
+        expect(upload.locator('[data-record-field="sample"]')).to_have_value('응답 뒤 사용자 수정')
+        expect(upload.locator('[data-notebook-profile] option')).to_have_count(2)
+        expect(upload.locator('[data-notebook-profile] option').nth(1)).to_contain_text('새 프로파일')
+
+        upload.locator('[data-notebook-analyte]').select_option('TnI')
+        page.wait_for_function('window.__companyNotebookRequests.length === 3')
+        expect(upload.locator('[data-record-field="sample"]')).to_be_disabled()
+        page.evaluate(
+            """() => window.__companyNotebookRequests[2].resolve(new Response(
+              JSON.stringify({error: '불러오기 실패'}),
+              {status: 503, headers: {'Content-Type': 'application/json'}}
+            ))"""
+        )
+        expect(upload.locator('[data-notebook-status]')).to_contain_text('불러오기 실패')
+        expect(upload.locator('[data-notebook-save-profile]')).to_be_disabled()
+        error = page.evaluate(
+            """async () => {
+              try {
+                await IndexCalNotebook.serializeUpload();
+                return '';
+              } catch (caught) {
+                return caught.message;
+              }
+            }"""
+        )
+        assert '불러오지 못했습니다' in error
+
+        csrf = page.locator('#notebook-csrf').input_value()
+        batch_ids = []
+        for sample in ('첫 배치 기록', '둘째 배치 기록'):
+            created = page.request.post(
+                server + '/companies/1/batches',
+                form={'csrf_token': csrf, 'memo': ''},
+            )
+            assert created.ok
+            batch_id = created.json()['batch_id']
+            batch_ids.append(batch_id)
+            saved = page.request.post(
+                server + f'/batches/{batch_id}/notebook',
+                data={'analyte': 'TnI', 'profile_id': None, 'record': notebook_test_record(sample)},
+                headers={'X-CSRFToken': csrf},
+            )
+            assert saved.ok
+
+        page.evaluate('window.__holdBatchNotebook = true')
+        page.evaluate(f'void IndexCalNotebook.reloadBatch({batch_ids[0]})')
+        page.evaluate(f'void IndexCalNotebook.reloadBatch({batch_ids[1]})')
+        page.wait_for_function('window.__batchNotebookRequests.length === 2')
+        page.evaluate(
+            """() => window.__batchNotebookRequests[1].resolve(new Response(JSON.stringify({
+              id: 202, analyte: '', profile_id: null, record: {sample: '둘째 응답'}
+            }), {status: 200, headers: {'Content-Type': 'application/json'}}))"""
+        )
+        current = page.locator('[data-notebook-editor="current"]')
+        expect(current.locator('[data-record-field="sample"]')).to_have_value('둘째 응답')
+        page.evaluate(
+            """() => window.__batchNotebookRequests[0].resolve(new Response(JSON.stringify({
+              id: 101, analyte: '', profile_id: null, record: {sample: '늦은 첫째 응답'}
+            }), {status: 200, headers: {'Content-Type': 'application/json'}}))"""
+        )
+        page.evaluate('new Promise(resolve => setTimeout(resolve, 0))')
+        expect(current).to_have_attribute('data-batch-id', str(batch_ids[1]))
+        expect(current.locator('[data-record-field="sample"]')).to_have_value('둘째 응답')
+
+        page.evaluate(f'void IndexCalNotebook.reloadBatch({batch_ids[0]})')
+        page.wait_for_function('window.__batchNotebookRequests.length === 3')
+        page.evaluate(
+            """() => window.__batchNotebookRequests[2].resolve(new Response(
+              JSON.stringify({error: '배치 불러오기 실패'}),
+              {status: 503, headers: {'Content-Type': 'application/json'}}
+            ))"""
+        )
+        expect(current.locator('[data-notebook-controls]')).to_have_attribute('disabled', '')
+        expect(current.locator('[data-notebook-status]')).to_contain_text('저장할 수 없습니다')
+
+        page.evaluate(
+            """() => {
+              window.__holdCompanyNotebook = false;
+              window.__holdBatchNotebook = false;
+            }"""
+        )
+        assert page.evaluate(f'IndexCalNotebook.reloadBatch({batch_ids[1]})') is True
+        page.locator('#batch-notebook-panel').evaluate('panel => { panel.open = true; }')
+        current.locator('[data-record-field="sample"]').fill('저장 응답 대기 중')
+        page.evaluate('window.__holdNotebookSave = true')
+        current.locator('[data-notebook-save-record]').click()
+        page.wait_for_function('window.__notebookSaveRequests.length === 1')
+        assert page.evaluate(f'IndexCalNotebook.reloadBatch({batch_ids[0]})') is True
+        page.evaluate(
+            """() => window.__notebookSaveRequests[0].resolve(new Response(
+              JSON.stringify({id: 999}),
+              {status: 200, headers: {'Content-Type': 'application/json'}}
+            ))"""
+        )
+        expect(current.locator('[data-notebook-controls]')).not_to_have_attribute('disabled', '')
+        expect(current).to_have_attribute('data-batch-id', str(batch_ids[0]))
+        expect(current.locator('[data-record-field="sample"]')).to_have_value('첫 배치 기록')
+        page.evaluate('''() => {
+          const original = window.fetch.bind(window);
+          window.fetch = (input, options = {}) => {
+            if (String(input).endsWith('/notebook/profiles') && options.method === 'POST') {
+              return new Promise(resolve => { window.releaseProfile = resolve; });
+            }
+            return original(input, options);
+          };
+        }''')
+        current.locator('[data-notebook-profile-name]').fill('이전 배치 프로파일')
+        current.locator('[data-notebook-save-profile]').click()
+        page.wait_for_function('typeof window.releaseProfile === "function"')
+        expect(current.locator('[data-notebook-controls]')).to_have_attribute('disabled', '')
+        assert page.evaluate(f'IndexCalNotebook.reloadBatch({batch_ids[1]})') is True
+        page.evaluate('''() => window.releaseProfile(new Response(JSON.stringify({
+          id: 999, name: '이전 배치 프로파일', revision: 1, record: {sample: '이전 값'}
+        }), {status: 200, headers: {'Content-Type': 'application/json'}}))''')
+        expect(current.locator('[data-notebook-profile]')).to_have_value('')
+        expect(current.locator('[data-record-field="sample"]')).to_have_value('둘째 배치 기록')
+        browser.close()
+
+
+def test_browser_shared_archive_review_and_withdrawal(server):
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page()
+        register(page, server, '공동 보관함 테스트')
+        data = synthetic_log()
+        page.locator('#log-files').set_input_files([
+            {'name': f'LOG_{i}_CH1_20261208_170000.csv', 'mimeType': 'text/csv', 'buffer': data}
+            for i in (1, 2)
+        ])
+        page.locator('#analysis-submit').click()
+        expect(page.locator('#result-rows tr[data-item-id]')).to_have_count(2, timeout=30000)
+        csrf = page.locator('#notebook-csrf').input_value()
+        response = page.request.post(server + '/batches/1/notebook',
+                                     data={'analyte': 'TnI', 'profile_id': None, 'record': notebook_test_record('보관 자료')},
+                                     headers={'X-CSRFToken': csrf})
+        assert response.ok
+        review = page.locator('#batch-review-panel')
+        review.locator('summary').click()
+        review.locator('[data-review-refresh]').click()
+        expect(review.locator('[data-review-analyte]')).to_contain_text('TnI')
+        expect(review.locator('[data-review-include]')).to_have_count(2)
+        review.locator('[data-review-include]').last.uncheck()
+        review.locator('[data-review-reason]').last.fill('사용자 제외')
+        review.locator('[data-review-submit]').click()
+        expect(review.locator('[data-review-status]')).to_contain_text('검토를 완료')
+        review.locator('[data-share-item]').first.check()
+        expect(review.locator('[data-share-submit]')).to_be_enabled()
+        review.locator('[data-review-include]').first.uncheck()
+        expect(review.locator('[data-share-submit]')).to_be_disabled()
+        review.locator('[data-review-include]').first.check()
+        review.locator('[data-review-submit]').click()
+        expect(review.locator('[data-review-status]')).to_contain_text('검토를 완료')
+        review.locator('[data-share-item]').first.check()
+        review.locator('[data-share-submit]').click()
+        expect(review.locator('[data-withdraw-submit]')).to_have_count(1)
+        expect(review.locator('[data-share-item]').first).to_be_disabled()
+        reader = browser.new_page()
+        reader.goto(server + '/shared')
+        expect(reader.locator('[data-shared-rows] tr[data-copy-id]')).to_have_count(1)
+        reader.locator('#shared-analyte-filter').select_option('TnI')
+        reader.locator('[data-shared-rows] tr button').click()
+        expect(reader.locator('[data-detail-notebook]')).to_contain_text('보관 자료')
+        with reader.expect_download() as download:
+            reader.locator('[data-detail-download]').click()
+        assert download.value.path().read_bytes() == data
+        page.evaluate('''() => {
+          const original = window.fetch.bind(window);
+          window.fetch = (input, options = {}) => {
+            if (String(input).endsWith('/withdraw') && options.method === 'POST') {
+              return new Promise((resolve, reject) => {
+                window.releaseWithdraw = () => original(input, options).then(resolve, reject);
+              });
+            }
+            return original(input, options);
+          };
+        }''')
+        review.locator('[data-active-copies] input').fill('등록 철회 테스트')
+        review.locator('[data-withdraw-submit]').click()
+        page.wait_for_function('typeof window.releaseWithdraw === "function"')
+        page.evaluate('''() => {
+          for (const pending of [true, false]) document.dispatchEvent(new CustomEvent('indexcal:review-change', {detail: {batchId: 1, pending}}));
+        }''')
+        expect(review.locator('[data-withdraw-submit]')).to_have_count(1)
+        page.evaluate('window.releaseWithdraw(); void 0')
+        expect(review.locator('[data-withdraw-submit]')).to_have_count(0)
+        reader.reload()
+        expect(reader.locator('[data-shared-rows] tr[data-copy-id]')).to_have_count(0)
+        expect(reader.locator('[data-shared-empty]')).to_be_visible()
+        reader.close()
+        browser.close()
+
+
+def test_browser_shared_comparison_and_validation_workspace(server, tmp_path):
+    import sqlite3
+    from werkzeug.security import generate_password_hash
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page(accept_downloads=True)
+        errors = []
+        page.on('pageerror', lambda error: errors.append(str(error)))
+        register(page, server, '비교 저장 테스트')
+        page.locator('#log-files').set_input_files([
+            {'name': f'LOG_{i}_CH1_20261208_170000.csv', 'mimeType': 'text/csv', 'buffer': synthetic_log(160 + i)}
+            for i in (1, 2)
+        ])
+        for i in range(2):
+            concentration(page, i, i)
+        page.locator('#analysis-submit').click()
+        expect(page.locator('#result-rows tr[data-item-id]')).to_have_count(2)
+        csrf = page.locator('#notebook-csrf').input_value()
+        headers = {'X-CSRFToken': csrf}
+        assert page.request.post(server + '/batches/1/notebook', data={'analyte': 'TnI', 'profile_id': None, 'record': notebook_test_record('보존 기록')}, headers=headers).ok
+        state = page.request.get(server + '/batches/1/review').json()
+        review = page.request.post(server + '/batches/1/review', data={'excluded': [], 'review_token': state['review_token']}, headers=headers).json()
+        share = page.request.post(server + '/batches/1/share', data={'review_id': review['review_id'], 'item_ids': [item['item_id'] for item in review['items']]}, headers=headers)
+        assert share.ok
+        copy_ids = share.json()['copy_ids']
+        page.goto(server + '/shared')
+        page.locator('#shared-analyte-filter').select_option('TnI')
+        expect(page.locator('[data-shared-select]')).to_have_count(2)
+        page.locator('[data-shared-select-all]').check()
+        page.locator('[data-comparison-metric]').select_option('index_original')
+        page.locator('[data-comparison-min]').fill('1')
+        page.locator('[data-comparison-preview]').click()
+        expect(page.locator('[data-comparison-results]')).to_be_visible()
+        expect(page.locator('[data-comparison-common]')).to_contain_text('1')
+        expect(page.locator('[data-comparison-members] tr')).to_have_count(2)
+        expect(page.locator('[data-comparison-save]')).to_be_enabled()
+        page.locator('[data-comparison-save]').click()
+        expect(page.locator('[data-comparison-saved]')).to_be_visible()
+        with page.expect_download() as download:
+            page.locator('[data-comparison-csv]').click()
+        with open(download.value.path(), encoding='utf-8-sig', newline='') as stream:
+            rows = list(csv.DictReader(stream))
+        assert len(rows) == 2
+        assert [row['in_range'] for row in rows].count('True') == 1
+        assert [row['range_common_valid'] for row in rows].count('True') == 1
+        page.locator('[data-comparison-workspace]').click()
+        assert 'record_id=' in page.url
+        expect(page.locator('[data-preview-panel]')).to_be_visible()
+        expect(page.locator('[data-preview-origin]')).to_contain_text('저장')
+        expect(page.locator('[data-result-rows] tr')).to_have_count(2)
+        expect(page.locator('[data-preview-common]')).to_contain_text('1')
+        record_id = page.url.split('record_id=')[1].split('&')[0]
+        page.goto(server + f'/validation?analyte=%20TnI%20&record_id={record_id}')
+        expect(page.locator('[data-analyte]')).to_have_value('TnI')
+        expect(page.locator('[data-preview-origin]')).to_contain_text('저장')
+        with sqlite3.connect(tmp_path / 'indexcal.sqlite3') as db:
+            db.execute('INSERT INTO operator_credentials (id,password_hash,credential_epoch) VALUES (1,?,1)',
+                       (generate_password_hash('browser-operator-password'),))
+        page.locator('[data-operator-password]').fill('browser-operator-password')
+        page.locator('[data-operator-unlock]').click()
+        expect(page.locator('[data-operator-lock]')).to_be_enabled()
+        expect(page.locator('[data-preview-origin]')).to_contain_text('저장')
+        assert f'record_id={record_id}' in page.url
+        page.locator('[data-operator-lock]').click()
+        expect(page.locator('[data-operator-unlock]')).to_be_enabled()
+        expect(page.locator('[data-preview-origin]')).to_contain_text('저장')
+        assert f'record_id={record_id}' in page.url
+        page.goto(server + '/validation?company_id=1&analyte=TnI')
+        expect(page.locator('[data-member-rows] input[type=checkbox]')).to_have_count(2)
+        page.locator('[data-member-rows] input[type=checkbox]').first.check()
+        page.locator('[data-metric]').select_option('index_k_adjusted')
+        page.locator('[data-add-candidate]').click()
+        page.locator('[data-candidate-number]').fill('0.5')
+        page.locator('[data-comparison-name]').fill('저장 판본')
+        page.locator('[data-preview]').click()
+        expect(page.locator('[data-preview-panel]')).to_be_visible()
+        page.locator('[data-save]').click()
+        expect(page.locator('[data-preview-origin]')).to_contain_text('저장')
+        confirm = page.locator('[data-confirmations] button').first
+        expect(confirm).to_be_enabled()
+        page.once('dialog', lambda dialog: dialog.accept())
+        confirm.click()
+        expect(page.locator('[data-setting-count]')).to_have_text('1건')
+        page.locator('[data-member-rows] input[type=checkbox]').first.check()
+        recalc = page.locator('[data-recalculate-setting]')
+        expect(recalc).to_be_enabled()
+        page.once('dialog', lambda dialog: dialog.accept())
+        recalc.click()
+        expect(page.locator('[data-job-count]')).to_have_text('1건')
+        page.set_viewport_size({'width': 400, 'height': 900})
+        page.wait_for_function('document.documentElement.scrollWidth <= window.innerWidth + 1')
+        expect(page.locator('[data-analyte]')).to_be_visible()
+        expect(page.locator('[data-preview]')).to_be_visible()
+        assert not errors, errors
         browser.close()

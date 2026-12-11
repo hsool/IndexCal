@@ -13,7 +13,17 @@ from indexcal.auth import create_company, lock, unlock
 from indexcal.calc.indices import analyze
 from indexcal.calc.logio import parse_log
 from indexcal.db import db_session, write_session
-from indexcal.models import AnalysisRun, Batch, BatchItem, Scenario, SourceLog
+from indexcal.models import (
+    AnalysisRun,
+    Batch,
+    BatchItem,
+    BatchSettingPin,
+    DerivedResult,
+    Scenario,
+    SettingRevision,
+    SourceLog,
+)
+from indexcal.notebook import save_batch_notebook
 from indexcal.scenarios import (
     build_scenario,
     list_scenarios,
@@ -22,6 +32,7 @@ from indexcal.scenarios import (
     uncorrected_indices,
 )
 from indexcal.services import (
+    create_analysis_batch,
     publish_manual,
     reanalyze,
     set_batch_visibility,
@@ -82,6 +93,134 @@ def _upload_runs(
         ).all()
     assert all(run_id is not None for run_id in run_ids)
     return batch_id, [int(run_id) for run_id in run_ids]
+
+
+def test_batch_settings_are_pinned_across_chunks_and_reanalysis_is_current(app, monkeypatch):
+    with app.test_request_context("/"):
+        company_id = _create_company("pinned-settings")
+        with write_session() as db:
+            first = SettingRevision(
+                company_id=company_id,
+                analyte="troponin",
+                metric="index_k_adjusted",
+                value={"gamma": 0.4},
+                version=1,
+                actor=f"company:{company_id}",
+            )
+            db.add(first)
+            db.flush()
+            first_setting_id = first.id
+
+        batch_id = create_analysis_batch(
+            company_id,
+            notebook={
+                "analyte": "troponin",
+                "profile_id": None,
+                "record": {},
+            },
+        )
+        with write_session() as db:
+            second = SettingRevision(
+                company_id=company_id,
+                analyte="troponin",
+                metric="index_k_adjusted",
+                value={"gamma": 0.2},
+                version=2,
+                actor=f"company:{company_id}",
+            )
+            db.add(second)
+            db.flush()
+            second_setting_id = second.id
+
+        upload_analysis(
+            company_id,
+            None,
+            [
+                {
+                    "filename": _filename("23003560002", "CH1", 0),
+                    "raw": _cardiac_log(),
+                }
+            ],
+            batch_id=batch_id,
+        )
+        upload_analysis(
+            company_id,
+            None,
+            [
+                {
+                    "filename": _filename("23003560002", "CH1", 1),
+                    "raw": _cardiac_log(170.0, 194.0),
+                }
+            ],
+            batch_id=batch_id,
+        )
+
+        with db_session() as db:
+            pin = db.get(BatchSettingPin, batch_id)
+            assert pin.analyte == "troponin"
+            assert pin.setting_ids == [first_setting_id]
+            run_ids = db.scalars(
+                select(BatchItem.run_id)
+                .where(BatchItem.batch_id == batch_id)
+                .order_by(BatchItem.id)
+            ).all()
+            derived = db.scalars(
+                select(DerivedResult)
+                .where(DerivedResult.run_id.in_(run_ids))
+                .order_by(DerivedResult.run_id)
+            ).all()
+            assert [row.setting_id for row in derived] == [
+                first_setting_id,
+                first_setting_id,
+            ]
+            assert all(row.error is None for row in derived)
+            assert all(
+                row.details["setting_value"] == {"gamma": 0.4}
+                for row in derived
+            )
+            assert all(row.details["actual_value"] == row.value for row in derived)
+
+        child_id = reanalyze(int(run_ids[0]), None)
+        with db_session() as db:
+            assert db.get(BatchSettingPin, batch_id).setting_ids == [first_setting_id]
+            child_derived = db.scalar(
+                select(DerivedResult).where(DerivedResult.run_id == child_id)
+            )
+            assert child_derived.setting_id == second_setting_id
+            assert child_derived.details["setting_value"] == {"gamma": 0.2}
+
+        with write_session() as db:
+            other = SettingRevision(company_id=company_id, analyte='other category', metric='index_k_adjusted',
+                                    value={'gamma': 0.7}, version=1, actor=f'company:{company_id}')
+            db.add(other)
+            db.flush()
+            other_setting_id = other.id
+        classified = save_batch_notebook(batch_id, {'analyte': 'other category', 'profile_id': None, 'record': {}})
+        _, failed_ids = upload_analysis(company_id, None, [{'filename': _filename('23003560002', 'CH1', 2), 'raw': b'invalid'}],
+                                        batch_id=batch_id, return_items=True)
+        upload_analysis(company_id, None, [{'filename': _filename('23003560002', 'CH1', 2), 'raw': _cardiac_log(),
+                                            'retry_item_id': failed_ids[0]}], batch_id=batch_id)
+        with db_session() as db:
+            retry_run = db.get(BatchItem, failed_ids[0]).run_id
+            retry_derived = db.scalar(select(DerivedResult).where(DerivedResult.run_id == retry_run))
+            assert retry_derived.setting_id == first_setting_id
+            assert retry_derived.details['provenance']['analyte'] == 'troponin'
+            assert retry_derived.details['provenance']['notebook_analyte'] == 'other category'
+            assert retry_derived.details['provenance']['notebook_revision_id'] == classified['id']
+
+        recategorized_child = reanalyze(int(run_ids[0]), None)
+        with db_session() as db:
+            derived = db.scalar(select(DerivedResult).where(DerivedResult.run_id == recategorized_child))
+            assert derived.setting_id == other_setting_id
+            assert derived.details['provenance']['analyte'] == 'other category'
+        from indexcal import validation
+        monkeypatch.setattr(validation, 'evaluate_member', lambda *_args: {'value': None, 'error': 'synthetic display failure', 'details': {}})
+        failed_child = reanalyze(int(run_ids[0]), None)
+        with db_session() as db:
+            assert db.get(AnalysisRun, failed_child).status == 'succeeded'
+            assert db.get(AnalysisRun, failed_child).result is not None
+            derived = db.scalar(select(DerivedResult).where(DerivedResult.run_id == failed_child))
+            assert derived.value is None and derived.error == 'synthetic display failure'
 
 
 def test_scenario_matches_production_analysis_and_save_is_immutable(app):
@@ -458,7 +597,7 @@ def test_list_filters_visibility_before_applying_newest_fifty_cap(app):
         )
 
 
-def test_v3_migrates_scenario_and_experimental_tables_and_corrupt_v5_is_not_repaired(app):
+def test_v3_migrates_scenario_and_experimental_tables_and_corrupt_v7_is_not_repaired(app):
     database_path = app.config["DATA_DIR"] / "indexcal.sqlite3"
     app.extensions["indexcal_engine"].dispose()
     with sqlite3.connect(database_path) as connection:
@@ -477,7 +616,7 @@ def test_v3_migrates_scenario_and_experimental_tables_and_corrupt_v5_is_not_repa
     with sqlite3.connect(database_path) as connection:
         assert connection.execute(
             "SELECT version FROM indexcal_schema_version"
-        ).fetchone() == (5,)
+        ).fetchone() == (7,)
         assert connection.execute(
             "SELECT name FROM sqlite_master "
             "WHERE type = 'table' AND name = 'calibration_scenarios'"
@@ -485,7 +624,7 @@ def test_v3_migrates_scenario_and_experimental_tables_and_corrupt_v5_is_not_repa
 
     upgraded.extensions["indexcal_engine"].dispose()
     with sqlite3.connect(database_path) as connection:
-        connection.execute("DROP TABLE calibration_scenarios")
+        connection.execute("DROP TABLE recalculation_jobs")
     with pytest.raises(RuntimeError, match="schema is incomplete"):
         create_app(
             {

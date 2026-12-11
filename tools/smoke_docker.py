@@ -93,24 +93,58 @@ def main():
             assert record['experimental_method_version'] and record['experimental_created_at']
             assert hashlib.sha256(page.request.get(url + raw_path).body()).hexdigest() == expected_hash
             expect(page.locator('#raw-plot .plotly')).to_be_visible(timeout=15000)
+            page.goto(url + '/batches/1')
+            headers = {'X-CSRFToken': page.locator('#notebook-csrf').input_value()}
+
+            def post(path, data):
+                response = page.request.post(url + path, data=data, headers=headers)
+                assert response.ok, f'{path}: {response.status}'
+                return response.json()
+
+            note_path = '/batches/1/notebook'
+            post(note_path, {'analyte': 'Archive smoke', 'profile_id': None, 'record': {'sample': 'Archived record'}})
+            review_path = '/batches/1/review'
+            review = page.request.get(url + review_path).json()
+            approved = post(review_path, {'excluded': [], 'review_token': review['review_token']})
+            shared = post('/batches/1/share', {'review_id': approved['review_id'], 'item_ids': [approved['items'][0]['item_id']]})
+            copy_id = shared['copy_ids'][0]
+            copy_path = f'/shared/copies/{copy_id}'
+            scope = '?analyte=Archive%20smoke'
+            request_payload = {'metric': 'index_original', 'member_ids': [copy_id], 'candidates': [], 'name': 'Smoke archive', 'concentration_range': {'minimum': 0, 'maximum': 0}}
+            preview = post('/validation/preview' + scope, request_payload)
+            saved = post('/validation/records' + scope, {**request_payload, 'preview_token': preview['preview_token']})
+            saved_path = f"/validation/records/{saved['id']}" + scope
+            copy_snapshot = page.request.get(url + copy_path).json()
+            note_snapshot = page.request.get(url + note_path).json()
+
+            def verify_archive(base_url):
+                assert page.request.get(base_url + note_path).json() == note_snapshot
+                assert page.request.get(base_url + copy_path).json() == copy_snapshot
+                assert page.request.get(base_url + saved_path).json() == saved
+                assert hashlib.sha256(page.request.get(base_url + copy_path + '/download').body()).hexdigest() == expected_hash
+
+            verify_archive(url)
             docker('exec', tag, 'python', '-m', 'indexcal.admin', 'backup', '/data/smoke-backup.sqlite3')
             docker('restart', tag)
             url = wait_ready(tag)
             assert page.request.get(url + export_path).body() == initial
             assert page.request.get(url + scenario_path).json() == scenario_snapshot
+            verify_archive(url)
             remove(tag)
             url = start(tag, volume)
             assert page.request.get(url + export_path).body() == initial
             assert page.request.get(url + scenario_path).json() == scenario_snapshot
+            verify_archive(url)
             docker('run', '--rm', '--user', '0:0', '-v', f'{volume}:/source:ro', '-v', f'{restored}:/data', '--entrypoint', 'sh', args.image, '-c', 'cp /source/smoke-backup.sqlite3 /data/indexcal.sqlite3 && chown 99:100 /data/indexcal.sqlite3')
             restored_url = start(tag + '-restore', restored)
             assert page.request.get(restored_url + export_path).body() == initial
             assert page.request.get(restored_url + scenario_path).json() == scenario_snapshot
+            verify_archive(restored_url)
             assert hashlib.sha256(page.request.get(restored_url + raw_path).body()).hexdigest() == expected_hash
             page.goto(restored_url + run_path)
             expect(page.locator('#raw-plot .plotly')).to_be_visible(timeout=15000)
             browser.close()
-        print('PASS: Docker image, actual LOG upload, four-index chart, derived record, raw hash, scenario snapshot, restart, recreate, online backup and new-volume restore')
+        print('PASS: Docker image, LOG upload, four-index chart, raw hash, scenario and notebook snapshots, shared archive and saved range, restart, recreate, online backup and new-volume restore')
     finally:
         for name in containers.copy():
             remove(name)

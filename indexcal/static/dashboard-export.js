@@ -3,9 +3,9 @@
   if(!dashboard)return;
   const buttons=[['csv',document.querySelector('#export-selected-csv')],['xlsx',document.querySelector('#export-selected-xlsx')]];
   function selected(){return window.IndexCalDashboard.selectedRows();}
-  function refresh(){const rows=selected();for(const [,button] of buttons)if(button)button.disabled=!rows.length||rows.length>2000;
+  function refresh(){const rows=selected(),view=window.IndexCalDashboard.resultView();for(const [,button] of buttons)if(button){button.disabled=!rows.length||rows.length>2000;button.dataset.exportView=view;}
     for(const link of dashboard.querySelectorAll('[data-batch-export]')){
-      const href=new URL(link.href,location.href);href.searchParams.set('view',window.IndexCalDashboard.resultView());link.href=href;
+      const href=new URL(link.href,location.href);href.searchParams.set('view',view);link.href=href;link.dataset.exportView=view;
     }
   }
   for(const [format,button] of buttons){
@@ -21,5 +21,6 @@
       document.body.append(form);form.submit();form.remove();
     });
   }
-  document.addEventListener('indexcal:selection',refresh);window.addEventListener('indexcal:selection',refresh);refresh();
+  document.addEventListener('indexcal:selection',refresh);window.addEventListener('indexcal:selection',refresh);
+  document.querySelector('#result-view')?.addEventListener('change',refresh);refresh();
 })();

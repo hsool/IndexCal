@@ -1,0 +1,226 @@
+{% extends 'base.html' %}
+{% block title %}공동 자료 · IndexCal{% endblock %}
+{% block content %}
+<link rel="stylesheet" href="{{ url_for('static', filename='shared-comparison.css') }}">
+<div class="toolbar page-toolbar">
+  <h1>공동 자료 보관함</h1>
+  <span class="muted">검토 후 등록된 독립 사본 · 원본 보존값과 공통 계산값은 서로 변경하지 않습니다.</span>
+  <span class="spacer"></span>
+  <label class="shared-filter" for="shared-analyte-filter">
+    <span>분석 대상</span>
+    <select id="shared-analyte-filter">
+      <option value="">분석 대상 선택</option>
+    </select>
+  </label>
+</div>
+
+<input type="hidden" id="shared-csrf" value="{{ csrf_token() }}">
+<section id="shared-archive"
+         data-records-url="{{ url_for('web.shared_records') }}"
+         data-copy-url-template="{{ url_for('web.shared_copy', copy_id=0) }}"
+         data-download-url-template="{{ url_for('web.shared_copy_download', copy_id=0) }}">
+  <section class="panel shared-list-panel">
+    <div class="panel-head">
+      <h2>등록 당시 원본 분석값</h2>
+      <span class="chip" data-shared-count>불러오는 중</span>
+      <span class="spacer"></span>
+      <span class="muted" role="status" aria-live="polite" data-shared-status></span>
+    </div>
+    <p class="panel-body shared-archive-note">
+      아래 값은 각 연구실이 등록한 시점의 독립 사본입니다. 공통 계산 비교에는 체크한 사본만 사용하며,
+      원본 보존값을 덮어쓰지 않습니다.
+    </p>
+    <div class="table-wrap">
+      <table class="shared-records-table">
+        <thead>
+          <tr>
+            <th class="shared-select-cell">
+              <span>비교</span>
+              <input type="checkbox" data-shared-select-all aria-label="현재 보이는 공동 사본 모두 선택">
+            </th>
+            <th>분석 대상</th>
+            <th>연구실 · 출처</th>
+            <th>파일</th>
+            <th>시료 메타데이터</th>
+            <th class="num">NormRSF</th>
+            <th class="num">K-adj RSF</th>
+            <th class="num">Soft-K RSF</th>
+            <th class="num">ΔT50</th>
+            <th>등록 시각 (KST)</th>
+            <th><span class="visually-hidden">상세</span></th>
+          </tr>
+        </thead>
+        <tbody data-shared-rows></tbody>
+      </table>
+    </div>
+    <div class="shared-empty" data-shared-empty hidden>등록된 공동 자료가 없습니다.</div>
+  </section>
+
+  <section id="shared-comparison"
+           class="panel shared-comparison-panel"
+           data-data-url="{{ url_for('validation_web.data') }}"
+           data-preview-url="{{ url_for('validation_web.preview') }}"
+           data-records-url="{{ url_for('validation_web.save') }}"
+           data-export-url-template="{{ url_for('validation_web.export_record', record_id=0) }}"
+           data-workspace-url="/validation">
+    <div class="panel-head">
+      <h2>공통 계산 기준 비교</h2>
+      <span class="chip" data-comparison-selection>0개 선택</span>
+      <span class="spacer"></span>
+      <span class="muted" role="status" aria-live="polite" data-comparison-status></span>
+    </div>
+    <div class="panel-body shared-comparison-intro">
+      <p>
+        같은 분석 대상의 선택 사본을 서버의 현재 공통 설정(미확정 시 기존 기본값)으로 다시 계산합니다.
+        후보 설정 추천이나 자동 최적화는 하지 않습니다.
+      </p>
+      <p class="muted">
+        수치는 연구용 비교이며 임상적 성능이나 우월성을 판정하지 않습니다. 첫 번째로 선택한 사본의
+        연구실·배치를 차이 계산의 참조 그룹으로 사용합니다.
+      </p>
+    </div>
+    <div class="panel-body shared-comparison-controls">
+      <label>
+        공통 계산 지표
+        <select data-comparison-metric>
+          <option value="index_original">NormRSF</option>
+          <option value="index_k_adjusted">K-adj RSF</option>
+          <option value="index_soft_k">Soft-K RSF</option>
+          <option value="index_t50">T50</option>
+        </select>
+      </label>
+      <label>
+        비교 기록 이름
+        <input type="text" maxlength="120" data-comparison-name placeholder="예: TnI 공동 사본 기준 비교">
+      </label>
+      <fieldset class="shared-range">
+        <legend>농도 범위 (선택)</legend>
+        <label>
+          최솟값
+          <input type="number" step="any" data-comparison-min placeholder="제한 없음">
+        </label>
+        <label>
+          최댓값
+          <input type="number" step="any" data-comparison-max placeholder="제한 없음">
+        </label>
+      </fieldset>
+      <div class="shared-comparison-actions">
+        <button type="button" data-comparison-preview disabled>선택 사본 비교</button>
+        <button type="button" class="secondary" data-comparison-save disabled>비교 기록 저장</button>
+      </div>
+      <p class="muted shared-access-note" data-comparison-access></p>
+    </div>
+
+    <div data-comparison-results hidden>
+      <div class="panel-body shared-scope-grid">
+        <dl><dt>분석 대상</dt><dd data-comparison-analyte>—</dd></dl>
+        <dl><dt>공통 계산 기준</dt><dd data-comparison-baseline>—</dd></dl>
+        <dl><dt>적용 농도 범위</dt><dd data-comparison-range>—</dd></dl>
+        <dl><dt>단위</dt><dd data-comparison-units>—</dd></dl>
+        <dl><dt>범위 내 유효 사본</dt><dd data-comparison-common>—</dd></dl>
+        <dl><dt>전체 계산 유효 사본</dt><dd data-comparison-calculation-valid>—</dd></dl>
+        <dl><dt>차이 참조 그룹</dt><dd data-comparison-reference>—</dd></dl>
+        <dl><dt>공통 농도 수준</dt><dd data-comparison-levels>—</dd></dl>
+        <dl><dt>미리보기 생성 시각</dt><dd data-comparison-created>—</dd></dl>
+      </div>
+      <div class="panel-body">
+        <div class="shared-comparison-chart" data-comparison-chart aria-label="공동 사본 개별값과 농도별 평균 그래프"></div>
+        <p class="muted shared-chart-note">
+          점은 실제 개별 사본 값, 선과 큰 표식은 농도별 평균, 오차 막대는 표본 SD입니다.
+          오류 또는 누락값은 표에서 null로 보존하며 그래프에서는 표시하지 않습니다.
+        </p>
+      </div>
+
+      <div class="panel-head">
+        <h3>연구실 · 배치 · 단위별 회귀와 탐색적 LOD</h3>
+      </div>
+      <div class="table-wrap">
+        <table class="shared-comparison-summary-table">
+          <thead>
+            <tr>
+              <th>연구실 · 배치</th><th>단위</th><th class="num">n</th><th class="num">농도 수준</th>
+              <th class="num">기울기</th><th class="num">절편</th><th class="num">R²</th><th class="num">탐색적 LOD</th>
+            </tr>
+          </thead>
+          <tbody data-comparison-groups></tbody>
+        </table>
+      </div>
+
+      <div class="panel-head">
+        <h3>농도 수준별 평균 · 표본 SD · CV</h3>
+      </div>
+      <div class="table-wrap">
+        <table class="shared-comparison-level-table">
+          <thead>
+            <tr>
+              <th>연구실 · 배치</th><th class="num">농도</th><th>단위</th><th class="num">n</th>
+              <th class="num">평균</th><th class="num">표본 SD</th><th class="num">CV (%)</th>
+              <th class="num">참조 그룹 대비 평균 차이</th>
+            </tr>
+          </thead>
+          <tbody data-comparison-levels-table></tbody>
+        </table>
+      </div>
+
+      <div class="panel-head">
+        <h3>비교에 사용한 개별 사본과 원래 시료 메타데이터</h3>
+      </div>
+      <div class="table-wrap">
+        <table class="shared-comparison-member-table">
+          <thead>
+            <tr>
+              <th>사본 ID</th><th>연구실 · 배치</th><th>파일 · 원본 출처</th><th>원래 시료 기록</th>
+              <th class="num">농도</th><th>단위</th><th class="num">공통 계산값</th><th>범위 · 오류</th>
+            </tr>
+          </thead>
+          <tbody data-comparison-members></tbody>
+        </table>
+      </div>
+
+      <div class="panel-body shared-save-result" data-comparison-saved hidden>
+        <strong data-comparison-saved-label></strong>
+        <a class="button secondary mini" data-comparison-csv href="#">CSV</a>
+        <a class="button secondary mini" data-comparison-xlsx href="#">XLSX</a>
+        <a class="button secondary mini" data-comparison-workspace href="#">전용 검증 화면에서 열기</a>
+      </div>
+    </div>
+  </section>
+
+  <section class="panel shared-detail-panel" data-shared-detail hidden>
+    <div class="panel-head shared-detail-head">
+      <h2 data-detail-title>등록 당시 원본 사본 상세</h2>
+      <span class="chip" data-detail-analyte></span>
+      <span class="spacer"></span>
+      <a class="button secondary mini" data-detail-download href="#">원본 LOG 다운로드</a>
+      <button type="button" class="secondary mini" data-detail-close>닫기</button>
+    </div>
+    <div class="panel-body shared-detail-summary" data-detail-summary></div>
+    <div class="table-wrap">
+      <table class="shared-metric-table">
+        <thead>
+          <tr><th>지표</th><th class="num">값</th><th>계산 정보</th></tr>
+        </thead>
+        <tbody data-detail-metrics></tbody>
+      </table>
+    </div>
+    <div class="panel-body shared-notebook-summary" data-detail-notebook></div>
+    <details class="shared-json-details">
+      <summary>분석 결과 전체 값</summary>
+      <pre data-detail-result></pre>
+    </details>
+    <details class="shared-json-details">
+      <summary>실험 기록 전체 값</summary>
+      <pre data-detail-notebook-json></pre>
+    </details>
+    <details class="shared-json-details">
+      <summary>보정 · 복구 · 계산 판본</summary>
+      <pre data-detail-provenance></pre>
+    </details>
+  </section>
+</section>
+
+<script src="{{ url_for('web.plotly_js') }}" defer></script>
+<script src="{{ url_for('static', filename='statistics.js') }}" defer></script>
+<script src="{{ url_for('static', filename='shared-records.js') }}" defer></script>
+<script src="{{ url_for('static', filename='shared-comparison.js') }}" defer></script>
+{% endblock %}

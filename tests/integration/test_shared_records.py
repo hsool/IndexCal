@@ -1,0 +1,424 @@
+import hashlib
+import io
+import re
+from datetime import datetime, timedelta
+
+import numpy as np
+import pytest
+from sqlalchemy import select
+
+from indexcal import create_app
+from indexcal.db import db_session, write_session
+from indexcal.models import (
+    AnalysisRun,
+    Batch,
+    BatchItem,
+    NotebookRevision,
+    SharedCopy,
+    SharedEvent,
+    SourceLog,
+)
+from indexcal.services import shared_copies_for_ids
+
+
+@pytest.fixture
+def app(tmp_path):
+    return create_app(
+        {
+            "DATA_DIR": tmp_path,
+            "SECRET_KEY": "test-key",
+            "TESTING": True,
+            "SESSION_COOKIE_SECURE": False,
+        }
+    )
+
+
+def csrf_token(client):
+    return re.search(
+        rb'name="csrf_token" value="([^"]+)"', client.get("/").data
+    ).group(1).decode()
+
+
+def post_form(client, path, data=None):
+    return client.post(
+        path,
+        data={"csrf_token": csrf_token(client), **(data or {})},
+    )
+
+
+def post_json(client, path, payload):
+    return client.post(
+        path,
+        json=payload,
+        headers={"X-CSRFToken": csrf_token(client)},
+    )
+
+
+def create_company(client, name):
+    response = post_form(
+        client,
+        "/companies",
+        {"name": name, "password": f"passphrase-{name}"},
+    )
+    assert response.status_code == 302
+    return int(response.location.split("/")[2])
+
+
+def make_log():
+    t = np.arange(0.0, 405.0)
+    y = 2000 + 48000 / (1 + np.exp(-0.03 * (t - 180)))
+    start = datetime(2026, 12, 8, 17)
+    rows = ["DATE,TIME,SEQ_NUM,TEST,RET"]
+    for index, value in enumerate(y):
+        observed = start + timedelta(seconds=index)
+        rows.append(
+            f"{observed:%Y-%m-%d},{observed:%H:%M:%S},1,{value:.8f},{value:.8f}"
+        )
+    return ("\n".join(rows) + "\n").encode()
+
+
+def notebook_payload(sample="archived sample", analyte="cTnI"):
+    return {
+        "analyte": analyte,
+        "profile_id": None,
+        "record": {
+            "sample": sample,
+            "detector": "archived detector",
+            "detector_concentration": None,
+            "detector_unit": "µg/mL",
+            "notes": "recorded notes",
+            "program": "recorded program",
+            "wells": [],
+            "steps": [],
+        },
+    }
+
+
+def create_batch(client, company_id, memo="archive memo"):
+    response = post_form(
+        client, f"/companies/{company_id}/batches", {"memo": memo}
+    )
+    assert response.status_code == 201
+    return response.json["batch_id"]
+
+
+def upload(client, batch_id, filename, *, concentration="1", raw=None):
+    response = post_form(
+        client,
+        f"/batches/{batch_id}/items",
+        {
+            "files": (io.BytesIO(make_log() if raw is None else raw), filename),
+            "concentration_0": concentration,
+            "alpha_mode_0": "off",
+        },
+    )
+    assert response.status_code == 200
+    return response.json["rows"][-1]
+
+
+def categorize(client, batch_id, sample="archived sample", analyte="cTnI"):
+    response = post_json(
+        client,
+        f"/batches/{batch_id}/notebook",
+        notebook_payload(sample, analyte),
+    )
+    assert response.status_code == 200
+    return response.json
+
+
+def review(client, batch_id, excluded=None):
+    state = client.get(f"/batches/{batch_id}/review")
+    return post_json(
+        client,
+        f"/batches/{batch_id}/review",
+        {"excluded": excluded or [], "review_token": state.json.get("review_token") if state.is_json else None},
+    )
+
+
+def share(client, batch_id, review_id, item_ids):
+    return post_json(
+        client,
+        f"/batches/{batch_id}/share",
+        {"review_id": review_id, "item_ids": item_ids},
+    )
+
+
+def test_review_requires_categorized_settled_batch_and_freezes_decisions(app):
+    owner = app.test_client()
+    visitor = app.test_client()
+    company_id = create_company(owner, "review-owner")
+    create_company(visitor, "review-visitor")
+    batch_id = create_batch(owner, company_id)
+    first = upload(
+        owner,
+        batch_id,
+        "LOG_00000002_CH1_20261208_170000.csv",
+        concentration="1",
+    )
+    second = upload(
+        owner,
+        batch_id,
+        "LOG_00000003_CH1_20261208_170100.csv",
+        concentration="2",
+    )
+    failed = upload(
+        owner,
+        batch_id,
+        "LOG_00000004_CH1_20261208_170200.csv",
+        raw=b"invalid",
+    )
+
+    assert review(owner, batch_id).status_code == 400
+    categorize(owner, batch_id)
+    assert visitor.get(f"/batches/{batch_id}/review").status_code == 403
+    old_token = owner.get(f"/batches/{batch_id}/review").json["review_token"]
+    categorize(owner, batch_id, sample="updated archived record")
+    stale = post_json(owner, f"/batches/{batch_id}/review", {"excluded": [], "review_token": old_token})
+    assert stale.status_code == 400
+    assert "changed" in stale.json["error"]
+
+    with app.app_context(), write_session() as db:
+        db.get(BatchItem, second["item_id"]).status = "pending"
+        db.get(AnalysisRun, second["run_id"]).status = "pending"
+    assert owner.get(f"/batches/{batch_id}/review").json["busy"] is True
+    assert review(owner, batch_id).status_code == 400
+    with app.app_context(), write_session() as db:
+        db.get(BatchItem, second["item_id"]).status = "succeeded"
+        db.get(AnalysisRun, second["run_id"]).status = "succeeded"
+
+    excluded = [{"item_id": first["item_id"], "reason": "operator-marked issue"}]
+    before_review = owner.get(f"/batches/{batch_id}/review").json["review_token"]
+    response = review(owner, batch_id, excluded)
+    assert response.status_code == 200
+    state = response.json
+    assert state["review_id"] > 0
+    assert state["analyte"] == "cTnI"
+    assert state["current"] is True
+    assert state["active_copy_ids"] == []
+    assert [item["item_id"] for item in state["items"]] == [
+        first["item_id"],
+        second["item_id"],
+        failed["item_id"],
+    ]
+    by_id = {item["item_id"]: item for item in state["items"]}
+    assert by_id[first["item_id"]]["approved"] is False
+    assert by_id[first["item_id"]]["reason"] == "operator-marked issue"
+    assert by_id[second["item_id"]]["approved"] is True
+    assert by_id[second["item_id"]]["reason"] is None
+    assert by_id[failed["item_id"]]["approved"] is False
+    assert by_id[failed["item_id"]]["reason"]
+    stale_approval = post_json(owner, f"/batches/{batch_id}/review", {"excluded": [], "review_token": before_review})
+    assert stale_approval.status_code == 400
+    assert owner.get(f"/batches/{batch_id}/review").json["review_id"] == state["review_id"]
+
+    assert review(
+        owner,
+        batch_id,
+        [
+            {"item_id": first["item_id"], "reason": "exclude"},
+            {"item_id": second["item_id"], "reason": "exclude"},
+        ],
+    ).status_code == 400
+    assert share(
+        owner, batch_id, state["review_id"], [first["item_id"]]
+    ).status_code == 400
+
+
+def test_stale_review_and_shared_snapshot_are_fail_closed_and_independent(app):
+    owner = app.test_client()
+    visitor = app.test_client()
+    company_id = create_company(owner, "snapshot-owner")
+    create_company(visitor, "snapshot-visitor")
+    batch_id = create_batch(owner, company_id, memo="memo at registration")
+    row = upload(
+        owner,
+        batch_id,
+        "LOG_00000005_CH2_20261208_170300.csv",
+        concentration="2.5",
+    )
+    notebook = categorize(owner, batch_id, sample="notebook at registration")
+    first_review = review(owner, batch_id).json
+
+    concentration_response = post_form(
+        owner,
+        f"/logs/{row['source_id']}/concentration",
+        {"concentration": "9", "run_id": str(row["run_id"])},
+    )
+    assert concentration_response.status_code == 302
+    before_added = owner.get(f"/batches/{batch_id}/review").json["review_token"]
+    added = upload(
+        owner,
+        batch_id,
+        "LOG_00000007_CH2_20261208_170500.csv",
+        concentration="4",
+    )
+    stale_state = owner.get(f"/batches/{batch_id}/review").json
+    assert stale_state["current"] is False
+    assert post_json(owner, f"/batches/{batch_id}/review", {"excluded": [], "review_token": before_added}).status_code == 400
+    assert [item["item_id"] for item in stale_state["items"]] == [
+        row["item_id"],
+        added["item_id"],
+    ]
+    assert share(
+        owner, batch_id, first_review["review_id"], [row["item_id"]]
+    ).status_code == 400
+
+    current_review = review(
+        owner,
+        batch_id,
+        [{"item_id": added["item_id"], "reason": "not selected for archive"}],
+    )
+    assert current_review.status_code == 200
+    registered = share(
+        owner,
+        batch_id,
+        current_review.json["review_id"],
+        [row["item_id"]],
+    )
+    assert registered.status_code == 201
+    copy_id = registered.json["copy_ids"][0]
+    state = owner.get(f"/batches/{batch_id}/review").json
+    assert state["visibility"] == "public" and state["busy"] is False
+    assert state["active_copies"] == [{"id": copy_id, "source_id": row["source_id"], "run_id": row["run_id"], "filename": row["filename"]}]
+    original_raw = make_log()
+    original_sha = hashlib.sha256(original_raw).hexdigest()
+
+    listing = visitor.get("/shared/records?analyte=cTnI")
+    assert listing.status_code == 200
+    assert listing.json["analytes"] == ["cTnI"]
+    assert [record["id"] for record in listing.json["rows"]] == [copy_id]
+    listed = listing.json["rows"][0]
+    assert listed["sha256"] == original_sha
+    assert "curves" not in listed["snapshot"]["result"]
+    assert listed["snapshot"]["registered_at"] == listed["created_at"]
+
+    detail = visitor.get(f"/shared/copies/{copy_id}")
+    assert detail.status_code == 200
+    snapshot = detail.json
+    assert set(snapshot) == {
+        "company_name",
+        "batch_id",
+        "source_id",
+        "run_id",
+        "filename",
+        "serial",
+        "channel",
+        "concentration",
+        "unit",
+        "result",
+        "repairs",
+        "alpha",
+        "alpha_mode",
+        "revision_id",
+        "version",
+        "experimental",
+        "notebook",
+        "batch_memo",
+        "registered_at",
+    }
+    assert snapshot["concentration"] == 2.5
+    assert snapshot["unit"] == "pg/mL"
+    assert snapshot["notebook"] == notebook
+    assert snapshot["batch_memo"] == "memo at registration"
+    assert snapshot["experimental"]
+    assert "curves" in snapshot["result"]
+    assert visitor.get(f"/shared/copies/{copy_id}/download").data == original_raw
+
+    with app.app_context(), write_session() as db:
+        source = db.get(SourceLog, row["source_id"])
+        source.raw_bytes = b"changed original"
+        source.sha256 = hashlib.sha256(source.raw_bytes).hexdigest()
+        run = db.get(AnalysisRun, row["run_id"])
+        run.result = {"changed": True, "curves": {"changed": True}}
+        db.get(Batch, batch_id).memo = "changed memo"
+        db.get(NotebookRevision, notebook["id"]).record = {
+            **notebook["record"],
+            "sample": "changed notebook",
+        }
+
+    assert visitor.get(f"/shared/copies/{copy_id}").json == snapshot
+    assert visitor.get(f"/shared/copies/{copy_id}/download").data == original_raw
+    with app.app_context(), db_session() as db:
+        selected = shared_copies_for_ids(db, "cTnI", [copy_id])
+        assert [copy.id for copy in selected] == [copy_id]
+        assert selected[0].raw_bytes == original_raw
+        with pytest.raises(ValueError, match="unavailable"):
+            shared_copies_for_ids(db, "other analyte", [copy_id])
+
+
+def test_withdrawal_visibility_and_company_scope_deactivate_without_resurrection(app):
+    owner = app.test_client()
+    other = app.test_client()
+    company_id = create_company(owner, "visibility-owner")
+    create_company(other, "visibility-other")
+    batch_id = create_batch(owner, company_id)
+    row = upload(
+        owner,
+        batch_id,
+        "LOG_00000006_CH3_20261208_170400.csv",
+    )
+    categorize(owner, batch_id, analyte="Aβ42 oligomer")
+    reviewed = review(owner, batch_id).json
+    first_copy = share(
+        owner, batch_id, reviewed["review_id"], [row["item_id"]]
+    ).json["copy_ids"][0]
+
+    assert post_json(
+        other,
+        f"/shared/copies/{first_copy}/withdraw",
+        {"reason": "not the owner"},
+    ).status_code == 403
+    assert review(other, batch_id).status_code == 403
+    assert share(
+        other, batch_id, reviewed["review_id"], [row["item_id"]]
+    ).status_code == 403
+    withdrawn = post_json(
+        owner,
+        f"/shared/copies/{first_copy}/withdraw",
+        {"reason": "owner correction"},
+    )
+    assert withdrawn.status_code == 200
+    assert withdrawn.json == {"id": first_copy, "active": False}
+    assert other.get(f"/shared/copies/{first_copy}").status_code == 404
+    assert other.get(f"/shared/copies/{first_copy}/download").status_code == 404
+
+    second_registration = share(
+        owner, batch_id, reviewed["review_id"], [row["item_id"]]
+    )
+    assert second_registration.status_code == 201
+    second_copy = second_registration.json["copy_ids"][0]
+    duplicate = share(
+        owner, batch_id, reviewed["review_id"], [row["item_id"]]
+    )
+    assert duplicate.status_code == 400
+    assert duplicate.json["error"] == "an active shared copy already exists"
+
+    hidden = post_form(
+        owner, f"/batches/{batch_id}/visibility", {"visibility": "hidden"}
+    )
+    assert hidden.status_code == 302
+    assert other.get(f"/shared/copies/{second_copy}").status_code == 404
+    assert other.get("/shared/records").json["rows"] == []
+    with app.app_context(), db_session() as db:
+        assert db.get(SharedCopy, first_copy).active is False
+        assert db.get(SharedCopy, second_copy).active is False
+        events = db.scalars(
+            select(SharedEvent)
+            .where(SharedEvent.copy_id.in_([first_copy, second_copy]))
+            .order_by(SharedEvent.id)
+        ).all()
+        assert [(event.copy_id, event.action) for event in events] == [
+            (first_copy, "registered"),
+            (first_copy, "withdrawn"),
+            (second_copy, "registered"),
+            (second_copy, "deactivated"),
+        ]
+        assert events[1].reason == "owner correction"
+
+    assert post_form(
+        owner, f"/batches/{batch_id}/visibility", {"visibility": "public"}
+    ).status_code == 302
+    assert other.get(f"/shared/copies/{second_copy}").status_code == 404
+    with app.app_context(), db_session() as db:
+        with pytest.raises(ValueError, match="unavailable"):
+            shared_copies_for_ids(db, "Aβ42 oligomer", [second_copy])

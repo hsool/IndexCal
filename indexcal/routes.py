@@ -1,3 +1,4 @@
+import json
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from io import BytesIO
@@ -6,12 +7,28 @@ from flask import Blueprint, Response, abort, current_app, flash, jsonify, redir
 from sqlalchemy import case, func, select
 
 from .db import db_session
-from .models import Company, SourceLog, Batch, BatchItem, CalibrationRevision, CalibrationMember, AnalysisRun, ExperimentalIndex
+from .models import Company, SourceLog, Batch, BatchItem, CalibrationRevision, CalibrationMember, AnalysisRun, ExperimentalIndex, SharedCopy, DerivedResult, RecalculationJob, SettingRevision
 from .auth import create_company, unlock, lock, rotate_password, can_write
 from .services import create_analysis_batch, set_batch_memo, set_batch_visibility, upload_analysis, reanalyze, publish_manual, publish_blank, set_concentration, get_default_experimental
-from .exports import export, record
+from .exports import export, project, record
 from .scenarios import build_scenario, save_scenario, list_scenarios, load_scenario, uncorrected_view, review_warnings
 from .index_comparison import build_index_comparison
+from .notebook import (
+    classify_notebook_batches,
+    get_batch_notebook,
+    get_company_notebook,
+    save_batch_notebook,
+    save_notebook_profile,
+)
+from .shared_records import (
+    create_review,
+    get_shared_download,
+    get_shared_snapshot,
+    list_shared_records,
+    register_shared_copies,
+    review_state,
+    withdraw_shared_copy,
+)
 from .calc.experimental import METHOD_VERSION
 
 bp = Blueprint('web', __name__)
@@ -125,6 +142,60 @@ def home():
         return render_template('home.html', companies=companies)
 
 
+@bp.get('/shared')
+def shared():
+    return render_template('shared.html', active_tab='shared')
+
+
+@bp.get('/shared/records')
+def shared_records():
+    try:
+        with db_session() as db:
+            return jsonify(list_shared_records(db, request.args.get('analyte')))
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+
+
+@bp.get('/shared/copies/<int:copy_id>')
+def shared_copy(copy_id):
+    with db_session() as db:
+        snapshot = get_shared_snapshot(db, copy_id)
+        if snapshot is None:
+            abort(404)
+        return jsonify(snapshot)
+
+
+@bp.get('/shared/copies/<int:copy_id>/download')
+def shared_copy_download(copy_id):
+    with db_session() as db:
+        download = get_shared_download(db, copy_id)
+        if download is None:
+            abort(404)
+        raw_bytes, filename = download
+        return send_file(
+            BytesIO(raw_bytes),
+            download_name=filename,
+            as_attachment=True,
+            mimetype='text/csv',
+        )
+
+
+@bp.post('/shared/copies/<int:copy_id>/withdraw')
+def shared_copy_withdraw(copy_id):
+    _int(copy_id)
+    with db_session() as db:
+        shared_copy = get_or_404(db, SharedCopy, copy_id)
+        if not can_write(db, shared_copy.company_id):
+            abort(403)
+    try:
+        withdraw_shared_copy(copy_id, request.get_json(silent=True))
+    except RecursionError:
+        return jsonify(error='JSON nesting is too deep'), 400
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+    return jsonify(id=copy_id, active=False)
+
+
 @bp.post('/companies')
 def company_create():
     password = request.form.get('password', '')
@@ -183,6 +254,203 @@ def _summary_columns():
             r.result['warnings'].label('warnings'), func.coalesce(func.json_array_length(r.repairs), 0).label('repair_count'))
 
 
+def _serialize_derived(row):
+    return {
+        'id': row['id'],
+        'setting_id': row['setting_id'],
+        'metric': row['metric'],
+        'analyte': row['analyte'],
+        'version': row['version'],
+        'setting': row['setting'],
+        'value': row['value'],
+        'error': row['error'],
+        'details': row['details'],
+        'created_at': row['created_at'],
+    }
+
+
+_FAILURE_PROVENANCE_FIELDS = (
+    'company_id', 'batch_id', 'source_id', 'run_id', 'analyte', 'filename',
+    'serial', 'channel', 'concentration', 'unit', 'sha256', 'version', 'alpha',
+    'alpha_mode', 'revision_id', 'registered_at',
+)
+
+
+def _failed_derived_by_run(db, run_scope, setting_id, successful):
+    grouped = {run_id: [] for run_id in run_scope}
+    if not run_scope:
+        return grouped
+    company_ids = sorted({scope['company_id'] for scope in run_scope.values()})
+    stmt = (
+        select(
+            RecalculationJob.id.label('job_id'),
+            RecalculationJob.setting_id,
+            RecalculationJob.items,
+            RecalculationJob.created_at,
+            SettingRevision.company_id,
+            SettingRevision.metric,
+            SettingRevision.analyte,
+            SettingRevision.version,
+            SettingRevision.value.label('setting'),
+        )
+        .join(SettingRevision, SettingRevision.id == RecalculationJob.setting_id)
+        .where(SettingRevision.company_id.in_(company_ids))
+        .order_by(RecalculationJob.id.desc())
+    )
+    if setting_id is not None:
+        stmt = stmt.where(RecalculationJob.setting_id == setting_id)
+    selected = set()
+    for row in db.execute(stmt).mappings():
+        items = row['items']
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if not isinstance(item, dict) or item.get('status') != 'failed' or not isinstance(item.get('error'), str):
+                continue
+            identity = item.get('identity')
+            run_id = identity.get('run_id') if isinstance(identity, dict) else None
+            scope = run_scope.get(run_id)
+            key = (run_id, row['setting_id'])
+            if (
+                scope is None
+                or key in successful
+                or key in selected
+                or item.get('member_id') != run_id
+                or item.get('derived_id') is not None
+                or identity.get('company_id') != scope['company_id']
+                or identity.get('source_id') != scope['source_id']
+                or identity.get('analyte') != row['analyte']
+                or row['company_id'] != scope['company_id']
+            ):
+                continue
+            selected.add(key)
+            grouped[run_id].append({
+                'id': None,
+                'setting_id': row['setting_id'],
+                'metric': row['metric'],
+                'analyte': row['analyte'],
+                'version': row['version'],
+                'setting': row['setting'],
+                'value': None,
+                'error': item['error'],
+                'details': {
+                    'failure': {
+                        'job_id': row['job_id'],
+                        'member_id': item['member_id'],
+                        'status': item['status'],
+                        'error': item['error'],
+                        'created_at': row['created_at'],
+                    },
+                    'provenance': {
+                        key: identity.get(key) for key in _FAILURE_PROVENANCE_FIELDS
+                        if key in identity
+                    },
+                },
+                'created_at': row['created_at'],
+            })
+    return grouped
+
+
+def _derived_by_run(db, run_ids, setting_id=None):
+    ids = sorted(set(run_id for run_id in run_ids if run_id is not None))
+    grouped = {run_id: [] for run_id in ids}
+    for offset in range(0, len(ids), 500):
+        chunk = ids[offset:offset + 500]
+        stmt = (
+            select(
+                DerivedResult.run_id,
+                DerivedResult.id,
+                DerivedResult.setting_id,
+                SettingRevision.metric,
+                SettingRevision.analyte,
+                SettingRevision.version,
+                SettingRevision.value.label('setting'),
+                DerivedResult.value,
+                DerivedResult.error,
+                DerivedResult.details,
+                DerivedResult.created_at,
+            )
+            .join(SettingRevision, SettingRevision.id == DerivedResult.setting_id)
+            .join(AnalysisRun, AnalysisRun.id == DerivedResult.run_id)
+            .where(
+                DerivedResult.run_id.in_(chunk),
+                SettingRevision.company_id == AnalysisRun.company_id,
+            )
+            .order_by(DerivedResult.run_id, SettingRevision.metric, SettingRevision.version, DerivedResult.id)
+        )
+        if setting_id is not None:
+            stmt = stmt.where(DerivedResult.setting_id == setting_id)
+        for row in db.execute(stmt).mappings():
+            grouped[row['run_id']].append(_serialize_derived(row))
+        scope = {
+            row['id']: {'company_id': row['company_id'], 'source_id': row['source_id']}
+            for row in db.execute(
+                select(AnalysisRun.id, AnalysisRun.company_id, AnalysisRun.source_id)
+                .where(AnalysisRun.id.in_(chunk))
+            ).mappings()
+        }
+        successful = {
+            (run_id, value['setting_id'])
+            for run_id in chunk
+            for value in grouped[run_id]
+            if value['id'] is not None and value['error'] is None and value['value'] is not None
+        }
+        failed = _failed_derived_by_run(db, scope, setting_id, successful)
+        for run_id, values in failed.items():
+            failed_settings = {value['setting_id'] for value in values}
+            grouped[run_id] = [
+                value for value in grouped[run_id]
+                if value['setting_id'] not in failed_settings
+            ]
+            grouped[run_id].extend(values)
+    for values in grouped.values():
+        values.sort(key=lambda value: (value['metric'], value['version'], value['setting_id']))
+    return grouped
+
+
+def _missing_derived(setting):
+    return {
+        'id': None,
+        'setting_id': setting.id,
+        'metric': setting.metric,
+        'analyte': setting.analyte,
+        'version': setting.version,
+        'setting': setting.value,
+        'value': None,
+        'error': 'Derived result is unavailable for this run.',
+        'details': None,
+        'created_at': None,
+    }
+
+
+def _view(value):
+    if value in ('raw', 'stored'):
+        return value, None
+    if isinstance(value, str) and value.startswith('derived:'):
+        try:
+            setting_id = _int(value.removeprefix('derived:'))
+        except ValueError:
+            abort(400)
+        if setting_id is not None:
+            return f'derived:{setting_id}', setting_id
+    abort(400)
+
+
+def _derived_selection(db, run, setting_id, versions=None):
+    setting = db.scalar(
+        select(SettingRevision).where(
+            SettingRevision.id == setting_id,
+            SettingRevision.company_id == run.company_id,
+        )
+    )
+    if setting is None:
+        abort(404)
+    candidates = versions
+    if candidates is None:
+        candidates = _derived_by_run(db, [run.id], setting_id)[run.id]
+    return next((value for value in candidates if value['setting_id'] == setting_id), _missing_derived(setting))
+
+
 def _serialize_rows(db, query):
     rows = []
     for result in db.execute(query).mappings():
@@ -196,7 +464,7 @@ def _serialize_rows(db, query):
                 uncorrected = uncorrected_view(numeric)
                 row['uncorrected_t50'] = uncorrected['index_t50']
                 row['uncorrected_auc'] = uncorrected['index_auc']
-                row['raw_warnings'] = uncorrected['warnings']
+                row['raw_warnings'] = review_warnings(uncorrected)
             except (ValueError, TypeError, KeyError, OverflowError):
                 # Old/incomplete snapshots remain readable; do not invent values.
                 pass
@@ -206,6 +474,9 @@ def _serialize_rows(db, query):
         row['detail_url'] = url_for('web.run', run_id=row['run_id']) if row['run_id'] else None
         row['raw_url'] = url_for('web.raw_download', source_id=row['source_id']) if row['source_id'] else None
         rows.append(row)
+    derived = _derived_by_run(db, [row['run_id'] for row in rows])
+    for row in rows:
+        row['derived_versions'] = derived.get(row['run_id'], [])
     return rows
 
 
@@ -239,14 +510,119 @@ def analysis(company_id):
 
 @bp.post('/companies/<int:company_id>/batches')
 def create_batch(company_id):
-    _check_write(company_id)
     try:
-        bid = create_analysis_batch(company_id, request.form.get('memo', ''))
+        _int(company_id)
+        _check_write(company_id)
+        notebook_text = request.form.get('notebook')
+        notebook = json.loads(notebook_text) if notebook_text is not None else None
+        if notebook_text is not None and notebook is None:
+            raise ValueError('notebook must be an object')
+        bid = create_analysis_batch(
+            company_id, request.form.get('memo', ''), notebook=notebook
+        )
+    except RecursionError:
+        return jsonify(error='JSON nesting is too deep'), 400
     except ValueError as exc:
         return jsonify(error=str(exc)), 400
     with db_session() as db:
         batch = get_or_404(db, Batch, bid)
         return jsonify(batch_id=bid, url=url_for('web.batch', batch_id=bid), memo=batch.memo, display_time=batch_time(batch.created_at)), 201
+
+
+@bp.get('/companies/<int:company_id>/notebook')
+def company_notebook(company_id):
+    _int(company_id)
+    with db_session() as db:
+        get_or_404(db, Company, company_id)
+        try:
+            result = get_company_notebook(
+                db, company_id, request.args.get('analyte')
+            )
+        except ValueError as exc:
+            return jsonify(error=str(exc)), 400
+        return jsonify(result)
+
+
+@bp.post('/companies/<int:company_id>/notebook/profiles')
+def notebook_profile(company_id):
+    try:
+        result = save_notebook_profile(
+            company_id, request.get_json(silent=True)
+        )
+    except RecursionError:
+        return jsonify(error='JSON nesting is too deep'), 400
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+    return jsonify(result)
+
+
+@bp.post('/companies/<int:company_id>/notebook/classify')
+def notebook_classify(company_id):
+    try:
+        results = classify_notebook_batches(
+            company_id, request.get_json(silent=True)
+        )
+    except RecursionError:
+        return jsonify(error='JSON nesting is too deep'), 400
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+    return jsonify(notebooks=results)
+
+
+@bp.route('/batches/<int:batch_id>/notebook', methods=['GET', 'POST'])
+def batch_notebook(batch_id):
+    _int(batch_id)
+    if request.method == 'POST':
+        with db_session() as db:
+            _read_batch(db, batch_id)
+        try:
+            return jsonify(
+                save_batch_notebook(batch_id, request.get_json(silent=True))
+            )
+        except RecursionError:
+            return jsonify(error='JSON nesting is too deep'), 400
+        except ValueError as exc:
+            return jsonify(error=str(exc)), 400
+    with db_session() as db:
+        batch = _read_batch(db, batch_id)
+        return jsonify(get_batch_notebook(db, batch.id))
+
+
+@bp.route('/batches/<int:batch_id>/review', methods=['GET', 'POST'])
+def batch_review(batch_id):
+    _int(batch_id)
+    with db_session() as db:
+        batch = _read_batch(db, batch_id)
+        if not can_write(db, batch.company_id):
+            abort(403)
+    if request.method == 'POST':
+        try:
+            create_review(batch_id, request.get_json(silent=True))
+        except RecursionError:
+            return jsonify(error='JSON nesting is too deep'), 400
+        except ValueError as exc:
+            return jsonify(error=str(exc)), 400
+    with db_session() as db:
+        batch = _read_batch(db, batch_id)
+        if not can_write(db, batch.company_id):
+            abort(403)
+        return jsonify(review_state(db, batch))
+
+
+@bp.post('/batches/<int:batch_id>/share')
+def batch_share(batch_id):
+    _int(batch_id)
+    with db_session() as db:
+        batch = _read_batch(db, batch_id)
+        if not can_write(db, batch.company_id):
+            abort(403)
+    try:
+        copy_ids = register_shared_copies(batch_id, request.get_json(silent=True))
+    except RecursionError:
+        return jsonify(error='JSON nesting is too deep'), 400
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+    return jsonify(copy_ids=copy_ids), 201
 
 
 @bp.post('/batches/<int:batch_id>/memo')
@@ -308,20 +684,44 @@ def run(run_id):
         ctx = _company_context(db, item.company_id)
         revisions = db.scalars(select(CalibrationRevision).where(CalibrationRevision.company_id == item.company_id, CalibrationRevision.serial == source.serial, CalibrationRevision.channel == source.channel).order_by(CalibrationRevision.id.desc())).all()
         history = db.scalars(select(AnalysisRun).where(AnalysisRun.source_id == source.id).order_by(AnalysisRun.id.desc())).all()
-        view = request.args.get('view', 'raw')
-        if view not in ('raw', 'stored'):
-            abort(400)
-        result = item.result
-        raw_unavailable = False
-        if result and view == 'raw':
-            try:
-                result = uncorrected_view(result)
-            except (ValueError, TypeError, KeyError, OverflowError):
-                raw_unavailable = True
-                view = 'stored'
+        view, setting_id = _view(request.args.get('view', 'raw'))
+        derived_versions = _derived_by_run(db, [item.id])[item.id]
+        selected_derived = _derived_selection(db, item, setting_id, derived_versions) if setting_id else None
+        projection = project(item, get_default_experimental(db, item.id), view, selected_derived)
+        result = projection['result']
+        raw_unavailable = bool(projection['error'] and 'Raw view is unavailable:' in projection['error'])
         return render_template('run.html', **ctx, active_tab='analysis', run=item, source=source, revisions=revisions, history=history,
-                               result=result, result_view=view, raw_unavailable=raw_unavailable, display_warnings=review_warnings(result or {}),
-                               experimental=get_default_experimental(db, item.id))
+                               result=result, result_view=view, raw_unavailable=raw_unavailable, display_warnings=projection['display_warnings'],
+                               experimental=projection['experimental'], base_experimental=projection['base_experimental'], derived_versions=derived_versions,
+                               selected_derived=selected_derived, display_alpha=projection['alpha'],
+                               display_alpha_mode=projection['alpha_mode'], display_revision_id=projection['revision_id'],
+                               projection_error=projection['error'])
+
+
+@bp.get('/runs/<int:run_id>/focus')
+def run_focus(run_id):
+    with db_session() as db:
+        item = get_or_404(db, AnalysisRun, run_id)
+        source = get_or_404(db, SourceLog, item.source_id)
+        _read_source_batch(db, source)
+        view, setting_id = _view(request.args.get('view', 'raw'))
+        selected_derived = _derived_selection(db, item, setting_id) if setting_id else None
+        projection = project(item, get_default_experimental(db, item.id), view, selected_derived)
+        return jsonify(
+            run_id=item.id,
+            filename=source.filename,
+            result=projection['result'],
+            repairs=item.repairs or [],
+            experimental=projection['experimental'],
+            base_experimental=projection['base_experimental'],
+            display_warnings=projection['display_warnings'],
+            derived=selected_derived,
+            alpha=projection['alpha'],
+            alpha_mode=projection['alpha_mode'],
+            revision_id=projection['revision_id'],
+            view=view,
+            error=projection['error'],
+        )
 
 
 @bp.post('/runs/<int:run_id>/reanalyze')
@@ -510,18 +910,37 @@ def _selected_export_pairs(db, args):
 def export_results():
     args = request.form if request.method == 'POST' else request.args
     fmt = args.get('format', 'csv')
-    view = args.get('view', 'stored')
-    if fmt not in ('csv', 'xlsx') or view not in ('raw', 'stored'):
+    view, setting_id = _view(args.get('view', 'stored'))
+    if fmt not in ('csv', 'xlsx'):
         abort(400)
     with db_session() as db:
         cid, pairs, label = _selected_export_pairs(db, args) if request.method == 'POST' else _export_pairs(db, args)
         company = get_or_404(db, Company, cid)
+        setting = None
+        derived = {}
+        if setting_id is not None:
+            setting = db.scalar(
+                select(SettingRevision).where(
+                    SettingRevision.id == setting_id,
+                    SettingRevision.company_id == cid,
+                )
+            )
+            if setting is None:
+                abort(404)
+            derived = _derived_by_run(
+                db,
+                [run.id for run, _item in pairs if run is not None],
+                setting_id,
+            )
         rows = []
         for run, item in pairs:
             source_id = run.source_id if run else item.source_id
             source = db.get(SourceLog, source_id) if source_id else None
             batch = _read_batch(db, item.batch_id) if item else _read_source_batch(db, source)
             experimental = get_default_experimental(db, run.id) if run else None
-            rows.append(record(run, source, company, item, batch=batch, view=view, experimental=experimental))
-        payload, mime = export(rows, fmt)
+            selected_derived = None
+            if setting is not None:
+                selected_derived = next(iter(derived.get(run.id, [])), _missing_derived(setting)) if run else _missing_derived(setting)
+            rows.append(record(run, source, company, item, batch=batch, view=view, experimental=experimental, derived=selected_derived))
+        payload, mime = export(rows, fmt, include_derived=setting_id is not None)
         return send_file(BytesIO(payload), mimetype=mime, as_attachment=True, download_name=f'indexcal-{label}.{fmt}')
