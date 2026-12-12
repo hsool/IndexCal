@@ -67,7 +67,19 @@ def _int(value):
 def _company_context(db, company_id):
     company = get_or_404(db, Company, company_id)
     companies = db.scalars(select(Company).order_by(Company.name)).all()
+    if session.get('navigation_company_id') != company.id:
+        session['navigation_company_id'] = company.id
     return dict(company=company, companies=companies, writable=can_write(db, company_id))
+
+
+def _shared_navigation_context(db):
+    companies = db.scalars(select(Company).order_by(Company.name)).all()
+    recent_id = session.get('navigation_company_id')
+    company = next((item for item in companies if item.id == recent_id), None)
+    if company is None and companies:
+        company = companies[0]
+    return dict(navigation_company=company, navigation_companies=companies,
+                navigation_writable=company is not None and can_write(db, company.id))
 
 
 def _check_write(company_id):
@@ -144,7 +156,8 @@ def home():
 
 @bp.get('/shared')
 def shared():
-    return render_template('shared.html', active_tab='shared')
+    with db_session() as db:
+        return render_template('shared.html', active_tab='shared', **_shared_navigation_context(db))
 
 
 @bp.get('/shared/records')

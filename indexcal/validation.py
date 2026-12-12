@@ -15,10 +15,10 @@ from .calc.experimental import (
     METHOD_VERSION,
     k_adjusted_index,
     soft_k_fit,
+    wells_from_snapshot,
 )
 from .calc.indices import _index_from_delta
 from .db import db_session, write_session
-from .index_comparison import _wells
 from .models import (
     ComparisonRecord,
     Company,
@@ -450,7 +450,7 @@ def evaluate_member(
             details.update(gamma=gamma, method_version=METHOD_VERSION)
         else:
             soft_lambda = setting["soft_lambda"]
-            soft = soft_k_fit(*_wells(result), soft_lambda)
+            soft = soft_k_fit(*wells_from_snapshot(result), soft_lambda)
             calculated = soft.index
             details.update(
                 soft_lambda=soft_lambda,

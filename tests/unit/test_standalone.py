@@ -12,6 +12,7 @@ from datetime import datetime, timedelta
 import numpy as np
 import pytest
 
+from indexcal.calc.experimental import DEFAULT_GAMMA, DEFAULT_SOFT_LAMBDA, METHOD_VERSION, compute_experimental_candidate
 from indexcal.calc.indices import analyze
 from indexcal.calc.logio import parse_log
 from indexcal.calc.calibration import calibration_member, group_calibration
@@ -57,8 +58,61 @@ def test_isolated_script_matches_production_and_reports_failed_files(tmp_path):
     expected = analyze(log, alpha=1.025, calibrated=True)
     for key in ('index_original','index_t50','index_auc','t50_test','t50_ref','net_delta_t50','net_delta_auc'):
         assert float(good[key]) == pytest.approx(expected[key], rel=1e-12)
+    candidate = compute_experimental_candidate(expected)
+    for key in ('index_k_adjusted', 'index_soft_k', 'soft_k_test', 'soft_k_ref', 'soft_min_r2'):
+        assert float(good[key]) == pytest.approx(candidate[key], rel=1e-12)
+    assert float(good['experimental_gamma']) == DEFAULT_GAMMA
+    assert float(good['experimental_soft_lambda']) == DEFAULT_SOFT_LAMBDA
+    assert good['experimental_method_version'] == METHOD_VERSION
+    assert not good['experimental_error'] and not failed['index_soft_k']
     assert json.loads(good['timestamp_repairs']) == log.repairs
     assert path.read_bytes() == raw
+
+
+def test_explicit_parameters_match_web_calculation_and_do_not_change_base(tmp_path):
+    path = tmp_path / 'LOG_0001_CH1_20261208_170000.csv'
+    raw = make_log()
+    path.write_bytes(raw)
+    args = [sys.executable, '-I', str(SCRIPT), str(path), '--gamma', '0', '--soft-lambda', '2']
+    expected = analyze(parse_log(path.name, raw))
+    candidate = compute_experimental_candidate(expected, gamma=0, soft_lambda=2)
+    outputs = []
+    for alpha in ('1', '1.025'):
+        result = subprocess.run([*args, '--alpha', alpha], capture_output=True, text=True, check=True)
+        outputs.append(next(csv.DictReader(io.StringIO(result.stdout))))
+    for row in outputs:
+        assert float(row['index_original']) == pytest.approx(expected['index_original'], rel=1e-12)
+        assert float(row['index_k_adjusted']) == pytest.approx(expected['index_original'], rel=1e-12)
+        assert float(row['index_soft_k']) == pytest.approx(candidate['index_soft_k'], rel=1e-12)
+        assert float(row['experimental_gamma']) == 0
+        assert float(row['experimental_soft_lambda']) == 2
+    assert outputs[0]['index_t50'] != outputs[1]['index_t50']
+
+
+@pytest.mark.parametrize(('option', 'value'), [('--gamma', 'nan'), ('--soft-lambda', '11')])
+def test_invalid_experimental_parameters_do_not_start_processing(option, value):
+    result = subprocess.run([sys.executable, '-I', str(SCRIPT), 'not-opened.csv', option, value], capture_output=True, text=True)
+    assert result.returncode == 2
+    assert not result.stdout and option in result.stderr
+
+
+def test_experimental_fit_failure_keeps_successful_base_result(tmp_path):
+    # This synthetic input is valid for v6, but the nearly step-shaped wells reach a
+    # Soft-K parameter bound. A missing candidate is not a failed base analysis.
+    filename = 'LOG_0001_CH1_20261208_170000.csv'
+    path = tmp_path / filename
+    rows = make_log().decode().splitlines()
+    for i, row in enumerate(rows[1:]):
+        date, clock, sequence, *_ = row.split(',')
+        test = 2000 + i / 100 + (48000 if i >= 165 else 0)
+        ref = 2000 + i / 100 + (48000 if i >= 180 else 0)
+        rows[i + 1] = f'{date},{clock},{sequence},{test},{ref}'
+    path.write_text('\n'.join(rows) + '\n', encoding='utf-8')
+    completed = subprocess.run([sys.executable, '-I', str(SCRIPT), str(path)], capture_output=True, text=True, check=True)
+    row = next(csv.DictReader(io.StringIO(completed.stdout)))
+    assert row['status'] == 'succeeded' and not row['error']
+    assert row['index_t50'] and row['index_k_adjusted']
+    assert not row['index_soft_k'] and 'Soft-K:' in row['experimental_error']
 
 
 def test_no_tip_groups_by_device_and_channel(tmp_path):

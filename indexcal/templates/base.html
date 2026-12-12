@@ -8,16 +8,19 @@
   <link rel="stylesheet" href="{{ url_for('static', filename='validation.css') }}">
 </head>
 <body>
+  {% set nav_company = company|default(navigation_company|default(none)) %}
+  {% set nav_companies = companies|default(navigation_companies|default([])) %}
+  {% set nav_writable = writable|default(navigation_writable|default(false)) %}
   <header class="app-header">
     <a class="brand" href="{{ url_for('web.home') }}">IndexCal</a>
     <nav class="main-tabs" aria-label="주요 화면">
-      {% if company is defined and company %}
+      {% if nav_company %}
         <a class="{{ 'active' if active_tab|default('') == 'analysis' else '' }}"
-           href="{{ url_for('web.analysis', company_id=company.id) }}">분석</a>
+           href="{{ url_for('web.analysis', company_id=nav_company.id) }}">분석</a>
         <a class="{{ 'active' if active_tab|default('') in ('compare', 'comparison') else '' }}"
-           href="{{ url_for('web.comparison', company_id=company.id) }}">비교</a>
+           href="{{ url_for('web.comparison', company_id=nav_company.id) }}">비교</a>
         <a class="{{ 'active' if active_tab|default('') == 'validation' else '' }}"
-           href="{{ url_for('validation_web.page', company_id=company.id) }}">Index 검증</a>
+           href="{{ url_for('validation_web.page', company_id=nav_company.id) }}">Index 검증</a>
       {% endif %}
       <a class="{{ 'active' if active_tab|default('') == 'shared' else '' }}"
          href="{{ url_for('web.shared') }}">공동 자료</a>
@@ -25,19 +28,19 @@
          href="{{ url_for('validation_web.page') }}">공동 검증</a>
     </nav>
     <span class="spacer"></span>
-    {% if company is defined and company %}
+    {% if nav_company %}
       <label class="company-picker">
         <span class="visually-hidden">회사 선택</span>
         <select id="company-select" aria-label="회사 선택" data-navigate>
-          {% for item in companies|default([]) %}
+          {% for item in nav_companies %}
             <option value="{{ item.id }}"
                     data-url="{{ url_for('validation_web.page', company_id=item.id) if active_tab|default('') == 'validation' else url_for('web.analysis', company_id=item.id) }}"
-                    {% if item.id == company.id %}selected{% endif %}>{{ item.name }}</option>
+                    {% if item.id == nav_company.id %}selected{% endif %}>{{ item.name }}</option>
           {% endfor %}
         </select>
       </label>
-      <span class="badge {{ 'ok' if writable|default(false) else '' }}">
-        {{ '수정 가능' if writable|default(false) else '읽기 전용' }}
+      <span class="badge {{ 'ok' if nav_writable else '' }}" title="{{ nav_company.name }} 회사 수정 권한">
+        {{ '수정 가능' if nav_writable else '읽기 전용' }}
       </span>
       <details class="settings-menu">
         <summary aria-label="설정">
@@ -46,9 +49,9 @@
           </svg>
         </summary>
         <div class="settings-popover">
-          <strong>{{ company.name }}</strong>
-          <a href="{{ url_for('web.company', company_id=company.id) }}">회사 워크스페이스 · 설정</a>
-          <a href="{{ url_for('web.calibrations', company_id=company.id) }}">기기 · 채널 보정 관리</a>
+          <strong>{{ nav_company.name }}</strong>
+          <a href="{{ url_for('web.company', company_id=nav_company.id) }}">회사 워크스페이스 · 설정</a>
+          <a href="{{ url_for('web.calibrations', company_id=nav_company.id) }}">기기 · 채널 보정 관리</a>
         </div>
       </details>
     {% endif %}

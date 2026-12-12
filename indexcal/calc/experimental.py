@@ -2,12 +2,13 @@
 
 import math
 from dataclasses import dataclass
+from types import SimpleNamespace
 
 import numpy as np
 from scipy.optimize import least_squares
 from scipy.special import expit, logit
 
-from .preprocess import Well
+from .preprocess import Well, preprocess
 
 METHOD_VERSION = "experimental-1"
 DEFAULT_GAMMA = 0.86
@@ -99,3 +100,48 @@ def soft_k_fit(test: Well, ref: Well, strength: float) -> SoftFit:
     e_test, e_ref, k_test, k_ref = np.exp(fit.x)
     min_r2 = min(r2(t_test, y_test, fit.x[0], fit.x[2]), r2(t_ref, y_ref, fit.x[1], fit.x[3]))
     return SoftFit(float(e_test / (1 + e_test)), float(e_ref / (1 + e_ref)), float(k_test), float(k_ref), min_r2)
+
+
+def wells_from_snapshot(result):
+    test, ref = (result['curves'][key] for key in ('test_raw', 'ref_raw'))
+    if not np.array_equal(test['t'], ref['t']):
+        raise ValueError('stored raw curve timestamps differ')
+    return preprocess(SimpleNamespace(t=test['t'], test=test['y'], ref=ref['y']))
+
+
+def _calculation_error(label, exc):
+    detail = str(exc).strip() or type(exc).__name__
+    return f'{label}: {detail}'
+
+
+def compute_experimental_candidate(result, gamma=DEFAULT_GAMMA, soft_lambda=DEFAULT_SOFT_LAMBDA):
+    """Compute independent candidates from one report-v6 result snapshot."""
+    candidate = dict(
+        gamma=gamma,
+        soft_lambda=soft_lambda,
+        index_k_adjusted=None,
+        index_soft_k=None,
+        soft_k_test=None,
+        soft_k_ref=None,
+        soft_min_r2=None,
+        error=None,
+    )
+    errors = []
+    try:
+        candidate['index_k_adjusted'] = k_adjusted_index(
+            result['fit_test'], result['fit_ref'], gamma
+        )
+    except Exception as exc:
+        errors.append(_calculation_error('K-adjusted RSF', exc))
+    try:
+        soft = soft_k_fit(*wells_from_snapshot(result), soft_lambda)
+        candidate.update(
+            index_soft_k=soft.index,
+            soft_k_test=soft.k_test,
+            soft_k_ref=soft.k_ref,
+            soft_min_r2=soft.min_r2,
+        )
+    except Exception as exc:
+        errors.append(_calculation_error('Soft-K', exc))
+    candidate['error'] = '; '.join(errors) or None
+    return candidate

@@ -357,7 +357,7 @@
       k.textContent = `K_Diff ${formatNumber(row.k_diff_percent, 2)}%`; cell.append(k);
     }
     if (row.error) {
-      const span = document.createElement('span'); span.className = 'qc-error'; span.textContent = String(row.error); cell.append(span);
+      const span = document.createElement('span'); span.className = 'qc-error'; span.textContent = String(row.error); span.title = span.textContent; cell.append(span);
     }
     if (!cell.hasChildNodes()) cell.textContent = '완료';
     return cell;
@@ -397,11 +397,13 @@
         ? row.derived_view.details
         : {};
       const diagnostics = [];
+      const summary = [];
       const basis = selected ? '선택 실제' : '기본 저장';
       if (metric === 'index_k_adjusted') {
         const gamma = selected ? details.gamma : row.experimental_gamma;
         const method = selected ? details.method_version : row.experimental_method_version;
-        if (stats.finiteNumber(gamma)) diagnostics.push(`γ ${formatNumber(gamma, 6)}`);
+        if (stats.finiteNumber(gamma)) summary.push(`γ ${formatNumber(gamma, 6)}`);
+        diagnostics.push(...summary);
         if (typeof method === 'string' && method.trim()) diagnostics.push(`방법 ${method.trim()}`);
       }
       if (metric === 'index_soft_k') {
@@ -410,7 +412,8 @@
         const refK = selected ? details.soft_k_ref : null;
         const minimumR2 = selected ? details.soft_min_r2 : row.soft_min_r2;
         const method = selected ? details.method_version : row.experimental_method_version;
-        if (stats.finiteNumber(lambda)) diagnostics.push(`λ ${formatNumber(lambda, 6)}`);
+        if (stats.finiteNumber(lambda)) summary.push(`λ ${formatNumber(lambda, 6)}`);
+        diagnostics.push(...summary);
         if (stats.finiteNumber(testK)) diagnostics.push(`TEST K ${formatNumber(testK, 8)}`);
         if (stats.finiteNumber(refK)) diagnostics.push(`Ref K ${formatNumber(refK, 8)}`);
         if (stats.finiteNumber(minimumR2)) diagnostics.push(`최소 R² ${formatNumber(minimumR2, 4)}`);
@@ -419,9 +422,10 @@
       if (diagnostics.length) {
         const diagnostic = document.createElement('small');
         diagnostic.className = 'result-subtext';
-        diagnostic.textContent = `${basis} · ${diagnostics.join(' · ')}`;
+        diagnostic.textContent = `${selected ? '선택' : '기본'}${summary.length ? ` · ${summary.join(' · ')}` : ''}`;
+        diagnostic.title = `${basis} · ${diagnostics.join(' · ')}`;
         cell.appendChild(diagnostic);
-        cell.title = diagnostic.textContent;
+        cell.title = diagnostic.title;
       }
       return cell;
     }
@@ -429,6 +433,7 @@
     const reason = document.createElement('small');
     reason.className = 'result-unavailable-reason';
     reason.textContent = metricUnavailableReason(row, metric);
+    cell.title = reason.textContent;
     cell.appendChild(reason);
     return cell;
   }
@@ -545,6 +550,8 @@
       tableRow.appendChild(selectCell);
 
       const filenameCell = document.createElement('td');
+      filenameCell.className = 'result-filename';
+      filenameCell.title = String(row.filename || '이름 없음');
       const detail = safeHref(row.detail_url);
       const detailUrl = detail ? new URL(detail) : null;
       if (detailUrl) detailUrl.searchParams.set('view', state.resultView);
@@ -558,10 +565,15 @@
       }
       tableRow.appendChild(filenameCell);
 
-      const device = [row.serial, row.channel]
-        .map(value => value === undefined || value === null || value === '' ? '—' : String(value))
-        .join(' / ');
-      tableRow.appendChild(makeCell(device));
+      const [serial, channel] = [row.serial, row.channel]
+        .map(value => value === undefined || value === null || value === '' ? '—' : String(value));
+      const deviceCell = makeCell(serial, 'result-device');
+      const channelLabel = document.createElement('small');
+      channelLabel.className = 'result-subtext';
+      channelLabel.textContent = channel;
+      deviceCell.appendChild(channelLabel);
+      deviceCell.title = `${serial} / ${channel}`;
+      tableRow.appendChild(deviceCell);
 
       tableRow.appendChild(makeCell(formatConcentration(row.concentration), 'num'));
 

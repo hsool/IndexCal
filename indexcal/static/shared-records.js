@@ -680,7 +680,9 @@
 
         const source = element('td');
         source.append(element('span', displayValue(snapshot.company_name || `회사 #${row.company_id}`)));
-        source.append(element('small', `batch #${displayValue(row.batch_id)} · source #${displayValue(row.source_id)} · run #${displayValue(row.run_id)}`));
+        const provenance = element('small', `batch #${displayValue(row.batch_id)} · source #${displayValue(row.source_id)} · run #${displayValue(row.run_id)}`);
+        provenance.title = provenance.textContent;
+        source.append(provenance);
         tableRow.append(source);
 
         const filename = element('td', '', 'shared-filename');

@@ -18,6 +18,7 @@ from .db import db_session
 from .exports import excel_memo, safe_text
 from .models import AnalysisRun, Batch, Company, ComparisonRecord, NotebookRevision, SharedCopy, SourceLog
 from .notebook import _identifier
+from .routes import _company_context, _shared_navigation_context
 from .shared_records import shared_visible_predicate
 from .validation import (build_comparison, confirm_setting, list_comparisons, load_comparison,
                          save_comparison, settings_history)
@@ -71,15 +72,10 @@ def no_cache(response):
 @bp.get('/validation')
 def page():
     company_id = _scope()
-    if company_id is None:
-        return render_template('validation.html', active_tab='shared_validation')
     with db_session() as db:
-        company = db.get(Company, company_id)
-        if company is None:
-            abort(404)
-        companies = db.scalars(select(Company).order_by(Company.name)).all()
-        return render_template('validation.html', active_tab='validation', company=company,
-                               companies=companies, writable=can_write(db, company_id))
+        if company_id is None:
+            return render_template('validation.html', active_tab='shared_validation', **_shared_navigation_context(db))
+        return render_template('validation.html', active_tab='validation', **_company_context(db, company_id))
 
 
 def _company_members(db, company_id, analyte):

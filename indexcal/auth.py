@@ -218,8 +218,37 @@ def lock() -> None:
     _clear_grant()
 
 
+def configure_operator_password(password: str | None) -> None:
+    """Apply an explicit startup password without rotating unchanged grants."""
+    if password is None:
+        return
+    if password:
+        try:
+            _validate_new_password(password)
+        except ValueError as exc:
+            raise RuntimeError(f"Invalid OPERATOR_PASSWORD: {exc}") from None
+
+    with write_session() as db:
+        credential = db.get(OperatorCredential, 1)
+        if not password:
+            if credential is not None and credential.password_hash is not None:
+                credential.password_hash = None
+                credential.credential_epoch += 1
+            return
+        if credential is not None and credential.password_hash is not None:
+            if check_password_hash(credential.password_hash, password):
+                return
+
+        password_hash = generate_password_hash(password)
+        if credential is None:
+            db.add(OperatorCredential(id=1, password_hash=password_hash))
+        else:
+            credential.password_hash = password_hash
+            credential.credential_epoch += 1
+
+
 def unlock_operator(password: str) -> bool:
-    """Verify the local operator credential and install its own session grant."""
+    """Verify the operator credential and install its own session grant."""
     key = _client_ip()
     # Operator logins are infrequent. Serialize verification and accounting so
     # in-flight checks cannot exceed the separate operator failure budget.

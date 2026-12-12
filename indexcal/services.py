@@ -20,11 +20,11 @@ from .calc.experimental import (
     DEFAULT_GAMMA,
     DEFAULT_SOFT_LAMBDA,
     METHOD_VERSION,
+    compute_experimental_candidate,
 )
 from .calc.indices import analyze
 from .calc.logio import ParsedLog, parse_log
 from .db import db_session, write_session
-from .index_comparison import compute_experimental_candidate
 from .models import (
     AnalysisRun,
     Batch,

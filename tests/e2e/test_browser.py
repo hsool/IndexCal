@@ -1057,3 +1057,81 @@ def test_browser_shared_comparison_and_validation_workspace(server, tmp_path):
         expect(page.locator('[data-preview]')).to_be_visible()
         assert not errors, errors
         browser.close()
+
+
+def test_browser_shared_navigation_and_compact_result_layout(server):
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page(viewport={'width': 1280, 'height': 900})
+        errors = []
+        page.on('pageerror', lambda error: errors.append(str(error)))
+        register(page, server, 'A workspace')
+        register(page, server, 'B workspace')
+        tabs = page.locator('.main-tabs')
+        def assert_workspace_links(company_id):
+            expect(tabs.locator('a')).to_have_count(5)
+            expect(tabs.get_by_text('분석', exact=True)).to_have_attribute('href', f'/companies/{company_id}/analysis')
+            expect(tabs.get_by_text('비교', exact=True)).to_have_attribute('href', f'/companies/{company_id}/comparison')
+            expect(tabs.get_by_text('Index 검증', exact=True)).to_have_attribute('href', f'/validation?company_id={company_id}')
+            expect(page.locator('#company-select')).to_have_value(str(company_id))
+
+        page.locator('#log-files').set_input_files([{
+            'name': 'LOG_12345678901234_CH1_20261208_170000.csv', 'mimeType': 'text/csv',
+            'buffer': synthetic_log(),
+        }])
+        concentration(page, 0, 1)
+        page.locator('#analysis-submit').click()
+        row = page.locator('#result-rows tr[data-item-id]')
+        expect(row).to_have_count(1)
+        expect(row.locator('td').nth(6).locator('small')).to_contain_text('γ')
+        expect(row.locator('td').nth(7).locator('small')).to_contain_text('λ')
+        assert '방법' in row.locator('td').nth(6).get_attribute('title')
+        assert row.evaluate('''r => r.getBoundingClientRect().height <= 65 &&
+          r.cells[6].getBoundingClientRect().width <= 105 && r.cells[7].getBoundingClientRect().width <= 105 &&
+          r.cells[9].getBoundingClientRect().width >= 230 && r.cells[10].getBoundingClientRect().width >= 90 &&
+          r.closest('.table-wrap').scrollWidth <= r.closest('.table-wrap').clientWidth + 1''')
+        expect(row.locator('.result-actions a')).to_have_count(2)
+        expect(row.locator('.result-device small')).to_have_text('CH1')
+        csrf = page.locator('#notebook-csrf').input_value()
+        headers = {'X-CSRFToken': csrf}
+        assert page.request.post(server + '/batches/1/notebook', data={'analyte': 'Archive', 'profile_id': None, 'record': {'sample': 'Long archived label ' * 100}}, headers=headers).ok
+        state = page.request.get(server + '/batches/1/review').json()
+        approved = page.request.post(server + '/batches/1/review', data={'excluded': [], 'review_token': state['review_token']}, headers=headers).json()
+        assert page.request.post(server + '/batches/1/share', data={'review_id': approved['review_id'], 'item_ids': [approved['items'][0]['item_id']]}, headers=headers).ok
+        page.reload()
+        for selector in ['#upload-panel', '#batch-review-panel']:
+            assert page.locator(selector).evaluate('el => el.querySelector("summary").getBoundingClientRect().top >= el.getBoundingClientRect().top')
+        tabs.get_by_text('공동 자료', exact=True).click()
+        assert_workspace_links(2)
+        expect(page.locator('[data-shared-rows] tr[data-copy-id]')).to_have_count(1)
+        assert page.locator('.shared-list-panel').evaluate('''el => el.querySelector('.panel-head').getBoundingClientRect().top >= el.getBoundingClientRect().top &&
+          el.querySelector('.table-wrap').scrollWidth <= el.querySelector('.table-wrap').clientWidth + 1''')
+        page.locator('[data-shared-rows] tr button').click()
+        expect(page.locator('[data-shared-detail]')).to_be_visible()
+        expect(page.locator('[data-detail-notebook]')).to_contain_text('Long archived label')
+        assert page.locator('[data-shared-detail]').evaluate('el => el.querySelector(".panel-head").getBoundingClientRect().top >= el.getBoundingClientRect().top')
+        page.set_viewport_size({'width': 400, 'height': 900})
+        page.wait_for_function('document.documentElement.scrollWidth <= window.innerWidth + 1')
+        page.set_viewport_size({'width': 1280, 'height': 900})
+        tabs.get_by_text('공동 검증', exact=True).click()
+        assert_workspace_links(2)
+        expect(page.locator('#validation-workspace')).to_have_attribute('data-company-id', '')
+        tabs.get_by_text('Index 검증', exact=True).click()
+        expect(page.locator('#validation-workspace')).to_have_attribute('data-company-id', '2')
+        tabs.get_by_text('공동 자료', exact=True).click()
+        page.locator('#company-select').select_option('1')
+        expect(page).to_have_url(server + '/companies/1/analysis')
+        tabs.get_by_text('공동 검증', exact=True).click()
+        assert_workspace_links(1)
+        page.set_viewport_size({'width': 400, 'height': 900})
+        page.wait_for_function('document.documentElement.scrollWidth <= window.innerWidth + 1')
+        tabs.get_by_text('비교', exact=True).click()
+        expect(page).to_have_url(server + '/companies/1/comparison')
+        reader = browser.new_page()
+        reader.goto(server + '/shared')
+        expect(reader.locator('.main-tabs a')).to_have_count(5)
+        expect(reader.locator('#company-select')).to_have_value('1')
+        expect(reader.locator('.app-header .badge')).to_have_text('읽기 전용')
+        reader.close()
+        assert not errors, errors
+        browser.close()

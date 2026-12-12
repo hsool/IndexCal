@@ -142,3 +142,68 @@ def test_operator_failure_budget_is_separate_and_expires(tmp_path, monkeypatch):
         assert unlock(company_id, 'company-password')
         now[0] += auth._LOCKOUT_SECONDS + 1
         assert unlock_operator('operator-password')
+
+
+def test_environment_operator_password_lifecycle(tmp_path, monkeypatch):
+    monkeypatch.setattr(auth, '_operator_attempts', {})
+    monkeypatch.setenv('OPERATOR_PASSWORD', 'initial-operator-password')
+    app = make_app(tmp_path)
+
+    def credential_state(application):
+        with application.app_context(), db_session() as db:
+            row = db.get(OperatorCredential, 1)
+            return row.password_hash, row.credential_epoch
+
+    first_hash, first_epoch = credential_state(app)
+    assert first_hash != 'initial-operator-password'
+    assert check_password_hash(first_hash, 'initial-operator-password')
+
+    with app.app_context(), app.test_request_context():
+        company_id = create_company('Independent workspace', 'company-password')
+        assert unlock(company_id, 'company-password')
+        assert unlock_operator('initial-operator-password')
+
+        unchanged = make_app(tmp_path)
+        assert credential_state(unchanged) == (first_hash, first_epoch)
+        with db_session() as db:
+            assert can_operate(db)
+
+        monkeypatch.delenv('OPERATOR_PASSWORD')
+        assert credential_state(make_app(tmp_path)) == (first_hash, first_epoch)
+
+        monkeypatch.setenv('OPERATOR_PASSWORD', 'changed-operator-password')
+        changed = make_app(tmp_path)
+        new_hash, new_epoch = credential_state(changed)
+        assert new_epoch == first_epoch + 1
+        assert check_password_hash(new_hash, 'changed-operator-password')
+        assert not check_password_hash(new_hash, 'initial-operator-password')
+        with db_session() as db:
+            assert not can_operate(db)
+            assert can_write(db, company_id)
+        assert unlock_operator('changed-operator-password')
+
+        monkeypatch.setenv('OPERATOR_PASSWORD', '')
+        disabled = make_app(tmp_path)
+        assert credential_state(disabled) == (None, new_epoch + 1)
+        assert credential_state(make_app(tmp_path)) == (None, new_epoch + 1)
+        with db_session() as db:
+            assert not can_operate(db)
+            assert can_write(db, company_id)
+        assert not unlock_operator('changed-operator-password')
+
+
+@pytest.mark.parametrize('invalid_password', ['short', ' ' * 12, 'a' * 257])
+def test_invalid_environment_operator_password_does_not_replace_existing(tmp_path, monkeypatch, invalid_password):
+    monkeypatch.setenv('OPERATOR_PASSWORD', 'existing-operator-password')
+    app = make_app(tmp_path)
+    with app.app_context(), db_session() as db:
+        credential = db.get(OperatorCredential, 1)
+        previous = (credential.password_hash, credential.credential_epoch)
+
+    monkeypatch.setenv('OPERATOR_PASSWORD', invalid_password)
+    with pytest.raises(RuntimeError, match='Invalid OPERATOR_PASSWORD') as error:
+        make_app(tmp_path)
+    assert invalid_password not in str(error.value)
+    with app.app_context(), db_session() as db:
+        credential = db.get(OperatorCredential, 1)
+        assert (credential.password_hash, credential.credential_epoch) == previous

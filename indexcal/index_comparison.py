@@ -1,14 +1,10 @@
 """Experimental index preview for existing, visible analysis snapshots."""
 
 import math
-from types import SimpleNamespace
-
-import numpy as np
 
 from .calc.experimental import (
-    DEFAULT_GAMMA, DEFAULT_SOFT_LAMBDA, METHOD_VERSION, k_adjusted_index, soft_k_fit,
+    DEFAULT_GAMMA, DEFAULT_SOFT_LAMBDA, METHOD_VERSION, compute_experimental_candidate,
 )
-from .calc.preprocess import preprocess
 from .scenarios import _load_selected_runs, _run_ids, uncorrected_indices
 
 
@@ -26,53 +22,6 @@ def _parameter(payload, name, default, maximum):
     if not math.isfinite(value) or not 0 <= value <= maximum:
         raise ValueError(f"{name} must be between 0 and {maximum}")
     return value
-
-
-def _wells(result):
-    test, ref = (result['curves'][key] for key in ('test_raw', 'ref_raw'))
-    if not np.array_equal(test['t'], ref['t']):
-        raise ValueError('stored raw curve timestamps differ')
-    return preprocess(SimpleNamespace(t=test['t'], test=test['y'], ref=ref['y']))
-
-
-def _calculation_error(label, exc):
-    detail = str(exc).strip() or type(exc).__name__
-    return f'{label}: {detail}'
-
-
-def compute_experimental_candidate(
-    result, gamma=DEFAULT_GAMMA, soft_lambda=DEFAULT_SOFT_LAMBDA
-):
-    """Compute versioned candidates from one immutable stored result snapshot."""
-    candidate = dict(
-        gamma=gamma,
-        soft_lambda=soft_lambda,
-        index_k_adjusted=None,
-        index_soft_k=None,
-        soft_k_test=None,
-        soft_k_ref=None,
-        soft_min_r2=None,
-        error=None,
-    )
-    errors = []
-    try:
-        candidate['index_k_adjusted'] = k_adjusted_index(
-            result['fit_test'], result['fit_ref'], gamma
-        )
-    except Exception as exc:
-        errors.append(_calculation_error('K-adjusted RSF', exc))
-    try:
-        soft = soft_k_fit(*_wells(result), soft_lambda)
-        candidate.update(
-            index_soft_k=soft.index,
-            soft_k_test=soft.k_test,
-            soft_k_ref=soft.k_ref,
-            soft_min_r2=soft.min_r2,
-        )
-    except Exception as exc:
-        errors.append(_calculation_error('Soft-K', exc))
-    candidate['error'] = '; '.join(errors) or None
-    return candidate
 
 
 def build_index_comparison(db, company_id, payload):

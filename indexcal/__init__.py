@@ -36,6 +36,7 @@ def create_app(config=None):
     csrf.init_app(app)
 
     from .db import init_db, db_session
+    from .auth import configure_operator_password
     from .models import Company
     from .services import backfill_experimental_indices, recover_interrupted
     from .routes import bp
@@ -45,6 +46,7 @@ def create_app(config=None):
     app.register_blueprint(bp)
     app.register_blueprint(validation_bp)
     with app.app_context():
+        configure_operator_password(os.environ.get('OPERATOR_PASSWORD'))
         recover_interrupted()
         recover_recalculations()
         backfill_experimental_indices()
