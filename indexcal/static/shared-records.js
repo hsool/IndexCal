@@ -31,6 +31,16 @@
     return String(value);
   }
 
+  function sampleSummary(record) {
+    const parts = [['sample_type', '종류'], ['sample_id', 'ID'], ['sample_lot', '로트']]
+      .filter(([key]) => typeof record[key] === 'string' && record[key])
+      .map(([key, label]) => `${label}: ${record[key]}`);
+    const original = typeof record.sample === 'string' ? record.sample : '';
+    return {label: parts.join(' · ') || original || '기록 없음', legacy: parts.length ? original : ''};
+  }
+
+  window.IndexCalSharedSample = sampleSummary;
+
   function formatNumber(value) {
     return typeof value === 'number' && Number.isFinite(value) ? numberFormat.format(value) : '—';
   }
@@ -607,14 +617,16 @@
       addMetric('ΔAUC', result.index_auc, '등록 당시 참고 지표');
 
       detailNotebook.replaceChildren();
-      addDefinition(detailNotebook, '시료 종류 · ID · 로트', record.sample);
-      addDefinition(detailNotebook, '검출 물질', record.detector);
+      const {label, legacy} = sampleSummary(record);
+      addDefinition(detailNotebook, '시료 종류 · ID · 로트', label);
+      if (legacy) addDefinition(detailNotebook, '이전 시료 기록', legacy);
+      addDefinition(detailNotebook, '검출용 항체', record.detector);
       const detectorConcentration = record.detector_concentration === null || record.detector_concentration === undefined
         ? '—' : `${record.detector_concentration} ${displayValue(record.detector_unit)}`;
-      addDefinition(detailNotebook, '검출 물질 농도', detectorConcentration);
+      addDefinition(detailNotebook, '검출용 항체 농도', detectorConcentration);
       addDefinition(detailNotebook, '프로그램 명칭 · 버전', record.program);
-      addDefinition(detailNotebook, '배치 메모', snapshot.batch_memo);
-      addDefinition(detailNotebook, '실험 메모', record.notes);
+      addDefinition(detailNotebook, '자유 메모', snapshot.batch_memo);
+      if (record.notes) addDefinition(detailNotebook, '등록 당시 추가 메모', record.notes);
 
       detailResult.textContent = JSON.stringify(result, null, 2);
       detailNotebookJSON.textContent = JSON.stringify(notebook, null, 2);
@@ -693,11 +705,10 @@
         const sample = element('td');
         sample.append(element('span', `${displayValue(snapshot.serial)} · ${displayValue(snapshot.channel)}`));
         sample.append(element('small', `${displayValue(snapshot.concentration)} ${displayValue(snapshot.unit)}`));
-        if (record.sample) {
-          const sampleText = element('small', record.sample);
-          sampleText.title = record.sample;
-          sample.append(sampleText);
-        }
+        const {label} = sampleSummary(record);
+        const sampleText = element('small', label);
+        sampleText.title = label;
+        sample.append(sampleText);
         tableRow.append(sample);
         tableRow.append(metricCell(result.index_original));
         tableRow.append(metricCell(experimental.index_k_adjusted));

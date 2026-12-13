@@ -1,6 +1,7 @@
 import csv
 import hashlib
 import io
+import json
 import os
 import re
 import sqlite3
@@ -191,7 +192,9 @@ def test_company_access_raw_batch_exports_and_history(app):
     assert data['index_soft_k'] == pytest.approx(1)
     assert post(b, f'/runs/{rid}/reanalyze', {'alpha_mode': 'latest'}).status_code == 403
     assert post(a, f'/companies/{aid}/calibrations', {'kind':'manual','serial':'00000002','channel':'CH1','alpha':'1.025'}).status_code == 302
-    assert a.get(f'/companies/{aid}/calibrations').status_code == 200
+    calibration = a.get(f'/companies/{aid}/calibrations')
+    assert calibration.location.endswith(f'/validation?company_id={aid}#channel-calibrations')
+    assert a.get(calibration.location).status_code == 200
     result = post(a, f'/runs/{rid}/reanalyze', {'alpha_mode':'latest'})
     assert result.status_code == 302
     new_id = int(result.location.rsplit('/',1)[-1])
@@ -256,18 +259,18 @@ def test_batch_memo_and_timezone_display(app):
     a, b = app.test_client(), app.test_client()
     cid = create(a, 'memo-company')
     create(b, 'other-memo-company')
-    created = post(a, f'/companies/{cid}/batches', {'memo': '실험 특이사항\n<literal>'})
+    created = post(a, f'/companies/{cid}/batches', {'memo_json': json.dumps('실험 특이사항\n<literal>')})
     bid = created.json['batch_id']
     assert created.json['memo'] == '실험 특이사항\n<literal>'
     assert re.fullmatch(r'\d{4}-\d{2}-\d{2} \d{2}:\d{2}', created.json['display_time'])
     url = f'/batches/{bid}'
-    assert b'&lt;literal&gt;' in b.get(url).data
+    assert b'&lt;literal&gt;' in b.get(url+'/notebook?view=summary').data
     assert post(b, url+'/memo', {'memo':'no'}).status_code == 403
     assert a.post(url+'/memo', data={'memo':'csrf'}).status_code == 400
-    assert post(a, url+'/memo', {'memo':'x'*4001}).status_code == 400
+    assert post(a, url+'/memo', {'memo':'x'*8003}).status_code == 400
     memo = 'changed\n2차 실험 메모'
     assert post(a, url+'/memo', {'memo':memo}).json['memo'] == memo
-    assert b'changed' in b.get(url).data
+    assert b.get(url+'/notebook').json['memo'] == memo
     result = post(a, url+'/items', {'files':(io.BytesIO(make_log()), FILENAME)})
     assert result.json['rows'][0]['measurement_time'] == '2026-12-08 17:00'
     for fmt in ('csv','xlsx'):
@@ -294,8 +297,8 @@ def test_hidden_and_deleted_batches_are_excluded_from_every_read(app):
     owner, reader = app.test_client(), app.test_client()
     cid = create(owner, 'visibility-company')
     create(reader, 'other-visibility-company')
-    public = post(owner,f'/companies/{cid}/batches',{'memo':'public memo'}).json['batch_id']
-    hidden = post(owner,f'/companies/{cid}/batches',{'memo':'hidden memo'}).json['batch_id']
+    public = post(owner,f'/companies/{cid}/batches',{'memo_json':json.dumps('public memo')}).json['batch_id']
+    hidden = post(owner,f'/companies/{cid}/batches',{'memo_json':json.dumps('hidden memo')}).json['batch_id']
     path = f'/batches/{hidden}'
     public_row = post(owner,f'/batches/{public}/items',{'files':(io.BytesIO(make_log()),FILENAME)}).json['rows'][0]
     hidden_filename = 'LOG_9999_CH8_20261208_170000.csv'
@@ -335,7 +338,7 @@ def test_hidden_and_deleted_batches_are_excluded_from_every_read(app):
 def test_read_session_keeps_consistent_batch_snapshot(app):
     client=app.test_client()
     cid=create(client,'snapshot-company')
-    bid=post(client,f'/companies/{cid}/batches',{'memo':'before'}).json['batch_id']
+    bid=post(client,f'/companies/{cid}/batches',{'memo_json':json.dumps('before')}).json['batch_id']
     with app.app_context(), db_session() as reader:
         assert reader.scalar(select(Batch.visibility).where(Batch.id==bid))=='public'
         with write_session() as writer:
@@ -491,7 +494,7 @@ def test_existing_database_upgrades_without_losing_results(app, old_version):
     assert reader.get(old_attempt['detail_url']).status_code==(200 if old_version >= 3 else 404)
     assert reader.get(f'/logs/{calibration_source}/download').data == raw
     with sqlite3.connect(app.config['DATA_DIR'] / 'indexcal.sqlite3') as db:
-        assert db.execute('SELECT version FROM indexcal_schema_version').fetchone() == (7,)
+        assert db.execute('SELECT version FROM indexcal_schema_version').fetchone() == (8,)
         tables = {
             row[0]
             for row in db.execute(

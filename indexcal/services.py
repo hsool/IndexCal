@@ -43,7 +43,7 @@ from .models import (
     SourceLog,
     utc_now,
 )
-from .notebook import append_batch_notebook
+from .notebook import append_batch_notebook, validate_batch_memo
 
 PRODUCER_VERSION = "0.1.1"
 _INTERRUPTED_ERROR = "processing was interrupted by an application restart"
@@ -766,17 +766,8 @@ def _execute_analysis(work: _AnalysisWork) -> None:
         _interrupt_analysis(work.run_id, work.item_id)
 
 
-def _batch_memo(value: str) -> str:
-    if not isinstance(value, str) or len(value) > 4000:
-        raise ValueError("배치 메모는 4000자 이하여야 합니다.")
-    if any(
-        (ord(character) < 0x20 and character not in "\t\n\r")
-        or ord(character) in {0xFFFE, 0xFFFF}
-        or 0xD800 <= ord(character) <= 0xDFFF
-        for character in value
-    ):
-        raise ValueError("배치 메모에 허용되지 않는 문자가 포함되어 있습니다.")
-    return value
+def _batch_memo(value: str, current: str = "") -> str:
+    return validate_batch_memo(value, current)
 
 
 def _batch_has_active_work(db: Session, batch_id: int) -> bool:
@@ -830,7 +821,7 @@ def set_batch_memo(batch_id: int, memo: str) -> None:
         if batch is None or batch.visibility == "deleted":
             raise ValueError("배치를 찾을 수 없습니다.")
         require_write(db, batch.company_id)
-        batch.memo = _batch_memo(memo)
+        batch.memo = _batch_memo(memo, batch.memo)
 
 
 def set_batch_visibility(batch_id: int, visibility: str) -> None:

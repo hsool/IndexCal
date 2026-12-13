@@ -2,6 +2,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from threading import Thread
 import csv
+import json
 import math
 import os
 
@@ -46,10 +47,19 @@ def assert_charts(page):
     expect(page.locator('#linearity-chart .plotly')).to_be_visible(timeout=15000)
 
 
-def open_batch_memo(page):
-    details = page.locator('#batch-memo-panel details')
+def open_batch_visibility(page):
+    details = page.locator('#batch-visibility-panel details')
     if details.count() and details.get_attribute('open') is None:
         details.locator('summary').click()
+
+
+def open_file_tool(page, mode, *, handoff=True):
+    if handoff:
+        page.locator('#validation-handoff button').click()
+    tools = page.locator('#validation-selected-tools')
+    if tools.get_attribute('open') is None:
+        tools.locator(':scope > summary').click()
+    tools.locator(f'[data-file-mode="{mode}"]').click()
 
 
 def test_browser_actual_samples(server):
@@ -67,30 +77,32 @@ def test_browser_actual_samples(server):
         page.locator('#log-files').set_input_files([str(f) for f in logs])
         expect(page.locator('#file-options tr')).to_have_count(4)
         concentration(page,0,0);concentration(page,1,1);concentration(page,2,2)
-        page.locator('#new-batch-memo').fill('첫 실험 메모')
+        page.locator('[data-notebook-upload-panel] > summary').click()
+        page.locator('[data-notebook-editor="upload"] [data-batch-memo]').fill('첫 실험 메모')
         page.locator('#analysis-submit').click()
         expect(page.locator('#result-rows tr[data-item-id]')).to_have_count(4,timeout=30000)
         expect(page.locator('.result-batch-header')).to_have_text('배치 #1 · 4개 결과')
-        expect(page.locator('#saved-memo')).to_have_value('첫 실험 메모')
+        current = page.locator('[data-notebook-editor="current"]')
+        memo = current.locator('[data-batch-memo]')
+        expect(memo).to_have_value('첫 실험 메모')
         expect(page.locator('#batch-history option:checked')).to_contain_text(' · ')
         assert len(page.locator('#batch-history option:checked').inner_text().split(' · ')[1].strip()) == 16
         expect(page.locator('#result-rows .measurement-time')).to_have_count(4)
         expect(page.locator('#result-rows .measurement-time').first).to_have_text('2026-12-08 17:16')
-        open_batch_memo(page)
-        page.locator('#saved-memo').fill('추가 메모')
-        page.get_by_role('button',name='메모 저장').click()
-        expect(page.locator('#memo-status')).to_have_text('저장되었습니다.')
+        page.locator('#batch-notebook-panel > summary').click()
+        memo.fill('추가 메모')
+        current.locator('[data-notebook-save-record]').click()
+        expect(current.locator('[data-notebook-status]')).to_contain_text('저장했습니다')
         page.reload()
-        expect(page.locator('#saved-memo')).to_have_value('추가 메모')
-        assert page.locator('#batch-memo-panel').evaluate('el=>el.previousElementSibling.classList.contains("results-toolbar")')
-        open_batch_memo(page)
+        expect(memo).to_have_value('추가 메모')
+        open_batch_visibility(page)
         page.get_by_role('button',name='배치 숨기기').click()
         expect(page.locator('#batch-visibility-status')).to_contain_text('숨김')
         expect(page.locator('.result-batch-header')).to_contain_text('숨김')
-        open_batch_memo(page)
+        open_batch_visibility(page)
         page.get_by_role('button',name='다시 공개').click()
         expect(page.locator('#batch-visibility-status')).to_have_text('공개')
-        expect(page.locator('#saved-memo')).to_have_value('추가 메모')
+        expect(memo).to_have_value('추가 메모')
         assert_charts(page)
         r2 = page.locator('#r2').inner_text()
         assert r2 not in ('—','')
@@ -126,8 +138,8 @@ def test_browser_actual_samples(server):
         gamma = page.locator('#index-comparison-gamma')
         calculate = page.locator('#index-comparison-calculate')
         experiment_export = page.locator('#index-comparison-export-csv')
-        if not page.locator('#index-comparison-panel').evaluate('el => el.open'):
-            page.locator('#index-comparison-panel summary').click()
+        batch_url = page.url
+        open_file_tool(page, 'index')
         expect(gamma).to_have_value('0.86')
         expect(page.locator('#index-comparison-soft-lambda')).to_have_value('1')
         with page.expect_response(lambda response: response.url.endswith('/index-comparison')) as preview:
@@ -162,6 +174,7 @@ def test_browser_actual_samples(server):
         assert all(float(row['gamma']) == 0 for row in experimental_rows)
         assert all(float(row['soft_lambda']) == 0 for row in experimental_rows)
         assert all(float(row['index_k_adjusted']) == pytest.approx(float(row['index_original'])) for row in experimental_rows)
+        page.goto(batch_url)
         with page.expect_download() as csv_download:
             page.locator('#export-selected-csv').click()
         assert csv_download.value.suggested_filename.endswith('.csv')
@@ -183,7 +196,7 @@ def test_browser_actual_samples(server):
         page.get_by_label('기기 일련번호').fill('23003560002')
         page.get_by_label('채널',exact=True).fill('CH1')
         page.get_by_label('α',exact=True).fill('1.025')
-        page.get_by_role('button',name='새 이력 저장').click()
+        page.locator('#channel-calibrations').get_by_role('button',name='보정 등록',exact=True).last.click()
         expect(page.get_by_text('1.02500')).to_be_visible()
         page.goto(server+'/companies/1/comparison')
         assert_charts(page)
@@ -200,8 +213,8 @@ def test_browser_actual_samples(server):
         browser.close()
 
 
-def synthetic_log(test_mid=170):
-    start=datetime(2026,12,8,17)
+def synthetic_log(test_mid=170, start_minute=0):
+    start=datetime(2026,12,8,17,start_minute)
     lines=['DATE,TIME,SEQ_NUM,TEST,RET']
     for i in range(405):
         t=start+timedelta(seconds=i); a=2000+48000/(1+math.exp(-.03*(i-test_mid))); b=2000+48000/(1+math.exp(-.03*(i-180)))
@@ -229,11 +242,11 @@ def test_browser_upload_and_result_sorting(server):
         concentration(page, 0, 9)
         queue.first.locator('[data-option=alpha_mode]').select_option('manual')
         queue.first.locator('[data-option=alpha]').fill('1.025')
-        transfer = page.evaluate_handle('''({names, data}) => {
+        transfer = page.evaluate_handle('''files => {
           const transfer = new DataTransfer();
-          for (const name of names) transfer.items.add(new File([data], name, {type:'text/csv'}));
+          for (const [name, content] of files) transfer.items.add(new File([content], name, {type:'text/csv'}));
           return transfer;
-        }''', {'names': [late, middle, early], 'data': data.decode()})
+        }''', [[late, data.decode()], [middle, synthetic_log(start_minute=1).decode()], [early, data.decode()]])
         page.locator('#drop-zone').dispatch_event('drop', {'dataTransfer': transfer})
         expect(names).to_have_text([first, early, middle, late])
         concentration(page, 1, 0)
@@ -292,14 +305,14 @@ def test_browser_upload_and_result_sorting(server):
         expect(page.locator('#upload-status')).to_contain_text('성공 2개')
         page.goto(server+'/companies/1/comparison')
         expect(results).to_have_count(7)
-        page.locator('#open-scenarios').click()
-        page.locator('#open-experiment-parameters').click()
+        selected = page.evaluate('IndexCalDashboard.selectedRows().map(r=>r.run_id)')
+        open_file_tool(page, 'index')
         page.locator('#index-comparison-calculate').click()
         expect(page.locator('#index-comparison-export-csv')).to_be_enabled()
-        selected = page.evaluate('IndexCalDashboard.selectedRows().map(r=>r.run_id)')
         for prefix, device_col, channel_col, concentration_col in (
             ('scenario', 2, 3, 4), ('index-comparison', 3, 4, 5),
         ):
+            open_file_tool(page, 'scenario' if prefix == 'scenario' else 'index', handoff=False)
             body = page.locator(f'#{prefix}-result-rows')
             head = page.locator(f'#{prefix}-result-head')
             rows = body.locator('tr[data-run-id]')
@@ -324,8 +337,11 @@ def test_browser_upload_and_result_sorting(server):
                 values = rows.locator(f'td:nth-child({col + 1})').all_inner_texts()
                 assert [None if value in ('미입력','사용 불가','—') else value for value in values] == descending
                 assert rows.evaluate_all('rows=>rows.map(row=>row.dataset.batchId)') == ['2','2'] + ['1']*5
+                if prefix == 'scenario' and field == 'serial':
+                    same_channel = rows.locator('td:first-child').filter(has_text='LOG_2_CH2_')
+                    expect(same_channel).to_have_text([early, middle])
             assert rows.evaluate_all('rows=>Object.fromEntries(rows.map(row=>[row.dataset.runId,row.textContent]))') == before
-        assert page.evaluate('IndexCalDashboard.selectedRows().map(r=>r.run_id)') == selected
+        assert page.evaluate('IndexCalSelectedFiles.selectedRows().map(r=>r.run_id)') == selected
         expect(page.locator('#index-comparison-export-csv')).to_be_enabled()
         browser.close()
 
@@ -373,7 +389,7 @@ def test_browser_calibration_scenarios(server):
         for serial,alpha in (('0001','1.02'),('0001','1.03'),('0002','0.99')):
             result=page.request.post(server+'/companies/1/calibrations',form={'csrf_token':csrf,'kind':'manual','serial':serial,'channel':'CH1','alpha':alpha})
             assert result.ok
-        page.locator('#open-scenarios').click()
+        open_file_tool(page, 'scenario')
         expect(page.locator('#scenario-result-rows tr[data-run-id]')).to_have_count(3)
         expect(page.locator('#scenario-bar-chart .plotly')).to_be_visible()
         expect(page.locator('#scenario-line-chart .plotly')).to_be_visible()
@@ -383,7 +399,20 @@ def test_browser_calibration_scenarios(server):
         expect(page.locator('#scenario-condition-count')).to_have_text('3 / 5')
         expect(page.locator('#scenario-result-rows tr').last).to_contain_text('1 (미등록)')
         page.get_by_role('button',name='최신값 확인 조건 제거').click()
-        page.locator('#result-rows [data-select]').last.uncheck()
+        page.locator('#scenario-mode').select_option('unregistered')
+        page.locator('#scenario-name').fill('보정 미적용 확인')
+        with page.expect_response(lambda response: response.url.endswith('/companies/1/scenarios') and response.request.method == 'POST') as plain:
+            page.locator('#scenario-preview').click()
+        assert plain.value.json()['mode'] == 'unregistered'
+        assert [row['run_id'] for row in plain.value.json()['results']] == [row['run_id'] for row in original]
+        assert all(row['alpha'] == 1 for row in plain.value.json()['results'])
+        explicit_alpha = page.locator('#scenario-result-rows tr[data-run-id]').first.locator('.scenario-alpha-cell').last
+        expect(explicit_alpha).to_have_text('1 (보정 미적용)')
+        expect(explicit_alpha).to_have_attribute('title', '등록 여부와 관계없이 보정을 적용하지 않았습니다.')
+        page.get_by_role('button', name='보정 미적용 확인 조건 제거').click()
+        page.locator('[data-file-picker] > summary').click()
+        choices_by_run = page.locator('[data-file-rows] input')
+        choices_by_run.first.uncheck()
         page.locator('#scenario-mode').select_option('history')
         choices=page.locator('#scenario-channel-fields select')
         expect(choices).to_have_count(2)
@@ -394,7 +423,7 @@ def test_browser_calibration_scenarios(server):
         page.locator('#scenario-preview').click()
         expect(page.locator('#scenario-condition-count')).to_have_text('3 / 5')
         expect(page.locator('#scenario-result-rows')).to_contain_text('1.02 · 보정 #')
-        page.locator('#result-rows [data-select]').last.check()
+        choices_by_run.first.check()
         expect(page.locator('#scenario-common-count')).to_contain_text('제외 1개')
         page.get_by_role('button',name='과거값 확인 조건 제거').click()
         page.locator('#scenario-mode').select_option('per_channel')
@@ -412,7 +441,7 @@ def test_browser_calibration_scenarios(server):
         expect(page.locator('#scenario-condition-count')).to_have_text('3 / 5')
         expect(page.locator('#scenario-result-head')).to_contain_text('비교용 1.01')
         assert page.request.get(batch_url+'/items').json()['rows']==original
-        page.locator('#result-rows [data-select]').first.uncheck()
+        choices_by_run.last.uncheck()
         expect(page.locator('#scenario-result-rows tr[data-run-id]')).to_have_count(2)
         with page.expect_download() as download:
             page.locator('#scenario-export-csv').click()
@@ -420,26 +449,40 @@ def test_browser_calibration_scenarios(server):
             rows=list(csv.DictReader(stream))
             assert len(rows)==6 and all(row['included_in_common_set']=='yes' for row in rows)
             assert {row['alpha_mode'] for row in rows} >= {'manual','uncorrected'}
-        page.reload()
-        page.locator('#scenario-panel summary').click()
+        page.goto(batch_url)
+        open_file_tool(page, 'scenario')
         expect(page.locator('#scenario-saved option')).to_have_count(2)
         page.locator('#scenario-saved').select_option(index=1)
         page.locator('#scenario-load').click()
         expect(page.locator('#scenario-condition-count')).to_have_text('3 / 5')
         page.goto(server+'/companies/1/comparison')
-        page.locator('#scenario-panel summary').click()
+        open_file_tool(page, 'scenario')
         expect(page.locator('#scenario-result-rows tr[data-run-id]')).to_have_count(3)
         expect(page.locator('#scenario-saved option')).to_have_count(2)
-        csrf=page.locator('#dashboard-csrf').input_value()
+        csrf=page.locator('#validation-csrf').input_value()
         reanalyzed=page.request.post(server+f"/runs/{original[0]['run_id']}/reanalyze",form={'csrf_token':csrf,'alpha_mode':'previous'})
         assert reanalyzed.ok
         page.goto(server+'/companies/1/comparison?version=all')
-        page.locator('#scenario-panel summary').click()
-        expect(page.locator('#scenario-message')).to_contain_text('원본마다 비교할 버전을 하나만')
-        expect(page.locator('#scenario-common-count')).to_have_text('공통 0개 · 제외 4개')
-        page.locator('#result-rows tr[data-item-id]').filter(has_text=files[0]['name']).locator('[data-select]').first.uncheck()
+        page.locator('#validation-handoff button').click()
+        expect(page.get_by_text('같은 원본은 한 결과만 선택해', exact=False)).to_be_visible()
+        page.goto(server+'/companies/1/comparison?version=all')
+        page.locator('#result-rows tr[data-run-id]').filter(has_text=files[0]['name']).locator('[data-select]').first.uncheck()
+        open_file_tool(page, 'scenario')
         expect(page.locator('#scenario-common-count')).to_have_text('공통 3개 · 제외 0개')
         assert not errors,errors
+
+        visitor = browser.new_page()
+        visitor.goto(batch_url)
+        open_file_tool(visitor, 'scenario')
+        expect(visitor.locator('[data-selected-count]')).to_contain_text('3개 파일 선택')
+        assert page.request.post(batch_url+'/visibility', form={'csrf_token': csrf, 'visibility': 'hidden'}).ok
+        visitor.locator('[data-file-picker] > summary').click()
+        expect(visitor.locator('[data-file-status]')).to_contain_text('현재 볼 수 없는 선택')
+        expect(visitor.locator('[data-file-rows] button')).to_have_count(3)
+        expect(visitor.locator('[data-selected-count]')).to_contain_text('3개 파일 선택')
+        visitor.locator('[data-file-rows] button').first.click()
+        expect(visitor.locator('[data-selected-count]')).to_contain_text('2개 파일 선택')
+        visitor.close()
         browser.close()
 
 
@@ -483,7 +526,7 @@ def test_browser_bulk_64_retry_and_selected_stats(server):
         page.reload();expect(page.locator('#result-rows tr[data-item-id]')).to_have_count(64)
         assert_charts(page)
         page.goto(server+'/companies/1/comparison?version=latest');expect(page.locator('#result-rows tr[data-item-id]')).to_have_count(64)
-        expect(page.locator('.result-batch-header')).to_have_text('배치 #1 · 64개 결과')
+        expect(page.locator('.result-batch-header .batch-result-label')).to_have_text('배치 #1 · 64개 결과')
         page.goto(server+'/companies/1/analysis')
         expect(page.locator('#upload-form')).to_have_attribute('data-ready','true')
         page.locator('#new-upload').click()
@@ -496,7 +539,7 @@ def test_browser_bulk_64_retry_and_selected_stats(server):
         reanalyzed=page.request.post(server+f'/runs/{old_run}/reanalyze',form={'csrf_token':csrf,'alpha_mode':'previous'})
         assert reanalyzed.ok
         page.goto(server+'/companies/1/comparison?version=latest')
-        expect(page.locator('.result-batch-header')).to_have_text(['배치 #2 · 1개 결과','배치 #1 · 64개 결과'])
+        expect(page.locator('.result-batch-header .batch-result-label')).to_have_text(['배치 #2 · 1개 결과','배치 #1 · 64개 결과'])
         assert page.locator('#result-rows tr[data-batch-id]').evaluate_all('rows=>rows.map(row=>row.dataset.batchId)') == ['2']+['1']*64
         page.locator('#result-sort').select_option('concentration:desc')
         assert page.locator('#result-rows tr[data-batch-id]').evaluate_all('rows=>rows.map(row=>row.dataset.batchId)') == ['2']+['1']*64
@@ -506,7 +549,7 @@ def test_browser_bulk_64_retry_and_selected_stats(server):
         assert page.evaluate('IndexCalDashboard.selectedRows()[0].batch_id')==2
         page.goto(server+'/batches/2')
         expect(page.locator('#upload-form')).to_have_attribute('data-ready','true')
-        open_batch_memo(page)
+        open_batch_visibility(page)
         page.once('dialog',lambda dialog:dialog.dismiss())
         page.get_by_role('button',name='배치 삭제').click()
         assert page.url.endswith('/batches/2')
@@ -520,7 +563,7 @@ def test_browser_bulk_64_retry_and_selected_stats(server):
 
 def notebook_test_record(sample):
     return {
-        'sample': sample,
+        'sample_type': sample,
         'detector': '',
         'detector_concentration': None,
         'detector_unit': 'µg/mL',
@@ -531,7 +574,9 @@ def notebook_test_record(sample):
     }
 
 
-def test_browser_notebook_upload_validation_lock_and_history(server):
+def test_browser_notebook_upload_validation_lock_and_history(server, tmp_path):
+    import sqlite3
+
     data = synthetic_log()
     file = {
         'name': 'LOG_1_CH1_20261208_170000.csv',
@@ -555,8 +600,8 @@ def test_browser_notebook_upload_validation_lock_and_history(server):
 
         page.locator('#new-upload').click()
         expect(upload_controls).not_to_have_attribute('disabled', '')
-        page.locator('[data-notebook-upload-panel] summary').click()
-        upload.locator('[data-record-field="sample"]').fill('분석 대상 없는 기록')
+        page.locator('[data-notebook-upload-panel] > summary').click()
+        upload.locator('[data-record-field="sample_type"]').fill('분석 대상 없는 기록')
         page.locator('#log-files').set_input_files(file)
         concentration(page, 0, 2)
         page.locator('#analysis-submit').click()
@@ -565,8 +610,10 @@ def test_browser_notebook_upload_validation_lock_and_history(server):
 
         upload.locator('[data-notebook-analyte]').select_option('TnI')
         expect(upload.locator('[data-notebook-status]')).to_contain_text('입력한 연구노트 기록을 유지했습니다')
-        expect(upload.locator('[data-record-field="sample"]')).to_have_value('분석 대상 없는 기록')
-        upload.locator('[data-record-field="sample"]').fill('보관할 긴 시료 기록')
+        expect(upload.locator('[data-record-field="sample_type"]')).to_have_value('분석 대상 없는 기록')
+        upload.locator('[data-record-field="sample_type"]').fill('보관할 시료 기록')
+        upload_memo = '𐀀' * 4000 + '\n\n' + 'b' * 4000
+        upload.locator('[data-batch-memo]').fill(upload_memo)
         upload.locator('[data-notebook-profile-name]').fill('기준 프로파일')
         upload.locator('[data-notebook-save-profile]').click()
         expect(upload.locator('[data-notebook-status]')).to_contain_text('새 프로파일 판본')
@@ -592,10 +639,18 @@ def test_browser_notebook_upload_validation_lock_and_history(server):
         stored = page.request.get(server + '/batches/2/notebook').json()
         assert stored['analyte'] == 'TnI'
         assert stored['profile_id'] == profile_id
-        assert stored['record']['sample'] == '보관할 긴 시료 기록'
+        assert stored['record']['sample_type'] == '보관할 시료 기록'
+        assert stored['memo'] == upload_memo
         current = page.locator('[data-notebook-editor="current"]')
         page.locator('#batch-notebook-panel').evaluate('panel => { panel.open = true; }')
-        expect(current.locator('[data-record-field="sample"]')).to_have_value('보관할 긴 시료 기록')
+        expect(current.locator('[data-record-field="sample_type"]')).to_have_value('보관할 시료 기록')
+        toolbar = current.locator('.notebook-archive__toolbar')
+        save_record = toolbar.get_by_role('button', name='변경 내용 저장')
+        expect(current.locator('[data-notebook-save-record]')).to_have_count(1)
+        expect(save_record).to_be_enabled()
+        toolbar.locator('[data-notebook-save-profile]').focus()
+        page.keyboard.press('Tab')
+        expect(save_record).to_be_focused()
 
         csrf = page.locator('#notebook-csrf').input_value()
         newer = page.request.post(
@@ -615,21 +670,111 @@ def test_browser_notebook_upload_validation_lock_and_history(server):
         assert historical.evaluate('option => option.selected')
         assert historical.get_attribute('value') == f'historical:{profile_id}'
 
-        long_record = '긴 기록 줄\n' * 100
-        current.locator('[data-record-field="sample"]').fill(long_record)
+        long_record = '긴' * 4000 + '\n\n' + '𐀀' * 4000
+        current.locator('[data-batch-memo]').fill(long_record)
         current.locator('[data-notebook-save-record]').click()
-        expect(current.locator('[data-notebook-status]')).to_contain_text('배치 기록을 저장했습니다')
-        assert page.request.get(server + '/batches/2/notebook').json()['profile_id'] == profile_id
-        assert page.request.get(server + '/batches/2/notebook').json()['record']['sample'] == long_record
+        expect(current.locator('[data-notebook-status]')).to_contain_text('저장했습니다')
+        updated = page.request.get(server + '/batches/2/notebook').json()
+        assert updated['profile_id'] == profile_id and updated['id'] == stored['id']
+        assert updated['memo'] == long_record
 
         reader = browser.new_page()
         reader.goto(server + '/batches/2')
-        readonly_sample = reader.locator('[data-notebook-editor="current"] [data-record-field="sample"]')
+        readonly_sample = reader.locator('[data-notebook-editor="current"] [data-batch-memo]')
         expect(readonly_sample).to_have_attribute('readonly', '')
         expect(readonly_sample).to_have_value(long_record)
+        expect(reader.locator('[data-notebook-save-record]')).to_have_count(0)
         assert readonly_sample.evaluate(
             "el => {const style=getComputedStyle(el); return style.whiteSpace==='pre-wrap' && style.userSelect==='text';}"
         )
+
+        legacy_memo = '첫 줄\r\n둘째 줄\r마지막 줄'
+        legacy = {
+            **updated['record'], 'sample': 'legacy 007', 'program': 'recorded version',
+            'wells': [{'well': '7', 'unit': 'archived unit', 'notes': 'archived well note'}],
+            'steps': [{'well': 'tip', 'notes': 'legacy tip'}, {'well': '7', 'notes': 'first'},
+                      {'well': '7', 'notes': 'second'}, {'well': '8', 'notes': 'legacy ref'}],
+        }
+        note_url = server + '/batches/2/notebook'
+        saved_legacy = page.request.post(note_url, data={
+            'memo': legacy_memo, 'analyte': 'TnI', 'profile_id': profile_id, 'record': legacy,
+        }, headers={'X-CSRFToken': csrf})
+        assert saved_legacy.ok
+        legacy_id = saved_legacy.json()['id']
+        with sqlite3.connect(tmp_path / 'indexcal.sqlite3') as db:
+            db.execute("UPDATE notebook_revisions SET record=json_set(record, '$.notes', ?) WHERE id=?",
+                       ('retired text from an old version', legacy_id))
+        assert page.evaluate('IndexCalNotebook.reloadBatch(2)') is True
+        memo = current.locator('[data-batch-memo]')
+        expect(memo).to_have_value(legacy_memo.replace('\r\n', '\n').replace('\r', '\n'))
+        current.locator('[data-notebook-profile]').select_option(str(newer.json()['id']))
+        current.locator('[data-record-field="sample_type"]').fill('보관할 시료 기록')
+        wells = current.locator('[data-well-row]')
+        expect(wells).to_have_count(9)
+        assert all(well.locator('[data-well-field]').count() == 4 for well in wells.all())
+        expect(current.locator('[data-notebook-append-step="tip"], [data-notebook-append-step="8"]')).to_have_count(0)
+        current.locator('[data-notebook-append-step="7"]').click()
+        current.get_by_role('button', name='2번째 수행 기록 삭제').click()
+        current.locator('[data-record-field="sample_id"]').fill('0004')
+        with page.expect_request(lambda request: request.url == note_url and request.method == 'POST') as saving:
+            current.locator('[data-notebook-save-record]').click()
+        assert 'memo' not in saving.value.post_data_json and 'notes' not in saving.value.post_data_json['record']
+        expect(current.locator('[data-notebook-status]')).to_contain_text('저장했습니다')
+        rec = page.request.get(note_url).json()
+        assert rec['memo'] == legacy_memo
+        assert rec['record']['notes'] == ''
+        with sqlite3.connect(tmp_path / 'indexcal.sqlite3') as db:
+            assert db.execute("SELECT json_extract(record, '$.notes') FROM notebook_revisions WHERE id=?", (legacy_id,)).fetchone() == ('retired text from an old version',)
+        assert rec['record']['steps'] == [legacy['steps'][0], *legacy['steps'][2:], {'well': '7', 'notes': ''}]
+        assert rec['record']['sample'] == legacy['sample'] and rec['record']['program'] == legacy['program']
+        check_well = next(well for well in rec['record']['wells'] if well['well'] == '7')
+        assert check_well['notes'] == 'archived well note' and check_well['unit'] == 'archived unit'
+
+        reader.set_viewport_size({'width': 400, 'height': 900})
+        reader.goto(server + '/companies/1/comparison')
+        rows = reader.locator('#result-rows tr[data-run-id]')
+        expect(rows).to_have_count(2)
+        rows.first.locator('[data-select]').uncheck()
+        before = rows.evaluate_all('rows => rows.map(row => [row.dataset.runId, row.querySelector("[data-select]").checked])')
+        reader.locator('summary[aria-label="배치 #2 연구노트 보기"]').click()
+        disclosure = reader.locator('.batch-notebook-disclosure[open]')
+        expect(disclosure).to_contain_text('종류: 보관할 시료 기록 · ID: 0004')
+        expect(disclosure).to_contain_text('legacy 007')
+        expect(disclosure).to_contain_text('archived well note')
+        assert disclosure.locator('input, textarea, select, button').count() == 0
+        assert rows.evaluate_all('rows => rows.map(row => [row.dataset.runId, row.querySelector("[data-select]").checked])') == before
+        assert reader.evaluate('document.documentElement.scrollWidth <= window.innerWidth + 1')
+
+        page.reload()
+        page.locator('#batch-notebook-panel > summary').click()
+        classification = page.locator('.notebook-archive-panel--classify')
+        classification.locator(':scope > summary').click()
+        for analyte, draft in [('Aβ42 oligomer', 'unsaved draft\nline two'), ('TnI', '')]:
+            memo.fill(draft)
+            classification.locator('[data-classify-batch][value="2"]').check()
+            classification.locator('[data-notebook-analyte]').select_option(analyte)
+            classification.locator('[data-classify-save]').click()
+            expect(current.locator('[data-notebook-analyte]')).to_have_value(analyte)
+            expect(current.locator('[data-notebook-controls]')).to_be_enabled()
+            expect(memo).to_have_value(draft)
+            revision = page.request.get(note_url).json()['id']
+            current.locator('[data-notebook-save-record]').click()
+            expect(current.locator('[data-notebook-status]')).to_contain_text('저장했습니다')
+            saved = page.request.get(note_url).json()
+            assert (saved['memo'], saved['id']) == (draft, revision)
+
+        assert page.request.post(note_url, data={'memo': 'authorized hidden archive'}, headers={'X-CSRFToken': csrf}).ok
+        assert page.request.post(server + '/batches/2/visibility', form={'csrf_token': csrf, 'visibility': 'hidden'}).ok
+        page.goto(server + '/companies/1/comparison')
+        page.locator('summary[aria-label="배치 #2 연구노트 보기"]').click()
+        hidden = page.locator('.batch-notebook-disclosure[open]')
+        expect(hidden).to_contain_text('authorized hidden archive')
+        assert page.request.post(server + '/companies/1/lock', form={'csrf_token': csrf}).ok
+        with page.expect_response(lambda response: response.url == note_url + '?view=summary') as denied:
+            page.evaluate('window.dispatchEvent(new Event("focus"))')
+        assert denied.value.status == 404
+        expect(hidden).to_contain_text('현재 이 연구노트를 볼 수 없습니다.')
+        expect(hidden).not_to_contain_text('authorized hidden archive')
         reader.close()
         browser.close()
 
@@ -723,7 +868,7 @@ def test_browser_notebook_late_failed_and_cross_batch_responses(server):
         page = browser.new_page()
         register(page, server, '연구노트 응답 순서')
         upload = page.locator('[data-notebook-editor="upload"]')
-        page.locator('[data-notebook-upload-panel] summary').click()
+        page.locator('[data-notebook-upload-panel] > summary').click()
         page.evaluate(
             """() => {
               const original = window.fetch.bind(window);
@@ -752,31 +897,31 @@ def test_browser_notebook_late_failed_and_cross_batch_responses(server):
 
         upload.locator('[data-notebook-analyte]').select_option('TnI')
         page.wait_for_function('window.__companyNotebookRequests.length === 1')
-        expect(upload.locator('[data-record-field="sample"]')).to_be_disabled()
+        expect(upload.locator('[data-record-field="sample_type"]')).to_be_disabled()
         upload.locator('[data-notebook-analyte]').select_option('Aβ42 oligomer')
         page.wait_for_function('window.__companyNotebookRequests.length === 2')
         page.evaluate(
             """() => window.__companyNotebookRequests[1].resolve(new Response(JSON.stringify({
-              recent: {sample: '새 분석 대상 기록'},
-              profiles: [{id: 22, name: '새 프로파일', revision: 1, record: {sample: '새 프로파일 기록'}}]
+              recent: {sample_type: '새 분석 대상 기록'},
+              profiles: [{id: 22, name: '새 프로파일', revision: 1, record: {sample_type: '새 프로파일 기록'}}]
             }), {status: 200, headers: {'Content-Type': 'application/json'}}))"""
         )
-        expect(upload.locator('[data-record-field="sample"]')).to_have_value('새 분석 대상 기록')
-        upload.locator('[data-record-field="sample"]').fill('응답 뒤 사용자 수정')
+        expect(upload.locator('[data-record-field="sample_type"]')).to_have_value('새 분석 대상 기록')
+        upload.locator('[data-record-field="sample_type"]').fill('응답 뒤 사용자 수정')
         page.evaluate(
             """() => window.__companyNotebookRequests[0].resolve(new Response(JSON.stringify({
-              recent: {sample: '늦게 도착한 이전 기록'},
-              profiles: [{id: 11, name: '이전 프로파일', revision: 1, record: {sample: '이전 값'}}]
+              recent: {sample_type: '늦게 도착한 이전 기록'},
+              profiles: [{id: 11, name: '이전 프로파일', revision: 1, record: {sample_type: '이전 값'}}]
             }), {status: 200, headers: {'Content-Type': 'application/json'}}))"""
         )
         page.evaluate('new Promise(resolve => setTimeout(resolve, 0))')
-        expect(upload.locator('[data-record-field="sample"]')).to_have_value('응답 뒤 사용자 수정')
+        expect(upload.locator('[data-record-field="sample_type"]')).to_have_value('응답 뒤 사용자 수정')
         expect(upload.locator('[data-notebook-profile] option')).to_have_count(2)
         expect(upload.locator('[data-notebook-profile] option').nth(1)).to_contain_text('새 프로파일')
 
         upload.locator('[data-notebook-analyte]').select_option('TnI')
         page.wait_for_function('window.__companyNotebookRequests.length === 3')
-        expect(upload.locator('[data-record-field="sample"]')).to_be_disabled()
+        expect(upload.locator('[data-record-field="sample_type"]')).to_be_disabled()
         page.evaluate(
             """() => window.__companyNotebookRequests[2].resolve(new Response(
               JSON.stringify({error: '불러오기 실패'}),
@@ -802,7 +947,7 @@ def test_browser_notebook_late_failed_and_cross_batch_responses(server):
         for sample in ('첫 배치 기록', '둘째 배치 기록'):
             created = page.request.post(
                 server + '/companies/1/batches',
-                form={'csrf_token': csrf, 'memo': ''},
+                form={'csrf_token': csrf},
             )
             assert created.ok
             batch_id = created.json()['batch_id']
@@ -820,19 +965,19 @@ def test_browser_notebook_late_failed_and_cross_batch_responses(server):
         page.wait_for_function('window.__batchNotebookRequests.length === 2')
         page.evaluate(
             """() => window.__batchNotebookRequests[1].resolve(new Response(JSON.stringify({
-              id: 202, analyte: '', profile_id: null, record: {sample: '둘째 응답'}
+              id: 202, analyte: '', profile_id: null, record: {sample_type: '둘째 응답'}
             }), {status: 200, headers: {'Content-Type': 'application/json'}}))"""
         )
         current = page.locator('[data-notebook-editor="current"]')
-        expect(current.locator('[data-record-field="sample"]')).to_have_value('둘째 응답')
+        expect(current.locator('[data-record-field="sample_type"]')).to_have_value('둘째 응답')
         page.evaluate(
             """() => window.__batchNotebookRequests[0].resolve(new Response(JSON.stringify({
-              id: 101, analyte: '', profile_id: null, record: {sample: '늦은 첫째 응답'}
+              id: 101, analyte: '', profile_id: null, record: {sample_type: '늦은 첫째 응답'}
             }), {status: 200, headers: {'Content-Type': 'application/json'}}))"""
         )
         page.evaluate('new Promise(resolve => setTimeout(resolve, 0))')
         expect(current).to_have_attribute('data-batch-id', str(batch_ids[1]))
-        expect(current.locator('[data-record-field="sample"]')).to_have_value('둘째 응답')
+        expect(current.locator('[data-record-field="sample_type"]')).to_have_value('둘째 응답')
 
         page.evaluate(f'void IndexCalNotebook.reloadBatch({batch_ids[0]})')
         page.wait_for_function('window.__batchNotebookRequests.length === 3')
@@ -853,7 +998,7 @@ def test_browser_notebook_late_failed_and_cross_batch_responses(server):
         )
         assert page.evaluate(f'IndexCalNotebook.reloadBatch({batch_ids[1]})') is True
         page.locator('#batch-notebook-panel').evaluate('panel => { panel.open = true; }')
-        current.locator('[data-record-field="sample"]').fill('저장 응답 대기 중')
+        current.locator('[data-record-field="sample_type"]').fill('저장 응답 대기 중')
         page.evaluate('window.__holdNotebookSave = true')
         current.locator('[data-notebook-save-record]').click()
         page.wait_for_function('window.__notebookSaveRequests.length === 1')
@@ -866,7 +1011,7 @@ def test_browser_notebook_late_failed_and_cross_batch_responses(server):
         )
         expect(current.locator('[data-notebook-controls]')).not_to_have_attribute('disabled', '')
         expect(current).to_have_attribute('data-batch-id', str(batch_ids[0]))
-        expect(current.locator('[data-record-field="sample"]')).to_have_value('첫 배치 기록')
+        expect(current.locator('[data-record-field="sample_type"]')).to_have_value('첫 배치 기록')
         page.evaluate('''() => {
           const original = window.fetch.bind(window);
           window.fetch = (input, options = {}) => {
@@ -885,7 +1030,7 @@ def test_browser_notebook_late_failed_and_cross_batch_responses(server):
           id: 999, name: '이전 배치 프로파일', revision: 1, record: {sample: '이전 값'}
         }), {status: 200, headers: {'Content-Type': 'application/json'}}))''')
         expect(current.locator('[data-notebook-profile]')).to_have_value('')
-        expect(current.locator('[data-record-field="sample"]')).to_have_value('둘째 배치 기록')
+        expect(current.locator('[data-record-field="sample_type"]')).to_have_value('둘째 배치 기록')
         browser.close()
 
 
@@ -1020,13 +1165,14 @@ def test_browser_shared_comparison_and_validation_workspace(server, tmp_path):
         with sqlite3.connect(tmp_path / 'indexcal.sqlite3') as db:
             db.execute('INSERT INTO operator_credentials (id,password_hash,credential_epoch) VALUES (1,?,1)',
                        (generate_password_hash('browser-operator-password'),))
+        page.locator('[data-operator-menu] > summary').click()
         page.locator('[data-operator-password]').fill('browser-operator-password')
         page.locator('[data-operator-unlock]').click()
         expect(page.locator('[data-operator-lock]')).to_be_enabled()
         expect(page.locator('[data-preview-origin]')).to_contain_text('저장')
         assert f'record_id={record_id}' in page.url
         page.locator('[data-operator-lock]').click()
-        expect(page.locator('[data-operator-unlock]')).to_be_enabled()
+        expect(page.locator('[data-operator-password]')).to_be_enabled()
         expect(page.locator('[data-preview-origin]')).to_contain_text('저장')
         assert f'record_id={record_id}' in page.url
         page.goto(server + '/validation?company_id=1&analyte=TnI')
@@ -1046,6 +1192,7 @@ def test_browser_shared_comparison_and_validation_workspace(server, tmp_path):
         confirm.click()
         expect(page.locator('[data-setting-count]')).to_have_text('1건')
         page.locator('[data-member-rows] input[type=checkbox]').first.check()
+        page.locator('.validation-jobs-panel > summary').click()
         recalc = page.locator('[data-recalculate-setting]')
         expect(recalc).to_be_enabled()
         page.once('dialog', lambda dialog: dialog.accept())
@@ -1134,4 +1281,74 @@ def test_browser_shared_navigation_and_compact_result_layout(server):
         expect(reader.locator('.app-header .badge')).to_have_text('읽기 전용')
         reader.close()
         assert not errors, errors
+        browser.close()
+
+
+def test_browser_sample_labels_and_frozen_legacy_details(server):
+    legacy = '  Original sample\nleading and trailing spaces  '
+    cases = [
+        ({'sample_id': '0007', 'sample_lot': '02'}, 'ID: 0007 · 로트: 02'),
+        ({'sample': 'Original only'}, 'Original only'),
+        ({}, '기록 없음'),
+        ({'sample_type': 'Archived specimen', 'sample_id': '0004', 'sample': legacy}, '종류: Archived specimen · ID: 0004'),
+    ]
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page()
+        register(page, server, '시료 표시 테스트')
+        csrf = page.locator('#notebook-csrf').input_value()
+        headers = {'X-CSRFToken': csrf}
+        members = []
+        for index, (record, label) in enumerate(cases, start=1):
+            notebook = {'analyte': 'Archive', 'profile_id': None, 'record': record}
+            created = page.request.post(server + '/companies/1/batches', form={
+                'csrf_token': csrf, 'notebook': json.dumps(notebook),
+            })
+            assert created.status == 201
+            batch_url = server + f"/batches/{created.json()['batch_id']}"
+            uploaded = page.request.post(batch_url + '/items', multipart={
+                'csrf_token': csrf, 'concentration_0': str(index),
+                'files': {'name': f'LOG_{index}_CH1_20261208_170000.csv', 'mimeType': 'text/csv', 'buffer': synthetic_log()},
+            })
+            assert uploaded.ok
+            row = uploaded.json()['rows'][0]
+            review = page.request.get(batch_url + '/review').json()
+            approved = page.request.post(batch_url + '/review', headers=headers, data={
+                'excluded': [], 'review_token': review['review_token'],
+            })
+            assert approved.ok
+            registered = page.request.post(batch_url + '/share', headers=headers, data={
+                'review_id': approved.json()['review_id'], 'item_ids': [row['item_id']],
+            })
+            assert registered.status == 201
+            members.append((row['run_id'], registered.json()['copy_ids'][0], label))
+
+        def check_validation_rows(shared):
+            query = '/validation?analyte=Archive' + ('' if shared else '&company_id=1')
+            page.goto(server + query)
+            for run_id, copy_id, label in members:
+                member_id = copy_id if shared else run_id
+                row = page.locator(f'[data-member-rows] tr:has(input[value="{member_id}"])')
+                expect(row.locator('td:nth-child(6)')).to_have_text(label)
+            combined_id = members[-1][1 if shared else 0]
+            combined = page.locator(f'[data-member-rows] tr:has(input[value="{combined_id}"]) details')
+            combined.locator('summary').click()
+            detail = combined.locator('.validation-legacy-sample')
+            expect(detail).to_be_visible()
+            assert detail.text_content() == f'이전 시료 기록: {legacy}'
+
+        check_validation_rows(shared=False)
+        assert page.request.post(batch_url + '/notebook', headers=headers, data={
+            'analyte': 'Archive', 'profile_id': None, 'record': {'sample': 'Updated live sample'},
+        }).ok
+        page.goto(server + '/shared?analyte=Archive')
+        for _, copy_id, label in members:
+            row = page.locator(f'[data-shared-rows] tr[data-copy-id="{copy_id}"]')
+            expect(row.locator('td:nth-child(5) small').last).to_have_text(label)
+        page.locator(f'[data-shared-rows] tr[data-copy-id="{members[-1][1]}"] button').click()
+        archived = page.locator('[data-detail-notebook]')
+        expect(archived).to_contain_text('이전 시료 기록')
+        assert archived.get_by_text('Original sample', exact=False).text_content() == legacy
+        expect(archived).not_to_contain_text('Updated live sample')
+        check_validation_rows(shared=True)
         browser.close()

@@ -38,11 +38,13 @@ def create_app(config=None):
     from .db import init_db, db_session
     from .auth import configure_operator_password
     from .models import Company
+    from .notebook import BATCH_MEMO_LIMIT
     from .services import backfill_experimental_indices, recover_interrupted
     from .routes import bp
     from .validation_routes import bp as validation_bp
     from .recalculation import recover_recalculations
     init_db(app)
+    app.jinja_env.globals['batch_memo_limit'] = BATCH_MEMO_LIMIT
     app.register_blueprint(bp)
     app.register_blueprint(validation_bp)
     with app.app_context():

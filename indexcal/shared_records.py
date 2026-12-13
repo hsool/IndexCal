@@ -467,6 +467,10 @@ def register_shared_copies(batch_id: int, payload_value: object) -> list[int]:
             if hashlib.sha256(raw_bytes).hexdigest() != source.sha256:
                 raise ValueError("source data integrity check failed")
             experimental = db.get(ExperimentalIndex, (run.id, METHOD_VERSION))
+            notebook_snapshot = copy.deepcopy(serialize_revision(notebook))
+            notebook_record = notebook_snapshot.get("record")
+            if isinstance(notebook_record, dict):
+                notebook_record.pop("notes", None)
             snapshot = {
                 "company_name": company.name,
                 "batch_id": batch.id,
@@ -484,7 +488,7 @@ def register_shared_copies(batch_id: int, payload_value: object) -> list[int]:
                 "revision_id": run.revision_id,
                 "version": run.version,
                 "experimental": _experimental_snapshot(experimental),
-                "notebook": copy.deepcopy(serialize_revision(notebook)),
+                "notebook": notebook_snapshot,
                 "batch_memo": batch.memo,
                 "registered_at": registered_at,
             }

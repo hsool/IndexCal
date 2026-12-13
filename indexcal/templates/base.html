@@ -6,6 +6,8 @@
   <title>{% block title %}IndexCal{% endblock %}</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}">
   <link rel="stylesheet" href="{{ url_for('static', filename='validation.css') }}">
+  <link rel="stylesheet" href="{{ url_for('static', filename='notebook.css') }}">
+  <link rel="stylesheet" href="{{ url_for('static', filename='operator-menu.css') }}">
 </head>
 <body>
   {% set nav_company = company|default(navigation_company|default(none)) %}
@@ -42,19 +44,55 @@
       <span class="badge {{ 'ok' if nav_writable else '' }}" title="{{ nav_company.name }} 회사 수정 권한">
         {{ '수정 가능' if nav_writable else '읽기 전용' }}
       </span>
-      <details class="settings-menu">
-        <summary aria-label="설정">
-          <svg viewBox="0 0 24 24" aria-hidden="true">
-            <path d="M12 8.25A3.75 3.75 0 1 0 12 15.75 3.75 3.75 0 0 0 12 8.25ZM19.5 12a7.5 7.5 0 0 0-.12-1.34l2-1.56-2-3.46-2.48 1a7.6 7.6 0 0 0-2.32-1.34L14.2 2.66h-4l-.38 2.64A7.6 7.6 0 0 0 7.5 6.64l-2.48-1-2 3.46 2 1.56a7.6 7.6 0 0 0 0 2.68l-2 1.56 2 3.46 2.48-1a7.6 7.6 0 0 0 2.32 1.34l.38 2.64h4l.38-2.64a7.6 7.6 0 0 0 2.32-1.34l2.48 1 2-3.46-2-1.56A7.5 7.5 0 0 0 19.5 12Z"/>
-          </svg>
-        </summary>
-        <div class="settings-popover">
-          <strong>{{ nav_company.name }}</strong>
-          <a href="{{ url_for('web.company', company_id=nav_company.id) }}">회사 워크스페이스 · 설정</a>
-          <a href="{{ url_for('web.calibrations', company_id=nav_company.id) }}">기기 · 채널 보정 관리</a>
-        </div>
-      </details>
     {% endif %}
+    <details class="settings-menu operator-menu"
+             data-operator-menu
+             data-operator-status-url="{{ url_for('validation_web.operator_status') }}"
+             data-operator-unlock-url="{{ url_for('validation_web.operator_unlock') }}"
+             data-operator-lock-url="{{ url_for('validation_web.operator_lock') }}">
+      <summary aria-label="설정 및 운영자 권한">
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M12 8.25A3.75 3.75 0 1 0 12 15.75 3.75 3.75 0 0 0 12 8.25ZM19.5 12a7.5 7.5 0 0 0-.12-1.34l2-1.56-2-3.46-2.48 1a7.6 7.6 0 0 0-2.32-1.34L14.2 2.66h-4l-.38 2.64A7.6 7.6 0 0 0 7.5 6.64l-2.48-1-2 3.46 2 1.56a7.6 7.6 0 0 0 0 2.68l-2 1.56 2 3.46 2.48-1a7.6 7.6 0 0 0 2.32 1.34l.38 2.64h4l.38-2.64a7.6 7.6 0 0 0 2.32-1.34l2.48 1 2-3.46-2-1.56A7.5 7.5 0 0 0 19.5 12Z"/>
+        </svg>
+      </summary>
+      <div class="settings-popover operator-menu__popover">
+        {% if nav_company %}
+          <section class="operator-menu__company" aria-labelledby="operator-company-heading">
+            <strong id="operator-company-heading">{{ nav_company.name }}</strong>
+            <a href="{{ url_for('web.company', company_id=nav_company.id) }}">회사 워크스페이스 · 설정</a>
+            <a href="{{ url_for('validation_web.page', company_id=nav_company.id, _anchor='channel-calibrations') }}">α 관리</a>
+          </section>
+        {% endif %}
+        <section class="operator-menu__access" aria-labelledby="operator-access-heading">
+          <div class="operator-menu__heading">
+            <strong id="operator-access-heading">운영자 권한</strong>
+            <span class="operator-menu__state" data-operator-state>상태 확인 전</span>
+          </div>
+          <form class="operator-menu__form" data-operator-form novalidate>
+            <input type="hidden" data-operator-csrf value="{{ csrf_token() }}">
+            <label for="operator-menu-password">
+              운영자 비밀번호
+              <input id="operator-menu-password"
+                     type="password"
+                     maxlength="256"
+                     autocomplete="current-password"
+                     autocapitalize="none"
+                     spellcheck="false"
+                     data-operator-password
+                     disabled>
+            </label>
+            <div class="operator-menu__actions">
+              <button type="submit" data-operator-unlock disabled>잠금 해제</button>
+              <button type="button" class="secondary" data-operator-lock disabled>잠그기</button>
+            </div>
+            <p class="operator-menu__status"
+               role="status"
+               aria-live="polite"
+               data-operator-status>메뉴를 열면 현재 상태를 확인합니다.</p>
+          </form>
+        </section>
+      </div>
+    </details>
   </header>
   <main>
     {% for category, message in get_flashed_messages(with_categories=true) %}
@@ -72,5 +110,6 @@
       if (target) window.location.assign(target);
     });
   </script>
+  <script src="{{ url_for('static', filename='operator-menu.js') }}" defer></script>
 </body>
 </html>

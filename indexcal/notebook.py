@@ -11,6 +11,7 @@ from .auth import can_write, require_write
 from .db import write_session
 from .models import Batch, NotebookProfile, NotebookRevision
 
+BATCH_MEMO_LIMIT = 8002
 _MAX_IDENTIFIER_LENGTH = 120
 _MAX_TEXT_LENGTH = 4000
 _MAX_UNIT_LENGTH = 120
@@ -19,6 +20,9 @@ _MAX_MIX_COUNT = 1_000_000_000
 _ALLOWED_WELLS = {"tip", *(str(number) for number in range(1, 9))}
 _RECORD_KEYS = {
     "sample",
+    "sample_type",
+    "sample_id",
+    "sample_lot",
     "detector",
     "detector_concentration",
     "detector_unit",
@@ -78,6 +82,40 @@ def _text(value: object, label: str, limit: int = _MAX_TEXT_LENGTH) -> str:
     return value
 
 
+def validate_batch_memo(value: object, current: str = "") -> str:
+    """Validate a mutable batch memo without normalizing its stored text."""
+    limit = max(BATCH_MEMO_LIMIT, len(current))
+    if not isinstance(value, str) or len(value) > limit:
+        raise ValueError(f"배치 메모는 {limit}자 이하여야 합니다.")
+    if any(
+        (ord(character) < 0x20 and character not in "\t\n\r")
+        or ord(character) in {0xFFFE, 0xFFFF}
+        or 0xD800 <= ord(character) <= 0xDFFF
+        for character in value
+    ):
+        raise ValueError("배치 메모에 허용되지 않는 문자가 포함되어 있습니다.")
+    return value
+
+
+def sample_label(record: object) -> str:
+    """Return the plain-text display label for an archival sample record."""
+    if not isinstance(record, dict):
+        return "기록 없음"
+    parts: list[str] = []
+    for key, label in (
+        ("sample_type", "종류"),
+        ("sample_id", "ID"),
+        ("sample_lot", "로트"),
+    ):
+        value = record.get(key)
+        if isinstance(value, str) and value:
+            parts.append(f"{label}: {value}")
+    if parts:
+        return " · ".join(parts)
+    legacy = record.get("sample")
+    return legacy if isinstance(legacy, str) and legacy else "기록 없음"
+
+
 def _number(
     value: object,
     label: str,
@@ -115,6 +153,8 @@ def _well_id(value: object, label: str) -> str:
 def validate_notebook_record(value: object) -> dict[str, Any]:
     """Validate and normalize archival, user-entered notebook metadata."""
     record = _object(value, _RECORD_KEYS, "record")
+    if record.get("notes", "") != "":
+        raise ValueError("record.notes is retired; use the batch memo")
     wells_value = record.get("wells", [])
     steps_value = record.get("steps", [])
     if not isinstance(wells_value, list):
@@ -174,6 +214,13 @@ def validate_notebook_record(value: object) -> dict[str, Any]:
 
     return {
         "sample": _text(record.get("sample", ""), "record.sample"),
+        "sample_type": _text(
+            record.get("sample_type", ""), "record.sample_type"
+        ),
+        "sample_id": _text(record.get("sample_id", ""), "record.sample_id"),
+        "sample_lot": _text(
+            record.get("sample_lot", ""), "record.sample_lot"
+        ),
         "detector": _text(record.get("detector", ""), "record.detector"),
         "detector_concentration": _number(
             record.get("detector_concentration"),
@@ -184,7 +231,7 @@ def validate_notebook_record(value: object) -> dict[str, Any]:
             "record.detector_unit",
             _MAX_UNIT_LENGTH,
         ),
-        "notes": _text(record.get("notes", ""), "record.notes"),
+        "notes": "",
         "program": _text(record.get("program", ""), "record.program"),
         "wells": wells,
         "steps": steps,
@@ -270,14 +317,39 @@ def serialize_revision(revision: NotebookRevision | None) -> dict[str, Any]:
     }
 
 
-def get_batch_notebook(db: Session, batch_id: int) -> dict[str, Any]:
-    revision = db.scalar(
+def _latest_batch_revision(
+    db: Session, batch_id: int
+) -> NotebookRevision | None:
+    return db.scalar(
         select(NotebookRevision)
         .where(NotebookRevision.batch_id == batch_id)
         .order_by(NotebookRevision.id.desc())
         .limit(1)
     )
-    return serialize_revision(revision)
+
+
+def _serialize_batch_notebook(
+    batch: Batch, revision: NotebookRevision | None
+) -> dict[str, Any]:
+    return {
+        **serialize_revision(revision),
+        "memo": batch.memo,
+        "memo_limit": max(BATCH_MEMO_LIMIT, len(batch.memo)),
+    }
+
+
+def _record_without_legacy_notes(record: dict[str, Any]) -> dict[str, Any]:
+    return {**record, "notes": ""}
+
+
+def get_batch_notebook(db: Session, batch_id: int) -> dict[str, Any]:
+    batch_id = _positive_id(batch_id, "batch_id")
+    batch = db.get(Batch, batch_id)
+    if batch is None or batch.visibility == "deleted":
+        raise ValueError("batch not found")
+    return _serialize_batch_notebook(
+        batch, _latest_batch_revision(db, batch_id)
+    )
 
 
 def save_batch_notebook(batch_id: int, payload: object) -> dict[str, Any]:
@@ -286,8 +358,29 @@ def save_batch_notebook(batch_id: int, payload: object) -> dict[str, Any]:
         batch = db.get(Batch, batch_id)
         if batch is None or batch.visibility == "deleted":
             raise ValueError("batch not found")
-        revision = append_batch_notebook(db, batch, payload)
-        return serialize_revision(revision)
+        require_write(db, batch.company_id)
+        combined = _object(
+            payload,
+            {"analyte", "profile_id", "record", "memo"},
+            "notebook",
+        )
+        notebook_keys = {"analyte", "profile_id", "record"}
+        supplied_notebook_keys = notebook_keys & set(combined)
+        if supplied_notebook_keys and supplied_notebook_keys != notebook_keys:
+            raise ValueError("notebook requires analyte, profile_id, and record")
+        if not supplied_notebook_keys and "memo" not in combined:
+            raise ValueError("notebook requires notebook fields or memo")
+        if "memo" in combined:
+            batch.memo = validate_batch_memo(combined["memo"], batch.memo)
+        if supplied_notebook_keys:
+            revision = append_batch_notebook(
+                db,
+                batch,
+                {key: combined[key] for key in notebook_keys},
+            )
+        else:
+            revision = _latest_batch_revision(db, batch.id)
+        return _serialize_batch_notebook(batch, revision)
 
 
 def get_company_notebook(
@@ -338,11 +431,11 @@ def get_company_notebook(
                 "id": profile.id,
                 "name": profile.name,
                 "revision": profile.revision,
-                "record": profile.record,
+                "record": _record_without_legacy_notes(profile.record),
             }
             for profile in latest_profiles.values()
         ],
-        "recent": recent.record if recent is not None else None,
+        "recent": _record_without_legacy_notes(recent.record) if recent is not None else None,
     }
 
 
@@ -442,7 +535,7 @@ def classify_notebook_batches(
                 analyte=analyte,
                 profile_id=profile_id,
                 record=(
-                    previous.record
+                    _record_without_legacy_notes(previous.record)
                     if previous is not None
                     else validate_notebook_record({})
                 ),

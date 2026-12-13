@@ -7,6 +7,7 @@
   const csrf = document.getElementById('validation-csrf')?.value || '';
   const companyId = positiveId(workspace.dataset.companyId);
   const sharedScope = companyId === null;
+  const handed = JSON.parse(document.getElementById('validation-handoff-data')?.textContent || 'null');
   const numberFormat = new Intl.NumberFormat('ko-KR', {maximumSignificantDigits: 8});
   const dateTimeFormat = new Intl.DateTimeFormat('ko-KR', {
     timeZone: 'Asia/Seoul', year: 'numeric', month: '2-digit', day: '2-digit',
@@ -17,6 +18,13 @@
     index_k_adjusted: 'K-adjusted RSF · gamma',
     index_soft_k: 'Soft-K RSF · soft lambda',
     index_t50: 'T50 · alpha 모드',
+  });
+  const jobStatusLabels = Object.freeze({
+    pending: '대기',
+    running: '진행',
+    succeeded: '완료',
+    failed: '실패',
+    interrupted: '중단',
   });
 
   const elements = {
@@ -57,14 +65,12 @@
     comparisonList: workspace.querySelector('[data-comparison-list]'),
     settingCount: workspace.querySelector('[data-setting-count]'),
     settingList: workspace.querySelector('[data-setting-list]'),
+    applicationList: workspace.querySelector('[data-application-list]'),
     jobCount: workspace.querySelector('[data-job-count]'),
+    jobSummary: workspace.querySelector('[data-job-summary]'),
     jobRows: workspace.querySelector('[data-job-rows]'),
     jobEmpty: workspace.querySelector('[data-job-empty]'),
-    operatorState: workspace.querySelector('[data-operator-state]'),
-    operatorPassword: workspace.querySelector('[data-operator-password]'),
-    operatorUnlock: workspace.querySelector('[data-operator-unlock]'),
-    operatorLock: workspace.querySelector('[data-operator-lock]'),
-    operatorStatus: workspace.querySelector('[data-operator-status]'),
+    stepIndicators: Array.from(document.querySelectorAll('.validation-steps [data-step-indicator]')),
   };
 
   const state = {
@@ -81,6 +87,7 @@
     recordBusy: false,
     mutationBusy: false,
     pendingMemberIds: initialMemberIds(),
+    exactHandoff: Boolean(handed?.member_ids?.length),
   };
 
   function positiveId(value) {
@@ -90,6 +97,7 @@
   }
 
   function initialMemberIds() {
+    if (handed?.member_ids?.length) return handed.member_ids;
     const params = new URL(window.location.href).searchParams;
     const values = params.getAll('member_ids').flatMap(value => value.split(','));
     return Array.from(new Set(values.map(value => positiveId(value.trim())).filter(value => value !== null)));
@@ -218,6 +226,21 @@
     updateControls();
   }
 
+  function updateWorkflowProgress() {
+    const hasResult = state.previewBusy || (!elements.previewPanel.hidden && Boolean(state.preview || state.record));
+    const hasSelection = Boolean(state.analyte && currentMemberIds().length);
+    const current = hasResult ? 'result' : (hasSelection ? 'settings' : 'selection');
+    for (const indicator of elements.stepIndicators) {
+      const step = indicator.dataset.stepIndicator;
+      const complete = (step === 'selection' && (hasSelection || hasResult))
+        || (step === 'settings' && hasResult);
+      indicator.classList.toggle('is-complete', complete);
+      indicator.classList.toggle('is-current', step === current);
+      if (step === current) indicator.setAttribute('aria-current', 'step');
+      else indicator.removeAttribute('aria-current');
+    }
+  }
+
   function updateControls() {
     const selected = currentMemberIds();
     const scopeLocked = state.loading || state.mutationBusy;
@@ -253,9 +276,7 @@
       action.setAttribute('aria-disabled', disabled ? 'true' : 'false');
       action.tabIndex = disabled ? -1 : 0;
     }
-    if (elements.operatorPassword) elements.operatorPassword.disabled = editLocked;
-    if (elements.operatorUnlock) elements.operatorUnlock.disabled = editLocked;
-    if (elements.operatorLock) elements.operatorLock.disabled = editLocked || state.data?.operator !== true;
+    updateWorkflowProgress();
   }
 
   function setMutationBusy(busy) {
@@ -283,13 +304,13 @@
   }
 
   function memberProvenance(member) {
-    const parts = [`입력 v${display(member?.version)}`];
+    const parts = [`입력 판본 ${display(member?.version)}`];
     const runId = positiveId(member?.run_id);
     const sourceId = positiveId(member?.source_id);
     const copyId = positiveId(member?.copy_id);
-    if (runId !== null) parts.push(`run #${runId}`);
-    if (sourceId !== null) parts.push(`source #${sourceId}`);
-    if (copyId !== null) parts.push(`copy #${copyId}`);
+    if (runId !== null) parts.push(`분석 기록 #${runId}`);
+    if (sourceId !== null) parts.push(`원본 #${sourceId}`);
+    if (copyId !== null) parts.push(`공동 사본 #${copyId}`);
     parts.push(`등록 ${formatTime(member?.registered_at)}`);
     return parts.join(' · ');
   }
@@ -319,12 +340,20 @@
       });
       selectCell.append(input);
       const identity = tableCell();
-      identity.append(node('strong', `#${id}`), node('small', memberProvenance(member), 'muted validation-block'));
+      const provenance = node('details', '', 'validation-source-details');
+      provenance.append(
+        node('summary', '입력·출처 세부'),
+        node('small', memberProvenance(member), 'muted'),
+      );
+      if (member.sample && ['sample_type', 'sample_id', 'sample_lot'].some(key => member[key])) {
+        provenance.append(node('small', `이전 시료 기록: ${member.sample}`, 'muted validation-legacy-sample'));
+      }
+      identity.append(node('strong', `#${id}`), provenance);
       const scope = tableCell();
       scope.append(node('span', display(member.company_name)), node('small', `batch #${display(member.batch_id)}`, 'muted validation-block'));
       const file = tableCell(display(member.filename));
       const instrument = tableCell(`${display(member.serial)} · ${display(member.channel)}`);
-      const sample = tableCell(display(member.sample));
+      const sample = tableCell(display(member.sample_label));
       const concentration = tableCell(`${formatNumber(member.concentration)} ${display(member.unit)}`, 'num');
       row.append(selectCell, identity, scope, file, instrument, sample, concentration);
       elements.memberRows.append(row);
@@ -337,6 +366,21 @@
   function applyPendingMemberIds() {
     if (state.pendingMemberIds === null) return null;
     const requested = new Set(state.pendingMemberIds);
+    if (state.exactHandoff) {
+      state.exactHandoff = false;
+      state.pendingMemberIds = null;
+      const inputs = new Map([...elements.memberRows.querySelectorAll('input[type="checkbox"]')]
+        .map(input => [positiveId(input.value), input]));
+      const ordered = [...requested].map(id => inputs.get(id));
+      if (ordered.some(input => !input) || new Set(ordered.map(input => input.dataset.sourceId)).size !== requested.size) {
+        return {message: '전달된 파일 중 현재 범위에서 선택할 수 없는 결과가 있습니다. 자료를 다시 선택해 주세요.', failed: true};
+      }
+      elements.memberRows.prepend(...ordered.map(input => {
+        input.checked = true;
+        return input.closest('tr');
+      }));
+      return {message: `전달된 ${ordered.length}개 파일을 선택했습니다.`, failed: false};
+    }
     const selectedSources = new Set();
     let selectedCount = 0;
     let ignored = 0;
@@ -367,14 +411,10 @@
     if (!state.data) return;
     if (state.data.writable) {
       elements.accessNote.textContent = state.data.confirmable
-        ? '읽기 · 미리보기 · 스냅샷 저장 · 설정 확정 · 재계산 권한이 있습니다.'
-        : '읽기 · 미리보기 · 스냅샷 저장 권한이 있습니다. 공동 설정 확정과 재계산은 운영자만 가능합니다.';
+        ? '읽기 · 미리보기 · 비교 저장 · 설정 확정 · 이전 기록 적용 권한이 있습니다.'
+        : '읽기 · 미리보기 · 비교 저장 권한이 있습니다. 공동 설정 확정과 이전 기록 적용은 운영자만 가능합니다.';
     } else {
-      elements.accessNote.textContent = '방문자는 보관 자료 열람과 미리보기만 가능하며 스냅샷을 저장하거나 설정을 바꿀 수 없습니다.';
-    }
-    if (elements.operatorState) {
-      elements.operatorState.textContent = state.data.operator ? '운영자 잠금 해제됨' : '운영자 잠김';
-      elements.operatorState.className = `chip${state.data.operator ? ' good' : ''}`;
+      elements.accessNote.textContent = '방문자는 보관 자료 열람과 미리보기만 가능하며 비교를 저장하거나 설정을 바꿀 수 없습니다.';
     }
   }
 
@@ -383,7 +423,7 @@
     elements.comparisonCount.textContent = `${comparisons.length}건`;
     elements.comparisonList.replaceChildren();
     if (!comparisons.length) {
-      elements.comparisonList.append(node('p', state.analyte ? '저장된 비교 스냅샷이 없습니다.' : '분석 대상을 선택하세요.', 'muted'));
+      elements.comparisonList.append(node('p', state.analyte ? '저장한 비교가 없습니다.' : '분석 대상을 선택하세요.', 'muted'));
       return;
     }
     for (const record of comparisons) {
@@ -393,7 +433,7 @@
       const content = node('div');
       content.append(node('strong', display(record.payload.name)));
       content.append(node('small', `#${id} · ${display(metricLabels[record.payload.metric])} · ${formatTime(record.created_at)}`, 'muted validation-block'));
-      const open = button('스냅샷 열기', 'secondary mini');
+      const open = button('비교 열기', 'secondary mini');
       open.dataset.openRecord = String(id);
       open.addEventListener('click', () => openRecord(id));
       item.append(content, open);
@@ -430,13 +470,41 @@
       content.append(node('code', formatSetting(setting.value), 'validation-setting-value'));
       content.append(node('small', `${display(setting.actor)} · ${formatTime(setting.created_at)}${isCurrent ? ' · 현재' : ''}`, 'muted validation-block'));
       item.append(content);
-      if (isCurrent && state.data?.confirmable === true) {
-        const recalculate = button('선택 멤버 재계산', 'secondary mini');
-        recalculate.dataset.recalculateSetting = String(id);
-        recalculate.addEventListener('click', () => startJob(id));
-        item.append(recalculate);
-      }
       elements.settingList.append(item);
+    }
+    updateControls();
+  }
+
+  function renderApplications() {
+    elements.applicationList.replaceChildren();
+    const settings = Array.from(currentSettingIds().values());
+    if (!settings.length) {
+      const message = state.analyte
+        ? '적용할 수 있는 확정 설정이 없습니다.'
+        : '분석 대상을 선택하세요.';
+      elements.applicationList.append(node('p', message, 'muted'));
+      return;
+    }
+    settings.sort((left, right) => display(metricLabels[left.metric]).localeCompare(display(metricLabels[right.metric]), 'ko'));
+    for (const setting of settings) {
+      const id = positiveId(setting?.id);
+      if (id === null) continue;
+      const item = node('div', '', 'validation-application-item');
+      const content = node('div');
+      content.append(
+        node('strong', display(metricLabels[setting.metric])),
+        node('small', `현재 설정 #${id} · v${display(setting.version)} · ${formatSetting(setting.value)}`, 'muted validation-block'),
+      );
+      item.append(content);
+      if (state.data?.confirmable === true) {
+        const apply = button('선택 자료에 적용', 'secondary mini');
+        apply.dataset.recalculateSetting = String(id);
+        apply.addEventListener('click', () => startJob(id));
+        item.append(apply);
+      } else {
+        item.append(node('small', sharedScope ? '운영자 권한 필요' : '회사 쓰기 권한 필요', 'muted'));
+      }
+      elements.applicationList.append(item);
     }
     updateControls();
   }
@@ -447,7 +515,9 @@
       const status = typeof item?.status === 'string' ? item.status : 'unknown';
       counts.set(status, (counts.get(status) || 0) + 1);
     }
-    return Array.from(counts.entries()).map(([status, count]) => `${status} ${count}`).join(' · ') || '—';
+    return Array.from(counts.entries())
+      .map(([status, count]) => `${jobStatusLabels[status] || status} ${count}`)
+      .join(' · ') || '—';
   }
 
   function upsertJob(job) {
@@ -463,13 +533,28 @@
   function renderJobs() {
     const jobs = Array.isArray(state.data?.jobs) ? state.data.jobs : [];
     elements.jobCount.textContent = `${jobs.length}건`;
+    const activeCount = jobs.filter(job => ['pending', 'running'].includes(job?.status)).length;
+    const failedCount = jobs.reduce((count, job) => count + (Array.isArray(job?.items)
+      ? job.items.filter(item => ['failed', 'interrupted'].includes(item?.status)).length
+      : 0), 0);
+    if (!state.analyte) {
+      setStatus(elements.jobSummary, '분석 대상 선택 필요');
+    } else if (!jobs.length) {
+      setStatus(elements.jobSummary, '실행 기록 없음');
+    } else {
+      const summary = [];
+      if (activeCount) summary.push(`진행 ${activeCount}건`);
+      if (failedCount) summary.push(`확인 필요 ${failedCount}건`);
+      if (!summary.length) summary.push('진행·실패 없음');
+      setStatus(elements.jobSummary, summary.join(' · '), failedCount > 0);
+    }
     elements.jobRows.replaceChildren();
     elements.jobEmpty.hidden = jobs.length !== 0 || !state.analyte;
     for (const job of jobs) {
       const id = positiveId(job?.id);
       if (id === null) continue;
       const row = node('tr');
-      row.append(tableCell(`#${id}`), tableCell(`#${display(job.setting_id)}`), tableCell(display(job.status)),
+      row.append(tableCell(`#${id}`), tableCell(`#${display(job.setting_id)}`), tableCell(jobStatusLabels[job.status] || display(job.status)),
         tableCell(jobCounts(job)), tableCell(formatTime(job.created_at)));
       const actions = tableCell('', 'validation-job-actions');
       const refresh = button('상세 새로고침', 'secondary mini');
@@ -491,7 +576,7 @@
       if (errors.length) {
         const details = node('details', '', 'validation-job-errors');
         details.append(node('summary', `오류 ${errors.length}건`));
-        for (const item of errors) details.append(node('p', `member #${display(item.member_id)}: ${display(item.error)}`));
+        for (const item of errors) details.append(node('p', `자료 #${display(item.member_id)}: ${display(item.error)}`));
         actions.append(details);
       }
       row.append(actions);
@@ -505,6 +590,7 @@
     const selectionNotice = renderMembers(state.data?.members);
     renderComparisons();
     renderSettings();
+    renderApplications();
     renderJobs();
     updateControls();
     return selectionNotice;
@@ -520,7 +606,9 @@
     elements.comparisonList.replaceChildren(node('p', '저장된 비교 이력을 불러오는 중입니다.', 'muted'));
     elements.settingCount.textContent = '0건';
     elements.settingList.replaceChildren(node('p', '설정 판본 이력을 불러오는 중입니다.', 'muted'));
+    elements.applicationList.replaceChildren(node('p', '확정 설정을 불러오는 중입니다.', 'muted'));
     elements.jobCount.textContent = '0건';
+    setStatus(elements.jobSummary, '실행 기록을 불러오는 중입니다.');
     elements.jobRows.replaceChildren();
     elements.jobEmpty.hidden = true;
     clearRenderedSnapshot();
@@ -876,18 +964,18 @@
       elements.recordActions.append(node('span', '미리보기는 아직 저장되지 않았습니다. 저장해도 설정은 변경되지 않습니다.', 'muted'));
       return;
     }
-    elements.recordActions.append(node('strong', `스냅샷 #${record.id}`), exportLink(record.id, 'csv'), exportLink(record.id, 'xlsx'));
+    elements.recordActions.append(node('strong', `저장한 비교 #${record.id}`), exportLink(record.id, 'csv'), exportLink(record.id, 'xlsx'));
   }
 
   function renderConfirmations(snapshot, record, variants) {
     elements.confirmations.replaceChildren();
     elements.confirmations.append(node('h3', '후보 설정 확정'));
     if (!record) {
-      elements.confirmations.append(node('p', '후보를 확정하려면 먼저 표시된 미리보기를 스냅샷으로 저장해야 합니다.', 'muted'));
+      elements.confirmations.append(node('p', '후보를 확정하려면 먼저 표시된 결과를 저장해야 합니다.', 'muted'));
       return;
     }
     if (!Array.isArray(snapshot.candidates) || snapshot.candidates.length === 0) {
-      elements.confirmations.append(node('p', '이 스냅샷은 기준선만 보관하며 확정할 후보가 없습니다.', 'muted'));
+      elements.confirmations.append(node('p', '이 비교는 기준값만 보관하며 확정할 후보가 없습니다.', 'muted'));
       return;
     }
     const stale = !baselineIsCurrent(snapshot);
@@ -910,7 +998,7 @@
     if (state.data?.confirmable !== true) {
       elements.confirmations.append(node('p', sharedScope ? '공동 설정 확정은 운영자만 가능합니다.' : '이 회사의 쓰기 권한이 필요합니다.', 'muted'));
     } else if (stale) {
-      elements.confirmations.append(node('p', '현재 설정이 이 스냅샷의 기준 판본과 달라졌습니다. 새 미리보기를 저장한 뒤 확정하세요.', 'muted'));
+      elements.confirmations.append(node('p', '현재 설정이 저장한 비교의 기준 판본과 달라졌습니다. 새 미리보기를 저장한 뒤 확정하세요.', 'muted'));
     }
   }
 
@@ -925,12 +1013,12 @@
           || !Array.isArray(snapshot.range_ids)
           || !Array.isArray(snapshot.range_common_ids)
         ))) {
-      throw new Error('비교 스냅샷 형식이 올바르지 않습니다.');
+      throw new Error('저장한 비교 형식이 올바르지 않습니다.');
     }
     const variants = variantList(snapshot);
     elements.previewPanel.hidden = false;
     elements.previewTitle.textContent = display(snapshot.name);
-    elements.previewOrigin.textContent = record ? `저장 스냅샷 #${record.id}` : '저장 전 미리보기';
+    elements.previewOrigin.textContent = record ? `저장한 비교 #${record.id}` : '저장 전 미리보기';
     elements.previewOrigin.className = `chip${record ? ' good' : ''}`;
     elements.previewCreated.textContent = formatTime(snapshot.created_at || record?.created_at);
     elements.previewMetric.textContent = display(metricLabels[snapshot.metric]);
@@ -938,7 +1026,12 @@
     elements.previewCommon.textContent = idsLabel(snapshot.common_ids);
     elements.previewRangeMembers.textContent = idsLabel(ranged ? snapshot.range_ids : snapshot.member_ids);
     elements.previewScopedCommon.textContent = idsLabel(scopedCommonIds(snapshot));
-    elements.previewBaseline.textContent = `setting #${display(snapshot.baseline.setting_id)} · v${display(snapshot.baseline.version)} · ${formatSetting(snapshot.baseline.value)}`;
+    const baselineDetails = node('details', '', 'validation-baseline-details');
+    baselineDetails.append(
+      node('summary', '기준 설정 세부'),
+      node('code', `설정 #${display(snapshot.baseline.setting_id)} · 판본 ${display(snapshot.baseline.version)} · ${formatSetting(snapshot.baseline.value)}`),
+    );
+    elements.previewBaseline.replaceChildren(baselineDetails);
     elements.previewCandidateCount.textContent = `${Math.max(0, variants.length - 1)}개`;
     renderResultTable(snapshot, variants);
     renderStatistics(snapshot, variants);
@@ -1024,9 +1117,9 @@
       renderComparisons();
       renderSnapshot(record.payload, record);
       updateUrl(record.id);
-      elements.previewState.textContent = `스냅샷 #${record.id} 저장됨`;
+      elements.previewState.textContent = `비교 #${record.id} 저장됨`;
       elements.previewState.className = 'chip good';
-      setStatus(elements.actionStatus, `비교 스냅샷 #${record.id}을 저장했습니다. 설정은 변경하지 않았습니다.`);
+      setStatus(elements.actionStatus, `비교 #${record.id}을 저장했습니다. 기본 설정은 변경하지 않았습니다.`);
     } catch (error) {
       if (context.analyte === state.analyte) setStatus(elements.actionStatus, error.message, true);
     } finally {
@@ -1044,19 +1137,19 @@
     state.record = null;
     clearRenderedSnapshot();
     updateControls();
-    setStatus(elements.actionStatus, `스냅샷 #${recordId}을 불러오는 중입니다.`);
+    setStatus(elements.actionStatus, `저장한 비교 #${recordId}을 불러오는 중입니다.`);
     try {
       const record = await requestJSON(scopedUrl(replaceId(workspace.dataset.recordUrlTemplate, recordId)));
       if (generation !== state.recordGeneration) return;
       state.record = record;
       renderSnapshot(record.payload, record);
       updateUrl(record.id);
-      elements.previewState.textContent = `스냅샷 #${record.id}`;
+      elements.previewState.textContent = `저장한 비교 #${record.id}`;
       elements.previewState.className = 'chip good';
-      setStatus(elements.actionStatus, `저장된 스냅샷 #${record.id}을 열었습니다.`);
+      setStatus(elements.actionStatus, `저장한 비교 #${record.id}을 열었습니다.`);
     } catch (error) {
       if (generation === state.recordGeneration) {
-        elements.previewState.textContent = '스냅샷 불러오기 실패';
+        elements.previewState.textContent = '저장한 비교 불러오기 실패';
         elements.previewState.className = 'chip warn';
         setStatus(elements.actionStatus, error.message, true);
       }
@@ -1072,7 +1165,7 @@
     if (state.data?.confirmable !== true || state.loading || state.mutationBusy || state.recordBusy) return;
     const candidate = record?.payload?.candidates?.[candidateIndex];
     if (!candidate) return;
-    const message = `스냅샷 #${record.id}의 후보 ${candidateIndex + 1} ${formatSetting(candidate.value)}을 새 설정 판본으로 확정합니다. 저장과 달리 이후 계산 기준이 바뀝니다. 계속하시겠습니까?`;
+    const message = `저장한 비교 #${record.id}의 후보 ${candidateIndex + 1} ${formatSetting(candidate.value)}을 새 설정 판본으로 확정합니다. 비교 저장과 달리 이후 계산 기준이 바뀝니다. 계속하시겠습니까?`;
     if (!window.confirm(message)) return;
     const context = {analyte: state.analyte, recordId: record.id};
     setMutationBusy(true);
@@ -1088,7 +1181,7 @@
       await loadData(context.analyte);
       if (state.analyte === context.analyte) {
         await openRecord(context.recordId, {internal: true});
-        setStatus(elements.actionStatus, `설정 #${setting.id} v${setting.version}을 확정했습니다. 보관 결과 재계산은 별도로 실행해야 합니다.`);
+        setStatus(elements.actionStatus, `설정 #${setting.id} v${setting.version}을 확정했습니다. 이전 기록 적용은 별도로 실행해야 합니다.`);
       }
     } catch (error) {
       if (context.analyte === state.analyte) setStatus(elements.actionStatus, error.message, true);
@@ -1101,15 +1194,15 @@
     const memberIds = currentMemberIds();
     if (!memberIds.length || state.data?.confirmable !== true || state.loading
         || state.previewBusy || state.recordBusy || state.mutationBusy) return;
-    if (!window.confirm(`현재 설정 #${settingId}로 선택한 ${memberIds.length}개 보관 측정값의 파생 결과를 재계산합니다. 비교 저장이나 설정 확정과는 별도 작업입니다. 계속하시겠습니까?`)) return;
+    if (!window.confirm(`현재 설정 #${settingId}로 선택한 ${memberIds.length}개 자료에 새 파생 계산 결과를 추가합니다. 기존 기록은 바뀌지 않으며 비교 저장이나 설정 확정과는 별도 작업입니다. 계속하시겠습니까?`)) return;
     const context = {analyte: state.analyte, loadGeneration: state.loadGeneration};
     setMutationBusy(true);
-    setStatus(elements.actionStatus, '재계산 작업을 실행하는 중입니다.');
+    setStatus(elements.actionStatus, '이전 기록 적용 작업을 실행하는 중입니다.');
     try {
       const job = await postJSON(scopedUrl(workspace.dataset.jobsUrl), {setting_id: settingId, member_ids: memberIds});
       if (context.analyte !== state.analyte || context.loadGeneration !== state.loadGeneration) return;
       upsertJob(job);
-      setStatus(elements.actionStatus, `재계산 작업 #${job.id}: ${job.status}`);
+      setStatus(elements.actionStatus, `이전 기록 적용 작업 #${job.id}: ${jobStatusLabels[job.status] || job.status}`);
     } catch (error) {
       if (context.analyte === state.analyte) setStatus(elements.actionStatus, error.message, true);
     } finally {
@@ -1124,13 +1217,13 @@
       loadGeneration: state.loadGeneration,
       jobGeneration: ++state.jobGeneration,
     };
-    setStatus(elements.actionStatus, `재계산 작업 #${jobId} 상세를 불러오는 중입니다.`);
+    setStatus(elements.actionStatus, `이전 기록 적용 작업 #${jobId} 상세를 불러오는 중입니다.`);
     try {
       const job = await requestJSON(scopedUrl(replaceId(workspace.dataset.jobUrlTemplate, jobId)));
       if (context.analyte !== state.analyte || context.loadGeneration !== state.loadGeneration
           || context.jobGeneration !== state.jobGeneration || state.mutationBusy) return;
       upsertJob(job);
-      setStatus(elements.actionStatus, `재계산 작업 #${job.id}: ${job.status}`);
+      setStatus(elements.actionStatus, `이전 기록 적용 작업 #${job.id}: ${jobStatusLabels[job.status] || job.status}`);
     } catch (error) {
       if (context.analyte === state.analyte && context.loadGeneration === state.loadGeneration
           && context.jobGeneration === state.jobGeneration && !state.mutationBusy) {
@@ -1142,58 +1235,22 @@
   async function retryJob(jobId) {
     if (state.data?.confirmable !== true || state.loading
         || state.previewBusy || state.recordBusy || state.mutationBusy) return;
-    if (!window.confirm(`재계산 작업 #${jobId}의 실패·중단 항목을 현재 권한으로 다시 실행합니다. 계속하시겠습니까?`)) return;
+    if (!window.confirm(`이전 기록 적용 작업 #${jobId}의 실패·중단 항목을 현재 권한으로 다시 실행합니다. 계속하시겠습니까?`)) return;
     setMutationBusy(true);
     const context = {
       analyte: state.analyte,
       loadGeneration: state.loadGeneration,
       jobGeneration: state.jobGeneration,
     };
-    setStatus(elements.actionStatus, `재계산 작업 #${jobId}을 재시도하는 중입니다.`);
+    setStatus(elements.actionStatus, `이전 기록 적용 작업 #${jobId}을 재시도하는 중입니다.`);
     try {
       const job = await postJSON(scopedUrl(replaceId(workspace.dataset.retryUrlTemplate, jobId)), {});
       if (context.analyte !== state.analyte || context.loadGeneration !== state.loadGeneration
           || context.jobGeneration !== state.jobGeneration) return;
       upsertJob(job);
-      setStatus(elements.actionStatus, `재계산 작업 #${job.id} 재시도 결과: ${job.status}`);
+      setStatus(elements.actionStatus, `이전 기록 적용 작업 #${job.id} 재시도 결과: ${jobStatusLabels[job.status] || job.status}`);
     } catch (error) {
       if (context.analyte === state.analyte) setStatus(elements.actionStatus, error.message, true);
-    } finally {
-      setMutationBusy(false);
-    }
-  }
-
-  async function unlockOperator() {
-    const password = elements.operatorPassword?.value || '';
-    if (!password || state.loading || state.previewBusy || state.recordBusy || state.mutationBusy) {
-      setStatus(elements.operatorStatus, '운영자 비밀번호를 입력하세요.', true);
-      return;
-    }
-    setMutationBusy(true);
-    const recordId = state.record?.id ?? null;
-    setStatus(elements.operatorStatus, '운영자 권한을 확인하는 중입니다.');
-    try {
-      await postJSON(workspace.dataset.operatorUnlockUrl, {password});
-      elements.operatorPassword.value = '';
-      setStatus(elements.operatorStatus, '운영자 잠금을 해제했습니다.');
-      await loadData(state.analyte, recordId);
-    } catch (error) {
-      setStatus(elements.operatorStatus, error.message, true);
-    } finally {
-      setMutationBusy(false);
-    }
-  }
-
-  async function lockOperator() {
-    if (state.loading || state.previewBusy || state.recordBusy || state.mutationBusy) return;
-    setMutationBusy(true);
-    const recordId = state.record?.id ?? null;
-    try {
-      await postJSON(workspace.dataset.operatorLockUrl, {});
-      setStatus(elements.operatorStatus, '운영자 권한을 잠갔습니다.');
-      await loadData(state.analyte, recordId);
-    } catch (error) {
-      setStatus(elements.operatorStatus, error.message, true);
     } finally {
       setMutationBusy(false);
     }
@@ -1202,6 +1259,7 @@
   elements.analyte.addEventListener('change', () => {
     if (state.mutationBusy || state.loading) return;
     state.pendingMemberIds = null;
+    state.exactHandoff = false;
     state.analyte = elements.analyte.value;
     resetComparisonEditor();
     updateUrl();
@@ -1212,16 +1270,14 @@
   elements.addCandidate.addEventListener('click', addCandidateRow);
   elements.preview.addEventListener('click', createPreview);
   elements.save.addEventListener('click', savePreview);
-  elements.operatorUnlock?.addEventListener('click', unlockOperator);
-  elements.operatorLock?.addEventListener('click', lockOperator);
-  elements.operatorPassword?.addEventListener('keydown', event => {
-    if (event.key === 'Enter') {
-      event.preventDefault();
-      unlockOperator();
-    }
+  document.addEventListener('indexcal:operator-change', () => {
+    if (!sharedScope) return;
+    const selected = currentMemberIds();
+    if (selected.length) state.pendingMemberIds = selected;
+    loadData(state.analyte || elements.analyte.value, state.record?.id ?? initialRecordId());
   });
 
-  const initialAnalyte = new URL(window.location.href).searchParams.get('analyte') || '';
+  const initialAnalyte = handed?.analyte || new URL(window.location.href).searchParams.get('analyte') || '';
   const linkedRecordId = initialRecordId();
   loadData(initialAnalyte, linkedRecordId);
 })();

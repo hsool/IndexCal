@@ -73,7 +73,18 @@ def main():
             expect(page.locator('#upload-status')).to_contain_text('성공 1개')
             expect(page.locator('#bar-chart .plotly')).to_be_visible()
             assert page.locator('#bar-chart').evaluate('el => el.data.length') == 4
-            page.locator('#open-scenarios').click()
+            batch_path = page.url.removeprefix(url)
+            page.locator('#batch-notebook-panel > summary').click()
+            editor = page.locator('[data-notebook-editor="current"]')
+            memo = 'synthetic archived memo\n\nsecond line'
+            editor.locator('[data-batch-memo]').fill(memo)
+            editor.locator('[data-notebook-save-record]').click()
+            expect(editor.locator('[data-notebook-status]')).to_have_text('변경 내용을 저장했습니다.')
+            page.locator('#validation-handoff button').click()
+            tools = page.locator('#validation-selected-tools')
+            if tools.get_attribute('open') is None:
+                tools.locator(':scope > summary').click()
+            page.locator('[data-file-mode="scenario"]').click()
             page.locator('#scenario-mode').select_option('manual')
             page.locator('#scenario-alpha').fill('1.025')
             page.locator('#scenario-name').fill('Docker scenario')
@@ -82,12 +93,14 @@ def main():
             catalog = page.request.get(url+'/companies/1/scenarios').json()
             scenario_path = f"/companies/1/scenarios/{catalog['scenarios'][0]['id']}"
             scenario_snapshot = page.request.get(url+scenario_path).json()
+            page.goto(url + batch_path)
             page.get_by_role('link', name=sample.name,exact=True).click()
             run_path = page.url.removeprefix(url)
             raw_path = page.get_by_role('link', name='원본 CSV').get_attribute('href')
             export_path = page.get_by_role('link', name='결과 CSV').get_attribute('href')
             initial = page.request.get(url + export_path).body()
             record = next(csv.DictReader(io.StringIO(initial.decode('utf-8-sig'))))
+            assert record['batch_memo'] == memo
             assert all(math.isfinite(float(record[key])) for key in ('index_k_adjusted', 'index_soft_k', 'index_auc'))
             assert float(record['experimental_gamma']) == 0.86 and float(record['experimental_soft_lambda']) == 1
             assert record['experimental_method_version'] and record['experimental_created_at']
@@ -116,6 +129,7 @@ def main():
             saved_path = f"/validation/records/{saved['id']}" + scope
             copy_snapshot = page.request.get(url + copy_path).json()
             note_snapshot = page.request.get(url + note_path).json()
+            assert note_snapshot['memo'] == memo
 
             def verify_archive(base_url):
                 assert page.request.get(base_url + note_path).json() == note_snapshot

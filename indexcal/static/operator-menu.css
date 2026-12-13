@@ -1,0 +1,100 @@
+.operator-menu {
+  flex: 0 0 auto;
+}
+
+.operator-menu[open] > summary {
+  border-color: #9aafc9;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.operator-menu .operator-menu__popover {
+  width: min(340px, calc(100vw - 24px));
+  min-width: 0;
+  padding: 0;
+  overflow: hidden;
+  z-index: 20;
+}
+
+.operator-menu .operator-menu__company,
+.operator-menu .operator-menu__access {
+  padding: 11px 12px;
+}
+
+.operator-menu .operator-menu__company {
+  display: grid;
+  gap: 2px;
+  border-bottom: 1px solid var(--line);
+}
+
+.operator-menu .operator-menu__company strong,
+.operator-menu .operator-menu__heading strong {
+  padding: 0;
+}
+
+.operator-menu .operator-menu__company a {
+  padding: 7px 8px;
+}
+
+.operator-menu .operator-menu__heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.operator-menu .operator-menu__state {
+  flex: 0 0 auto;
+  padding: 3px 7px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: #f7f8fa;
+  color: #536174;
+  font-size: 11px;
+  font-weight: 650;
+  line-height: 1.25;
+}
+
+.operator-menu .operator-menu__state.is-active {
+  border-color: #b9e1d2;
+  background: #eef9f4;
+  color: #08764f;
+}
+
+.operator-menu .operator-menu__form label {
+  margin: 9px 0;
+}
+
+.operator-menu .operator-menu__form input[type="password"] {
+  margin-top: 4px;
+}
+
+.operator-menu .operator-menu__actions {
+  display: flex;
+  gap: 7px;
+}
+
+.operator-menu .operator-menu__actions button {
+  flex: 1 1 0;
+}
+
+.operator-menu .operator-menu__status {
+  min-height: 1.5em;
+  margin: 8px 0 0;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.operator-menu .operator-menu__status[data-error="true"] {
+  color: var(--danger);
+}
+
+@media (max-width: 620px) {
+  .operator-menu .operator-menu__popover {
+    position: fixed;
+    top: 48px;
+    right: 8px;
+    left: 8px;
+    width: auto;
+  }
+}

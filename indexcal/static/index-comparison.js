@@ -58,9 +58,7 @@
   }
 
   function readSelectedRows() {
-    const dashboard = root.IndexCalDashboard;
-    if (!dashboard || typeof dashboard.selectedRows !== 'function') return [];
-    const rows = dashboard.selectedRows();
+    const rows = root.IndexCalSelectedFiles.selectedRows();
     return Array.isArray(rows) ? rows.filter(row => row && typeof row === 'object') : [];
   }
 
@@ -542,7 +540,7 @@
   function initialize() {
     elements = {
       panel: document.getElementById('index-comparison-panel'),
-      dashboard: document.getElementById('dashboard'),
+      dashboard: document.getElementById('validation-selected-tools'),
       form: document.getElementById('index-comparison-form'),
       gamma: document.getElementById('index-comparison-gamma'),
       softLambda: document.getElementById('index-comparison-soft-lambda'),
@@ -564,7 +562,7 @@
     };
     if (!elements.panel || !elements.dashboard || !elements.form || !stats || typeof stats.summarize !== 'function') return;
     elements.url = elements.form.dataset.url || '';
-    elements.csrf = (document.getElementById('dashboard-csrf') || {}).value || '';
+    elements.csrf = document.getElementById('validation-csrf').value;
     state.selectedRows = readSelectedRows();
     state.selectionSignature = selectedSignature(state.selectedRows);
     if (!elements.url) {

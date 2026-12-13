@@ -1,8 +1,7 @@
 <section id="dashboard"
          class="dashboard"
          data-company-id="{{ company.id }}"
-         data-scenario-url="{{ url_for('web.scenarios', company_id=company.id) }}"
-         data-scenario-writable="{{ 'true' if writable else 'false' }}"
+         {% if active_tab == 'comparison' %}data-notebook-url="{{ url_for('web.batch_notebook', batch_id=0, view='summary') }}"{% endif %}
          data-export-url="{{ url_for('web.export_results') }}">
   <input type="hidden" id="dashboard-csrf" value="{{ csrf_token() }}">
   <script type="application/json" id="dashboard-data">{{ dashboard_rows|default([])|tojson }}</script>
@@ -25,25 +24,18 @@
     {% endif %}
   </div>
   {% if active_tab|default('') == 'analysis' %}
-  <section class="panel batch-memo-panel" id="batch-memo-panel" {% if not batch %}hidden{% endif %}>
-    <details class="batch-memo-details">
-      <summary class="row"><strong>배치 메모</strong><span class="muted">실험 특이사항 및 기록</span><span class="spacer"></span>
+  <section class="panel batch-visibility-panel" id="batch-visibility-panel" {% if not batch %}hidden{% endif %}>
+    <details class="batch-visibility-details">
+      <summary class="row"><strong>배치 공개 설정</strong><span class="spacer"></span>
         <span id="batch-visibility-status" class="chip {{ 'warn' if batch and batch.visibility == 'hidden' else '' }}">{{ '숨김 · 수정 권한자만 조회' if batch and batch.visibility == 'hidden' else '공개' }}</span>
       </summary>
-      <div class="batch-memo-body">
         {% if writable %}
-          <form id="batch-memo-form" method="post" action="{{ url_for('web.batch_memo', batch_id=batch.id if batch else 0) }}" data-url-template="{{ url_for('web.batch_memo', batch_id=0) }}">
-            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-            <textarea id="saved-memo" name="memo" rows="2" maxlength="4000" aria-label="배치 메모" placeholder="실험 중 특이사항을 기록하세요.">{{ batch.memo if batch else '' }}</textarea>
-            <div class="row"><button type="submit" class="secondary">메모 저장</button><span id="memo-status" role="status" class="muted"></span></div>
-          </form>
           <form id="batch-visibility-form" class="row batch-actions" method="post" action="{{ url_for('web.batch_visibility', batch_id=batch.id if batch else 0) }}" data-url-template="{{ url_for('web.batch_visibility', batch_id=0) }}">
             <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
             <button type="submit" class="mini secondary" id="batch-visibility-toggle" name="visibility" value="{{ 'public' if batch and batch.visibility == 'hidden' else 'hidden' }}">{{ '다시 공개' if batch and batch.visibility == 'hidden' else '배치 숨기기' }}</button>
             <button type="submit" class="mini danger-button" name="visibility" value="deleted">배치 삭제</button>
           </form>
-        {% else %}<p class="memo-text">{{ batch.memo or '등록된 메모 없음' if batch else '' }}</p>{% endif %}
-      </div>
+        {% endif %}
     </details>
   </section>
   {% endif %}
@@ -51,11 +43,7 @@
 
   <div class="dashboard-method-note" role="note">
     <span id="dashboard-method-note-text">K-adj RSF와 Soft-K RSF는 기본 저장 계산값이며 현재 표시 기준과 독립적입니다.</span>
-    <button type="button" id="open-experiment-parameters" class="mini secondary">기본 γ·λ 계산 열기</button>
   </div>
-
-  {% include 'scenario_panel.html' %}
-  {% include 'index_comparison_panel.html' %}
 
   <div class="grid dashboard-grid">
     <section class="panel">
@@ -196,7 +184,11 @@
       <h2>파일별 결과</h2>
       <span class="muted">배치별 묶음</span>
       <div class="result-selection-controls">
-        <button type="button" id="open-scenarios" class="mini secondary">보정 조건 비교</button>
+        <form id="validation-handoff" method="post" action="{{ url_for('validation_web.page', company_id=company.id) }}">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+          <input type="hidden" name="run_ids">
+          <button type="submit" class="mini secondary" disabled>선택 파일로 Index 검증</button>
+        </form>
         <label class="result-sort-control" for="result-sort">배치 내 정렬
           <select id="result-sort">
             <option value="original">기존 순서</option>
@@ -247,5 +239,3 @@
 <script src="{{ url_for('static', filename='charts.js') }}" defer></script>
 <script src="{{ url_for('static', filename='dashboard.js') }}" defer></script>
 <script src="{{ url_for('static', filename='dashboard-export.js') }}" defer></script>
-<script src="{{ url_for('static', filename='scenarios.js') }}" defer></script>
-<script src="{{ url_for('static', filename='index-comparison.js') }}" defer></script>

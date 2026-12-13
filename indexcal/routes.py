@@ -17,6 +17,7 @@ from .notebook import (
     classify_notebook_batches,
     get_batch_notebook,
     get_company_notebook,
+    sample_label,
     save_batch_notebook,
     save_notebook_profile,
 )
@@ -530,9 +531,13 @@ def create_batch(company_id):
         notebook = json.loads(notebook_text) if notebook_text is not None else None
         if notebook_text is not None and notebook is None:
             raise ValueError('notebook must be an object')
-        bid = create_analysis_batch(
-            company_id, request.form.get('memo', ''), notebook=notebook
-        )
+        encoded_memos = request.form.getlist('memo_json')
+        if 'memo' in request.form or len(encoded_memos) > 1:
+            raise ValueError('submit at most one memo_json field')
+        memo = json.loads(encoded_memos[0]) if encoded_memos else ''
+        if not isinstance(memo, str):
+            raise ValueError('memo must be text')
+        bid = create_analysis_batch(company_id, memo, notebook=notebook)
     except RecursionError:
         return jsonify(error='JSON nesting is too deep'), 400
     except ValueError as exc:
@@ -598,7 +603,10 @@ def batch_notebook(batch_id):
             return jsonify(error=str(exc)), 400
     with db_session() as db:
         batch = _read_batch(db, batch_id)
-        return jsonify(get_batch_notebook(db, batch.id))
+        data = get_batch_notebook(db, batch.id)
+        if request.args.get('view') == 'summary':
+            return render_template('notebook_read.html', notebook=data, sample_label=sample_label)
+        return jsonify(data)
 
 
 @bp.route('/batches/<int:batch_id>/review', methods=['GET', 'POST'])
@@ -756,6 +764,12 @@ def concentration(source_id):
     return redirect(url_for('web.run', run_id=rid) if rid else url_for('web.home'))
 
 
+def _calibration_rows(db, company_id):
+    revisions = db.scalars(select(CalibrationRevision).where(CalibrationRevision.company_id == company_id).order_by(CalibrationRevision.id.desc())).all()
+    return [(revision, db.scalars(select(CalibrationMember).where(CalibrationMember.revision_id == revision.id)).all())
+            for revision in revisions]
+
+
 @bp.route('/companies/<int:company_id>/calibrations', methods=['GET', 'POST'])
 def calibrations(company_id):
     if request.method == 'POST':
@@ -764,12 +778,7 @@ def calibrations(company_id):
             publish_manual(company_id, None, request.form.get('serial', ''), request.form.get('channel', ''), request.form.get('alpha'), request.form.get('reason', ''))
         else:
             publish_blank(company_id, None, _uploads(False))
-        return redirect(url_for('web.calibrations', company_id=company_id))
-    with db_session() as db:
-        ctx = _company_context(db, company_id)
-        revisions = db.scalars(select(CalibrationRevision).where(CalibrationRevision.company_id == company_id).order_by(CalibrationRevision.id.desc())).all()
-        rows = [(r, db.scalars(select(CalibrationMember).where(CalibrationMember.revision_id == r.id)).all()) for r in revisions]
-        return render_template('calibrations.html', **ctx, active_tab='settings', rows=rows)
+    return redirect(url_for('validation_web.page', company_id=company_id, _anchor='channel-calibrations'))
 
 
 @bp.get('/companies/<int:company_id>/comparison')

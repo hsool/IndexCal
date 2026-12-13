@@ -11,6 +11,7 @@
   const MODE_LABELS = Object.freeze({
     stored: '현재 저장값',
     uncorrected: '무보정 α=1',
+    unregistered: '보정 미적용 α=1',
     latest: '최신 보정',
     history: '이력 지정',
     manual: '공통 수동 α',
@@ -68,9 +69,7 @@
   }
 
   function readSelectedRows() {
-    const dashboard = root.IndexCalDashboard;
-    if (!dashboard || typeof dashboard.selectedRows !== 'function') return [];
-    const rows = dashboard.selectedRows();
+    const rows = root.IndexCalSelectedFiles.selectedRows();
     return Array.isArray(rows) ? rows.filter(row => row && typeof row === 'object') : [];
   }
 
@@ -383,13 +382,16 @@
     row.appendChild(cell);
   }
 
-  function appendAlphaCell(row, result) {
+  function appendAlphaCell(row, result, mode) {
     if (!result || !finite(result.alpha)) {
       row.appendChild(makeCell('사용 불가', 'num scenario-unavailable'));
       return;
     }
     const cell = makeCell('', 'num scenario-alpha-cell');
-    if (result.alpha_mode === 'unregistered') {
+    if (mode === 'unregistered') {
+      cell.textContent = `${formatNumber(result.alpha, 6)} (보정 미적용)`;
+      cell.title = '등록 여부와 관계없이 보정을 적용하지 않았습니다.';
+    } else if (result.alpha_mode === 'unregistered') {
       cell.textContent = `${formatNumber(result.alpha, 6)} (미등록)`;
       cell.title = '등록된 보정값이 없어 α=1을 적용했습니다.';
     } else if (result.revision_id !== undefined && result.revision_id !== null) {
@@ -471,9 +473,9 @@
           row.appendChild(makeCell(channel));
           row.appendChild(makeCell(formatConcentration(base.concentration), 'num'));
           appendValueCell(row, base.index_original, 4);
-          maps.forEach(map => {
+          maps.forEach((map, index) => {
             const result = Number.isInteger(base.run_id) ? map.get(String(base.run_id)) : null;
-            appendAlphaCell(row, result);
+            appendAlphaCell(row, result, conditions[index].mode);
             appendValueCell(row, result && result.index_t50, 4);
             appendValueCell(row, result && result.index_auc, 4);
           });
@@ -959,7 +961,7 @@
   function initialize() {
     elements = {
       panel: document.getElementById('scenario-panel'),
-      dashboard: document.getElementById('dashboard'),
+      dashboard: document.getElementById('validation-selected-tools'),
       form: document.getElementById('scenario-form'),
       name: document.getElementById('scenario-name'),
       mode: document.getElementById('scenario-mode'),
@@ -988,7 +990,7 @@
     };
     if (!elements.panel || !elements.dashboard || !elements.form || !stats) return;
     elements.url = elements.dashboard.dataset.scenarioUrl || '';
-    elements.csrf = (document.getElementById('dashboard-csrf') || {}).value || '';
+    elements.csrf = document.getElementById('validation-csrf').value;
     state.writable = elements.dashboard.dataset.scenarioWritable === 'true';
     elements.save.hidden = !state.writable;
     elements.load.disabled = true;

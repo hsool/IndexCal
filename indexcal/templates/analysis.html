@@ -35,10 +35,6 @@
           data-batch-id="{{ batch.id if batch is defined and batch else '' }}"
           data-items-url-template="{{ url_for('web.batch_items', batch_id=0) }}">
       <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-      <div class="panel-body new-batch-memo">
-        <label for="new-batch-memo">새 분석 메모 (선택)</label>
-        <textarea id="new-batch-memo" name="memo" maxlength="4000" rows="2" placeholder="새로 생성할 배치에 기록할 실험 특이사항"></textarea>
-      </div>
       {{ notebook.upload_panel(company) }}
       <div class="panel-body upload-controls">
         <div id="drop-zone" class="drop-zone">

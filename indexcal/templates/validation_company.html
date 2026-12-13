@@ -1,0 +1,86 @@
+{% extends 'validation.html' %}
+{% block company_validation_tools %}
+<details class="panel validation-company-tools" id="validation-selected-tools"
+         data-files-url="{{ url_for('validation_web.selected_files', company_id=company.id) }}"
+         data-scenario-url="{{ url_for('web.scenarios', company_id=company.id) }}"
+         data-scenario-writable="{{ 'true' if writable else 'false' }}" {% if selected_file_rows and not handed_analyte %}open{% endif %}>
+  <summary>선택 파일 도구 <span class="muted">채널 보정과 네 지표 동시 비교</span></summary>
+  <script type="application/json" id="validation-selected-data">{{ selected_file_rows|tojson }}</script>
+  <script type="application/json" id="validation-handoff-data">{{ {'analyte': handed_analyte, 'member_ids': handed_member_ids}|tojson }}</script>
+  <p class="muted" data-selected-count></p>
+  <details data-file-picker>
+    <summary>비교할 파일 선택</summary>
+    <p class="muted" data-file-status role="status"></p>
+    <div class="table-wrap validation-file-list">
+      <table>
+        <thead><tr><th>선택</th><th>결과 번호 · 배치</th><th>파일</th><th>기기 · 채널</th><th>농도</th></tr></thead>
+        <tbody data-file-rows></tbody>
+      </table>
+    </div>
+  </details>
+  <div class="row" aria-label="선택 파일 비교 종류">
+    <button type="button" class="secondary" data-file-mode="index" aria-pressed="false">네 지표 한 번에 비교</button>
+    <button type="button" class="secondary" data-file-mode="scenario" aria-pressed="false">채널 보정 비교</button>
+  </div>
+  <div data-file-pane="index" hidden>{% include 'index_comparison_panel.html' %}</div>
+  <div data-file-pane="scenario" hidden>{% include 'scenario_panel.html' %}</div>
+</details>
+
+<details class="panel validation-company-tools" id="channel-calibrations">
+  <summary>기기·채널 α 보정 관리</summary>
+  <p class="muted">기기·채널의 보정값을 등록하거나 찾습니다. 기존 분석값과 비교 기록은 바뀌지 않습니다.</p>
+  {% if writable %}
+  <div class="grid two">
+    <section class="panel">
+      <h3>No-Tip LOG로 보정 등록</h3>
+      <p class="muted">선택한 파일을 기기·채널별로 구분해 등록합니다.</p>
+      <form method="post" action="{{ url_for('web.calibrations',company_id=company.id) }}" enctype="multipart/form-data">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <input type="hidden" name="kind" value="blank">
+        <label>No-Tip LOG<input type="file" name="files" multiple accept=".csv" required></label>
+        <button>보정 등록</button>
+      </form>
+    </section>
+    <section class="panel">
+      <h3>α 직접 등록</h3>
+      <form method="post" action="{{ url_for('web.calibrations',company_id=company.id) }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <input type="hidden" name="kind" value="manual">
+        <label>기기 일련번호<input name="serial" required pattern="[0-9]+"></label>
+        <label>채널<input name="channel" required placeholder="CH1" pattern="CH[0-9]+"></label>
+        <label>α<input name="alpha" type="number" min="0.000001" step="any" required></label>
+        <label>등록 사유<input name="reason"></label>
+        <button>보정 등록</button>
+      </form>
+    </section>
+  </div>
+  {% else %}
+    <p class="notice"><a href="{{ url_for('web.company',company_id=company.id) }}">회사 설정에서 잠금을 해제</a>하면 보정값을 등록할 수 있습니다.</p>
+  {% endif %}
+  <h3>기기·채널 보정 이력</h3>
+  <div class="table-wrap validation-file-list">
+    <table>
+      <thead><tr><th>기기 · 채널</th><th>버전</th><th>α</th><th>방법</th><th>n / SD</th><th>일시 (UTC)</th><th>근거</th></tr></thead>
+      <tbody>
+        {% for revision, members in calibration_rows %}
+        <tr>
+          <td>{{ revision.serial }} {{ revision.channel }}</td><td>v{{ revision.revision }}</td>
+          <td>{{ '%.5f'|format(revision.alpha) }}</td><td>{{ revision.mode }}</td>
+          <td>{{ revision.n }} / {{ revision.sd if revision.sd is not none else '—' }}</td><td>{{ revision.created_at }}</td>
+          <td>{{ revision.reason or '' }} · {{ revision.producer_version }}{% if members %}
+            <details><summary>{{ members|length }}개 파일</summary>
+              {% for member in members %}<p><a href="{{ url_for('web.raw_download',source_id=member.source_id) }}">원본 #{{ member.source_id }}</a> · {{ member.result }}</p>{% endfor %}
+            </details>{% endif %}
+          </td>
+        </tr>
+        {% else %}<tr><td colspan="7">보정 이력이 없습니다.</td></tr>{% endfor %}
+      </tbody>
+    </table>
+  </div>
+</details>
+
+<script src="{{ url_for('static', filename='dashboard.js') }}" defer></script>
+<script src="{{ url_for('static', filename='validation-files.js') }}" defer></script>
+<script src="{{ url_for('static', filename='scenarios.js') }}" defer></script>
+<script src="{{ url_for('static', filename='index-comparison.js') }}" defer></script>
+{% endblock %}

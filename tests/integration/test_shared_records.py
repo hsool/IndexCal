@@ -1,6 +1,8 @@
 import hashlib
 import io
+import json
 import re
+import sqlite3
 from datetime import datetime, timedelta
 
 import numpy as np
@@ -86,7 +88,7 @@ def notebook_payload(sample="archived sample", analyte="cTnI"):
             "detector": "archived detector",
             "detector_concentration": None,
             "detector_unit": "µg/mL",
-            "notes": "recorded notes",
+            "notes": "",
             "program": "recorded program",
             "wells": [],
             "steps": [],
@@ -96,7 +98,7 @@ def notebook_payload(sample="archived sample", analyte="cTnI"):
 
 def create_batch(client, company_id, memo="archive memo"):
     response = post_form(
-        client, f"/companies/{company_id}/batches", {"memo": memo}
+        client, f"/companies/{company_id}/batches", {"memo_json": json.dumps(memo)}
     )
     assert response.status_code == 201
     return response.json["batch_id"]
@@ -237,6 +239,12 @@ def test_stale_review_and_shared_snapshot_are_fail_closed_and_independent(app):
         concentration="2.5",
     )
     notebook = categorize(owner, batch_id, sample="notebook at registration")
+    with app.app_context(), write_session() as db:
+        archived = db.get(NotebookRevision, notebook['id'])
+        notebook['record'] = {**notebook['record'], 'notes': 'old free memo',
+                              'wells': [{'well': '7', 'notes': 'frozen well note'}],
+                              'steps': [{'well': '7', 'notes': 'frozen occurrence note'}]}
+        archived.record = notebook['record']
     first_review = review(owner, batch_id).json
 
     concentration_response = post_form(
@@ -318,7 +326,10 @@ def test_stale_review_and_shared_snapshot_are_fail_closed_and_independent(app):
     }
     assert snapshot["concentration"] == 2.5
     assert snapshot["unit"] == "pg/mL"
-    assert snapshot["notebook"] == notebook
+    assert snapshot["notebook"] == {
+        **{key: notebook[key] for key in ('id', 'analyte', 'profile_id')},
+        'record': {key: value for key, value in notebook['record'].items() if key != 'notes'},
+    }
     assert snapshot["batch_memo"] == "memo at registration"
     assert snapshot["experimental"]
     assert "curves" in snapshot["result"]
@@ -422,3 +433,45 @@ def test_withdrawal_visibility_and_company_scope_deactivate_without_resurrection
     with app.app_context(), db_session() as db:
         with pytest.raises(ValueError, match="unavailable"):
             shared_copies_for_ids(db, "Aβ42 oligomer", [second_copy])
+
+
+def test_v7_shared_copy_stays_frozen_when_new_copy_uses_the_cleared_memo(app):
+    owner = app.test_client()
+    name = 'historical-memo-copy'
+    company_id = create_company(owner, name)
+    batch_id = create_batch(owner, company_id, memo='old batch memo')
+    files = [upload(owner, batch_id, f'LOG_{serial}_CH1_20261208_170000.csv') for serial in (20, 21)]
+    note = categorize(owner, batch_id)
+    historical_record = {
+        **note['record'], 'notes': 'old notebook memo',
+        'wells': [{'well': '7', 'notes': 'frozen well note'}],
+        'steps': [{'well': '7', 'notes': 'frozen occurrence note'}],
+    }
+    approved = review(owner, batch_id).json
+    old_id = share(owner, batch_id, approved['review_id'], [files[0]['item_id']]).json['copy_ids'][0]
+    old_url = f'/shared/copies/{old_id}'
+    with app.app_context(), write_session() as db:
+        db.get(NotebookRevision, note['id']).record = historical_record
+        copy = db.get(SharedCopy, old_id)
+        frozen = {**copy.snapshot, 'notebook': {**copy.snapshot['notebook'], 'record': historical_record}}
+        copy.snapshot = frozen
+
+    app.extensions['indexcal_engine'].dispose()
+    with sqlite3.connect(app.config['DATA_DIR'] / 'indexcal.sqlite3') as db:
+        db.execute('UPDATE indexcal_schema_version SET version=7')
+    upgraded = create_app(app.config)
+    owner, visitor = upgraded.test_client(), upgraded.test_client()
+    assert post_form(owner, f'/companies/{company_id}/unlock', {'password': f'passphrase-{name}'}).status_code == 302
+    note_url = f'/batches/{batch_id}/notebook'
+    assert owner.get(note_url).json['memo'] == 'old notebook memo\n\nold batch memo'
+    assert visitor.get(old_url).json == frozen
+    cleared = post_json(owner, note_url, {'memo': ''})
+    assert (cleared.json['id'], cleared.json['memo']) == (note['id'], '')
+    approved = review(owner, batch_id).json
+    added = share(owner, batch_id, approved['review_id'], [files[1]['item_id']])
+    assert added.status_code == 201
+    fresh = visitor.get(f"/shared/copies/{added.json['copy_ids'][0]}").json
+    assert fresh['batch_memo'] == ''
+    assert fresh['notebook']['record'] == {key: value for key, value in historical_record.items() if key != 'notes'}
+    assert visitor.get(old_url).json == frozen
+    assert owner.get(note_url).json['record'] == historical_record

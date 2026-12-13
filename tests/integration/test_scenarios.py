@@ -597,7 +597,7 @@ def test_list_filters_visibility_before_applying_newest_fifty_cap(app):
         )
 
 
-def test_v3_migrates_scenario_and_experimental_tables_and_corrupt_v7_is_not_repaired(app):
+def test_v3_migrates_scenario_and_experimental_tables_and_corrupt_current_schema_is_not_repaired(app):
     database_path = app.config["DATA_DIR"] / "indexcal.sqlite3"
     app.extensions["indexcal_engine"].dispose()
     with sqlite3.connect(database_path) as connection:
@@ -616,7 +616,7 @@ def test_v3_migrates_scenario_and_experimental_tables_and_corrupt_v7_is_not_repa
     with sqlite3.connect(database_path) as connection:
         assert connection.execute(
             "SELECT version FROM indexcal_schema_version"
-        ).fetchone() == (7,)
+        ).fetchone() == (8,)
         assert connection.execute(
             "SELECT name FROM sqlite_master "
             "WHERE type = 'table' AND name = 'calibration_scenarios'"

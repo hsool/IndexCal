@@ -1,11 +1,14 @@
 import json
 import re
+import sqlite3
 
 import pytest
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
+from werkzeug.datastructures import MultiDict
 
 from indexcal import create_app
-from indexcal.db import db_session
+from indexcal.db import db_session, write_session
 from indexcal.models import Batch, NotebookProfile, NotebookRevision
 
 
@@ -58,6 +61,136 @@ def create_batch(client, company_id, **data):
     return response.json["batch_id"]
 
 
+def test_migration_merges_latest_notes_once_and_keeps_source_revisions(app):
+    client = app.test_client()
+    company = create_company(client, 'memo-migration')
+    inputs = [('', None, ''), (' only batch ', None, ' only batch '),
+              ('', '', ''), ('existing', '', 'existing'), ('\t', '\r', '\r\n\n\t'),
+              ('', 'note\r\n', 'note\r\n'), ('same', 'same', 'same'),
+              ('B\r', 'N\r\n ', 'N\r\n \n\nB\r'), ('b' * 4000, '𐀀' * 4000, '𐀀' * 4000 + '\n\n' + 'b' * 4000)]
+    expected = {}
+    legacy_revisions = []
+    for memo, notes, merged in inputs:
+        batch = create_batch(client, company, memo_json=json.dumps(memo))
+        expected[batch] = merged
+        if notes is not None:
+            for note in ('not the latest note', notes):
+                legacy_revisions.append(NotebookRevision(batch_id=batch, analyte='Archive', record={'notes': note}))
+    with app.app_context(), write_session() as db:
+        db.add_all(legacy_revisions)
+    path = app.config['DATA_DIR'] / 'indexcal.sqlite3'
+    app.extensions['indexcal_engine'].dispose()
+    with sqlite3.connect(path) as db:
+        db.execute('UPDATE indexcal_schema_version SET version=7')
+        originals = db.execute('SELECT id, record FROM notebook_revisions ORDER BY id').fetchall()
+        old_memos = db.execute('SELECT id, memo FROM batches ORDER BY id').fetchall()
+        db.execute(f'''CREATE TRIGGER abort_memo_migration BEFORE UPDATE OF memo ON batches
+            WHEN NEW.id = {batch} BEGIN SELECT RAISE(ABORT, 'synthetic migration failure'); END''')
+    with pytest.raises(IntegrityError, match='synthetic migration failure'):
+        create_app(app.config)
+    with sqlite3.connect(path) as db:
+        assert db.execute('SELECT version FROM indexcal_schema_version').fetchone() == (7,)
+        assert db.execute('SELECT id, memo FROM batches ORDER BY id').fetchall() == old_memos
+        db.execute('DROP TRIGGER abort_memo_migration')
+    for _ in range(2):
+        restarted = create_app(app.config)
+        restarted.extensions['indexcal_engine'].dispose()
+        with sqlite3.connect(path) as db:
+            assert db.execute('SELECT version FROM indexcal_schema_version').fetchone() == (8,)
+            assert dict(db.execute('SELECT id, memo FROM batches')) == expected
+            assert db.execute('SELECT id, record FROM notebook_revisions ORDER BY id').fetchall() == originals
+
+
+def test_single_memo_transport_write_permissions_and_atomic_save(app):
+    client = app.test_client()
+    company = create_company(client, 'unified-memo')
+    text = '𐀀' * 4000 + '\n\n' + 'x' * 4000
+    create_url = f'/companies/{company}/batches'
+    assert post_form(client, create_url, {'memo_json': '[]'}).status_code == 400
+    assert post_form(client, create_url, {'memo': 'old field'}).status_code == 400
+    duplicate = MultiDict([('csrf_token', csrf_token(client)), ('memo_json', '"first"'), ('memo_json', '"second"')])
+    assert client.post(create_url, data=duplicate).status_code == 400
+    batch = create_batch(client, company, memo_json=json.dumps(text, ensure_ascii=False))
+    assert batch == 1
+    url = f'/batches/{batch}/notebook'
+    assert client.get(url).json['memo'] == text
+    visitor = app.test_client()
+    assert visitor.get(url+'?view=summary').status_code == 200
+    assert post_json(visitor, url, {'memo': 'unauthorized'}).status_code == 403
+    assert client.post(url, json={'memo': 'no csrf'}).status_code == 400
+    assert post_json(client, url, {'memo': 'do not save', 'analyte': '', 'profile_id': None, 'record': {}}).status_code == 400
+    assert client.get(url).json['memo'] == text
+    created = post_json(client, url, {'memo': 'current', 'analyte': 'Archive', 'profile_id': None,
+                                     'record': {'sample_id': '0001', 'sample_lot': '02'}})
+    assert created.status_code == 200
+    revision = created.json['id']
+    assert 'ID: 0001' in client.get(url+'?view=summary').get_data(as_text=True)
+    assert post_json(client, url, {'memo': ''}).json['id'] == revision
+    assert client.get(url).json['memo'] == ''
+    assert post_form(client, f'/batches/{batch}/visibility', {'visibility': 'hidden'}).status_code == 302
+    assert visitor.get(url+'?view=summary').status_code == 404
+
+
+def test_existing_long_memo_is_editable_without_raising_the_standard_limit(app):
+    client = app.test_client()
+    company = create_company(client, 'long-memo')
+    batch = create_batch(client, company)
+    url = f'/batches/{batch}/notebook'
+    long_memo = '𐀀' * 8100
+    with app.app_context(), write_session() as db:
+        db.get(Batch, batch).memo = long_memo
+    assert client.get(url).json['memo_limit'] == len(long_memo)
+    edited = long_memo[:-1] + 'x'
+    assert post_json(client, url, {'memo': edited}).json['memo'] == edited
+    assert post_json(client, url, {'memo': long_memo + 'x'}).status_code == 400
+    assert post_json(client, url, {'memo': 'a\x00b'}).status_code == 400
+    assert post_json(client, url, {'memo': ''}).json['memo_limit'] == 8002
+    assert post_json(client, url, {'memo': long_memo}).status_code == 400
+
+
+def test_new_notebook_writes_do_not_copy_the_retired_free_memo(app):
+    client = app.test_client()
+    company = create_company(client, 'retired-notes')
+    batches = [create_batch(client, company, memo_json=json.dumps('the migrated memo')) for _ in range(2)]
+    nested = {'wells': [{'well': '7', 'notes': 'archived well'}], 'steps': [{'well': '7', 'notes': 'past step'}]}
+    historical = {'sample': 'historic sample', 'notes': 'retired free text', **nested}
+    with app.app_context(), write_session() as db:
+        profile = NotebookProfile(company_id=company, analyte='Archive', name='Legacy profile', revision=1, record=historical)
+        db.add(profile)
+        db.flush()
+        profile_id = profile.id
+        originals = [NotebookRevision(batch_id=batch, analyte='Archive', profile_id=profile_id, record=historical)
+                     for batch in batches]
+        db.add_all(originals)
+        db.flush()
+        revision_ids = [revision.id for revision in originals]
+
+    scoped = f'/companies/{company}/notebook'
+    choices = client.get(scoped + '?analyte=Archive').json
+    assert choices['recent'] == {**historical, 'notes': ''}
+    assert choices['profiles'][0]['record'] == {**historical, 'notes': ''}
+    assert post_json(client, scoped + '/profiles', {'analyte': 'Archive', 'name': 'Rejected', 'record': historical}).status_code == 400
+    urls = [f'/batches/{batch}/notebook' for batch in batches]
+    for url, revision_id in zip(urls, revision_ids, strict=True):
+        cleared = post_json(client, url, {'memo': ''})
+        assert (cleared.json['id'], cleared.json['record'], cleared.json['memo']) == (revision_id, historical, '')
+    submission = {'analyte': 'Archive', 'profile_id': profile_id, 'record': historical}
+    rejected = post_json(client, urls[0], {**submission, 'memo': 'must not persist'})
+    assert rejected.status_code == 400 and 'retired' in rejected.json['error']
+    edited = post_json(client, urls[0], {**submission, 'record': {**historical, 'notes': '', 'sample_id': '0007'}})
+    assert edited.status_code == 200 and edited.json['memo'] == ''
+    assert edited.json['record']['notes'] == '' and edited.json['record']['sample_id'] == '0007'
+    assert edited.json['record']['wells'][0]['notes'] == 'archived well'
+
+    classified = post_json(client, scoped + '/classify', {'batch_ids': [batches[1]], 'analyte': 'Other archive'})
+    assert classified.status_code == 200
+    assert client.get(urls[1]).json['record'] == {**historical, 'notes': ''}
+    assert client.get(urls[1]).json['memo'] == ''
+    with app.app_context(), db_session() as db:
+        assert all(db.get(NotebookRevision, ident).record == historical for ident in revision_ids)
+        assert db.get(NotebookProfile, profile_id).record == historical
+
+
 def notebook_payload(sample, *, analyte="cTnI", profile_id=None):
     return {
         "analyte": analyte,
@@ -67,7 +200,7 @@ def notebook_payload(sample, *, analyte="cTnI", profile_id=None):
             "detector": "archived detector label",
             "detector_concentration": None,
             "detector_unit": "µg/mL",
-            "notes": "user-entered notes",
+            "notes": "",
             "program": "recorded program name",
             "wells": [
                 {
@@ -111,6 +244,8 @@ def test_profiles_are_immutable_and_recent_is_latest_batch_snapshot(app):
         "analyte": None,
         "profile_id": None,
         "record": {},
+        "memo": "",
+        "memo_limit": 8002,
     }
 
     first_profile = post_json(
@@ -299,7 +434,7 @@ def test_bulk_classification_preserves_records_and_only_matching_profile(app):
     assert second["record"]["sample"] == ""
     assert second["record"]["detector_concentration"] is None
     assert second["profile_id"] is None
-    assert client.get(f"/batches/{first_batch}/notebook").json == first
+    assert client.get(f"/batches/{first_batch}/notebook").json == {**first, 'memo': '', 'memo_limit': 8002}
 
     with app.app_context(), db_session() as db:
         before = db.scalar(select(func.count(NotebookRevision.id)))
@@ -324,7 +459,7 @@ def test_notebook_validation_and_new_batch_snapshot(app):
     created = post_form(
         client,
         f"/companies/{company_id}/batches",
-        {"memo": "with notebook", "notebook": json.dumps(payload)},
+        {"memo_json": json.dumps("with notebook"), "notebook": json.dumps(payload)},
     )
     assert created.status_code == 201
     saved = client.get(

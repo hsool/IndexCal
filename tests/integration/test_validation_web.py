@@ -12,7 +12,7 @@ from werkzeug.security import generate_password_hash
 
 from indexcal import create_app
 from indexcal.db import write_session
-from indexcal.models import AnalysisRun, DerivedResult, RecalculationJob, SettingRevision, OperatorCredential
+from indexcal.models import AnalysisRun, Batch, DerivedResult, RecalculationJob, SettingRevision, OperatorCredential, SourceLog
 
 
 @pytest.fixture
@@ -57,6 +57,79 @@ def initialize(client):
 
 def scope(path, company=None, **query):
     return path + '?' + urlencode({'analyte': 'TnI', **({'company_id': company} if company else {}), **query})
+
+
+def test_validation_handoff_keeps_exact_runs_and_separate_tool_limits(app):
+    owner, visitor, other = app.test_client(), app.test_client(), app.test_client()
+    initial_id, _ = initialize(owner)
+    assert form(other, '/companies', {'name': 'Other scope', 'password': 'test-password'}).status_code == 302
+    with app.app_context(), write_session() as db:
+        reference = db.get(AnalysisRun, initial_id)
+        original = db.get(SourceLog, reference.source_id)
+        unclassified = Batch(company_id=1)
+        hidden = Batch(company_id=1, visibility='hidden')
+        foreign = Batch(company_id=2)
+        db.add_all([unclassified, hidden, foreign])
+        db.flush()
+
+        def add_run(batch_id, *, source_id=None, company_id=1, status='succeeded'):
+            source = None
+            if source_id is None:
+                source = SourceLog(company_id=company_id, batch_id=batch_id, filename=original.filename,
+                                   serial=original.serial, channel=original.channel, raw_bytes=original.raw_bytes,
+                                   sha256=original.sha256)
+                db.add(source)
+                db.flush()
+            run = AnalysisRun(company_id=company_id, source_id=source_id or source.id, alpha=1, alpha_mode='unregistered',
+                              concentration=reference.concentration, version=reference.version, result=reference.result,
+                              status=status)
+            db.add(run)
+            db.flush()
+            return run.id
+
+        ids = [initial_id] + [add_run(original.batch_id) for _ in range(500)]
+        alternate = add_run(original.batch_id, source_id=original.id)
+        mixed = add_run(unclassified.id)
+        hidden_id = add_run(hidden.id)
+        foreign_id = add_run(foreign.id, company_id=2)
+        failed = add_run(original.batch_id, status='failed')
+
+    path = '/validation?company_id=1'
+
+    def handoff(client, selected):
+        return form(client, path, {'run_ids': json.dumps(selected)})
+
+    def payload(response, element):
+        return json.loads(re.search(fr'id="{element}">(.*?)</script>'.encode(), response.data).group(1))
+
+    assert visitor.post(path, data={'run_ids': json.dumps(ids[:1])}).status_code == 400
+    exact = ids[:500][::-1]
+    accepted = handoff(visitor, exact)
+    assert accepted.status_code == 200
+    assert payload(accepted, 'validation-handoff-data') == {'analyte': 'TnI', 'member_ids': exact}
+    assert [row['run_id'] for row in payload(accepted, 'validation-selected-data')] == exact
+    for denied in ([], ids, [initial_id, initial_id], [initial_id, alternate], [initial_id, foreign_id],
+                   [initial_id, hidden_id], [initial_id, failed], [initial_id, 2**32]):
+        response = handoff(visitor, denied)
+        assert response.status_code == 400
+        assert payload(response, 'validation-selected-data') == []
+        assert payload(response, 'validation-handoff-data')['member_ids'] == []
+    mixed_selection = handoff(visitor, [mixed, alternate])
+    assert payload(mixed_selection, 'validation-handoff-data') == {'analyte': None, 'member_ids': []}
+    assert [row['run_id'] for row in payload(mixed_selection, 'validation-selected-data')] == [mixed, alternate]
+    assert handoff(owner, [hidden_id]).status_code == 200
+    visible_ids = {row['run_id'] for row in visitor.get('/validation/selected-files?company_id=1').json['rows']}
+    assert {initial_id, alternate, mixed} <= visible_ids
+    assert not {hidden_id, foreign_id, failed} & visible_ids
+
+    selected = exact[:101]
+    result = post(visitor, '/companies/1/index-comparison', {'run_ids': selected})
+    assert result.status_code == 400 and '100' in result.json['error']
+    result = post(visitor, scope('/validation/preview', 1), {'member_ids': selected, 'metric': 'index_original', 'candidates': []})
+    assert result.status_code == 400 and '100' in result.json['error']
+    scenario = post(visitor, '/companies/1/scenarios', {'run_ids': selected, 'mode': 'unregistered', 'preview': True})
+    assert scenario.status_code == 200
+    assert [row['run_id'] for row in scenario.json['results']] == selected
 
 
 def test_validation_scope_saved_exports_and_operator(app):

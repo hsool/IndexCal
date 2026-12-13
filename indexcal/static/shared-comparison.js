@@ -225,7 +225,8 @@
   function sampleDescription(member) {
     const record = memberRecord(member);
     const parts = [];
-    if (record.sample) parts.push(`시료 ${record.sample}`);
+    const {label} = window.IndexCalSharedSample(record);
+    parts.push(`시료 ${label}`);
     if (record.detector) parts.push(`검출 물질 ${record.detector}`);
     if (record.detector_concentration !== null && record.detector_concentration !== undefined && record.detector_concentration !== '') {
       parts.push(`검출 물질 농도 ${record.detector_concentration} ${displayValue(record.detector_unit)}`);

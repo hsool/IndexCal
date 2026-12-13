@@ -39,6 +39,7 @@
     externallyReplaced: false,
   };
   let elements = {};
+  const notebookLoaders = new WeakMap();
 
   function rowKey(row, index) {
     if (row && row.item_id !== undefined && row.item_id !== null) {
@@ -478,9 +479,54 @@
     header.className = className;
     const label = document.createElement('th');
     label.colSpan = columns;
-    label.textContent = `${batchId === null ? '배치 정보 없음' : `배치 #${batchId}`} · ${entries.length}개 결과${entries.some(entry => entry.row.batch_visibility === 'hidden') ? ' · 숨김' : ''}`;
+    const title = document.createElement('span');
+    title.className = 'batch-result-label';
+    title.textContent = `${batchId === null ? '배치 정보 없음' : `배치 #${batchId}`} · ${entries.length}개 결과${entries.some(entry => entry.row.batch_visibility === 'hidden') ? ' · 숨김' : ''}`;
+    label.append(title);
     header.appendChild(label);
     return header;
+  }
+
+  function addNotebookDisclosure(header, batchId) {
+    const template = elements.dashboard.dataset.notebookUrl;
+    if (!template || batchId === null) return;
+    const disclosure = document.createElement('details');
+    disclosure.className = 'batch-notebook-disclosure';
+    const summary = document.createElement('summary');
+    summary.textContent = '연구노트 보기';
+    summary.setAttribute('aria-label', `배치 #${batchId} 연구노트 보기`);
+    const body = document.createElement('div');
+    disclosure.append(summary, body);
+    header.firstElementChild.append(disclosure);
+    let request = null;
+    async function refresh(visible) {
+      request?.abort();
+      request = null;
+      body.textContent = '';
+      if (!visible || !disclosure.open) return;
+      const controller = new AbortController();
+      request = controller;
+      body.textContent = '연구노트를 불러오는 중입니다.';
+      const current = () => request === controller && disclosure.isConnected && disclosure.open;
+      try {
+        const response = await fetch(template.replace('/0/notebook', `/${batchId}/notebook`), {
+          cache: 'no-store', signal: controller.signal,
+        });
+        if (!response.ok) throw new Error('현재 이 연구노트를 볼 수 없습니다.');
+        const html = await response.text();
+        if (current()) body.innerHTML = html;
+      } catch (error) {
+        if (current()) body.textContent = error.message;
+      }
+    }
+    notebookLoaders.set(disclosure, refresh);
+    disclosure.addEventListener('toggle', () => refresh(!document.hidden));
+  }
+
+  function refreshOpenNotebooks(visible) {
+    for (const disclosure of elements.resultRows.querySelectorAll('.batch-notebook-disclosure[open]')) {
+      notebookLoaders.get(disclosure)(visible);
+    }
   }
 
   function toggleSort(sort, field) {
@@ -520,7 +566,9 @@
       const row = displayedRow(storedRow);
       const batchId = row.batch_id ?? null;
       if (batchId !== previousBatch) {
-        fragment.appendChild(batchHeader(batchId, batches.get(batchId), 11, 'result-batch-header'));
+        const header = batchHeader(batchId, batches.get(batchId), 11, 'result-batch-header');
+        addNotebookDisclosure(header, batchId);
+        fragment.appendChild(header);
         previousBatch = batchId;
       }
       const key = rowKey(row, index);
@@ -615,6 +663,7 @@
       .filter(Boolean);
     const selectedCount = eligible.filter(key => state.selected.has(key)).length;
     if (elements.selectedCount) elements.selectedCount.textContent = `${selectedCount}개 선택`;
+    if (elements.validationHandoff) elements.validationHandoff.querySelector('button').disabled = !selectedCount;
     if (!elements.selectAll) return;
 
     const allSelected = eligible.length > 0 && selectedCount === eligible.length;
@@ -1375,19 +1424,10 @@
       renderAll(true);
       loadFocusedRun();
     });
-    document.getElementById('open-scenarios')?.addEventListener('click', () => {
-      const panel = document.getElementById('scenario-panel');
-      if (panel) {
-        panel.open = true;
-        panel.scrollIntoView({block: 'start'});
-      }
-    });
-    document.getElementById('open-experiment-parameters')?.addEventListener('click', () => {
-      const panel = document.getElementById('index-comparison-panel');
-      if (panel) {
-        panel.open = true;
-        panel.scrollIntoView({block: 'start'});
-      }
+    elements.validationHandoff?.addEventListener('submit', event => {
+      const ids = selectedRows().map(row => row.run_id);
+      if (!ids.length) event.preventDefault();
+      else elements.validationHandoff.elements.run_ids.value = JSON.stringify(ids);
     });
     if (elements.resultSort) elements.resultSort.addEventListener('change', () => {
       state.resultSort = elements.resultSort.value;
@@ -1451,6 +1491,7 @@
   function initialize() {
     elements = {
       dashboard: document.getElementById('dashboard'),
+      validationHandoff: document.getElementById('validation-handoff'),
       resultRows: document.getElementById('result-rows'),
       resultView: document.getElementById('result-view'),
       viewProvenance: document.getElementById('result-view-provenance'),
@@ -1492,14 +1533,15 @@
     };
     if (!elements.dashboard) return;
 
-    const experimentPanel = document.getElementById('index-comparison-panel');
-    // Let the experiment module initialize its Plotly placeholders while the
-    // panel is measurable, then collapse the optional controls by default.
-    if (experimentPanel) {
-      const collapseExperimentPanel = () => { experimentPanel.open = false; };
-      if (document.readyState === 'complete') root.setTimeout(collapseExperimentPanel, 0);
-      else root.addEventListener('load', collapseExperimentPanel, {once: true});
+    if (elements.dashboard.hasAttribute('data-notebook-url')) {
+      document.addEventListener('visibilitychange', () => refreshOpenNotebooks(!document.hidden));
+      window.addEventListener('pagehide', () => refreshOpenNotebooks(false));
+      window.addEventListener('focus', () => refreshOpenNotebooks(!document.hidden));
+      window.addEventListener('pageshow', event => {
+        if (event.persisted) refreshOpenNotebooks(!document.hidden);
+      });
     }
+
     if (elements.resultSort) state.resultSort = elements.resultSort.value;
     if (!state.externallyReplaced) setRows(parseInitialRows());
     renderResultViewOptions();

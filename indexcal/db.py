@@ -13,6 +13,7 @@ from sqlalchemy import (
     Table,
     create_engine,
     event,
+    func,
     inspect,
     select,
 )
@@ -21,6 +22,7 @@ from sqlalchemy.orm import Session
 
 from .models import (
     Base,
+    Batch,
     BatchReview,
     BatchSettingPin,
     ComparisonRecord,
@@ -37,7 +39,7 @@ from .models import (
     utc_now,
 )
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 _SCHEMA_V6_MODELS = (
     NotebookProfile,
@@ -257,6 +259,53 @@ def init_db(app: Flask) -> Engine:
                             .values(version=7, applied_at=utc_now())
                         )
                         version = 7
+                    if version == 7:
+                        latest_revision_id = (
+                            select(func.max(NotebookRevision.id))
+                            .where(NotebookRevision.batch_id == Batch.id)
+                            .correlate(Batch)
+                            .scalar_subquery()
+                        )
+                        rows = connection.execute(
+                            select(
+                                Batch.id,
+                                Batch.memo,
+                                NotebookRevision.record,
+                            ).outerjoin(
+                                NotebookRevision,
+                                NotebookRevision.id == latest_revision_id,
+                            )
+                        ).all()
+                        for batch_id, batch_memo, record in rows:
+                            revision_notes = (
+                                record.get("notes", "")
+                                if isinstance(record, dict)
+                                else ""
+                            )
+                            if revision_notes is None:
+                                revision_notes = ""
+                            if not isinstance(revision_notes, str):
+                                raise RuntimeError(
+                                    "Latest notebook revision notes must be text"
+                                )
+                            if not revision_notes:
+                                merged_memo = batch_memo
+                            elif not batch_memo or revision_notes == batch_memo:
+                                merged_memo = revision_notes
+                            else:
+                                merged_memo = f"{revision_notes}\n\n{batch_memo}"
+                            if merged_memo != batch_memo:
+                                connection.execute(
+                                    Batch.__table__.update()
+                                    .where(Batch.id == batch_id)
+                                    .values(memo=merged_memo)
+                                )
+                        connection.execute(
+                            schema_version.update()
+                            .where(schema_version.c.singleton == 1)
+                            .values(version=8, applied_at=utc_now())
+                        )
+                        version = 8
                     if version != SCHEMA_VERSION:
                         raise RuntimeError(
                             "Unsupported IndexCal database schema version "
