@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import hmac
 import math
 from typing import Any
 
@@ -41,6 +43,10 @@ _WELL_KEYS = {
     "mix_count",
 }
 _STEP_KEYS = {"well", "notes"}
+
+
+class NotebookEditConflict(ValueError):
+    """Raised when an editor submits stale notebook or memo baselines."""
 
 
 def _object(value: object, allowed: set[str], label: str) -> dict[str, Any]:
@@ -254,7 +260,39 @@ def _optional_profile_id(value: object) -> int | None:
     return _positive_id(value, "profile_id")
 
 
-def _notebook_payload(value: object) -> tuple[str, int | None, dict[str, Any]]:
+def _optional_notebook_version(value: object) -> int | None:
+    if value is None:
+        return None
+    return _positive_id(value, "notebook_version")
+
+
+def _memo_version(batch: Batch) -> str:
+    secret = current_app.secret_key
+    if isinstance(secret, str):
+        key = secret.encode("utf-8")
+    elif isinstance(secret, bytes):
+        key = secret
+    else:
+        raise RuntimeError("SECRET_KEY must be configured")
+    identity = f"{batch.id}\0".encode("ascii")
+    digest = hmac.new(
+        key, identity + batch.memo.encode("utf-8"), hashlib.sha256
+    ).hexdigest()
+    return f"m1:{digest}"
+
+
+def _submitted_memo_version(value: object) -> str:
+    if (
+        not isinstance(value, str)
+        or len(value) != 67
+        or not value.startswith("m1:")
+        or any(character not in "0123456789abcdef" for character in value[3:])
+    ):
+        raise ValueError("memo_version is invalid")
+    return value
+
+
+def normalize_notebook_payload(value: object) -> tuple[str, int | None, dict[str, Any]]:
     payload = _object(value, {"analyte", "profile_id", "record"}, "notebook")
     missing = {"analyte", "profile_id", "record"} - set(payload)
     if missing:
@@ -293,7 +331,7 @@ def append_batch_notebook(
     require_write(db, batch.company_id)
     if batch.visibility == "deleted":
         raise ValueError("batch not found")
-    analyte, profile_id, record = _notebook_payload(payload)
+    analyte, profile_id, record = normalize_notebook_payload(payload)
     _profile_for_notebook(db, batch.company_id, analyte, profile_id)
     revision = NotebookRevision(
         batch_id=batch.id,
@@ -331,9 +369,12 @@ def _latest_batch_revision(
 def _serialize_batch_notebook(
     batch: Batch, revision: NotebookRevision | None
 ) -> dict[str, Any]:
+    notebook_version = revision.id if revision is not None else None
     return {
         **serialize_revision(revision),
+        "notebook_version": notebook_version,
         "memo": batch.memo,
+        "memo_version": _memo_version(batch),
         "memo_limit": max(BATCH_MEMO_LIMIT, len(batch.memo)),
     }
 
@@ -361,15 +402,43 @@ def save_batch_notebook(batch_id: int, payload: object) -> dict[str, Any]:
         require_write(db, batch.company_id)
         combined = _object(
             payload,
-            {"analyte", "profile_id", "record", "memo"},
+            {
+                "analyte",
+                "profile_id",
+                "record",
+                "memo",
+                "notebook_version",
+                "memo_version",
+            },
             "notebook",
         )
+        if {"notebook_version", "memo_version"} - set(combined):
+            raise ValueError(
+                "notebook requires notebook_version and memo_version"
+            )
         notebook_keys = {"analyte", "profile_id", "record"}
         supplied_notebook_keys = notebook_keys & set(combined)
         if supplied_notebook_keys and supplied_notebook_keys != notebook_keys:
             raise ValueError("notebook requires analyte, profile_id, and record")
         if not supplied_notebook_keys and "memo" not in combined:
             raise ValueError("notebook requires notebook fields or memo")
+        expected_notebook_version = _optional_notebook_version(
+            combined["notebook_version"]
+        )
+        expected_memo_version = _submitted_memo_version(
+            combined["memo_version"]
+        )
+        revision = _latest_batch_revision(db, batch.id)
+        current_notebook_version = revision.id if revision is not None else None
+        if (
+            expected_notebook_version != current_notebook_version
+            or not hmac.compare_digest(
+                expected_memo_version, _memo_version(batch)
+            )
+        ):
+            raise NotebookEditConflict(
+                "다른 편집에서 연구노트 또는 배치 메모가 먼저 변경되었습니다."
+            )
         if "memo" in combined:
             batch.memo = validate_batch_memo(combined["memo"], batch.memo)
         if supplied_notebook_keys:
@@ -378,8 +447,6 @@ def save_batch_notebook(batch_id: int, payload: object) -> dict[str, Any]:
                 batch,
                 {key: combined[key] for key in notebook_keys},
             )
-        else:
-            revision = _latest_batch_revision(db, batch.id)
         return _serialize_batch_notebook(batch, revision)
 
 

@@ -1,4 +1,5 @@
 import csv
+import hashlib
 import io
 import json
 import re
@@ -11,8 +12,17 @@ import pytest
 from werkzeug.security import generate_password_hash
 
 from indexcal import create_app
+from indexcal.auth import unlock
 from indexcal.db import write_session
-from indexcal.models import AnalysisRun, Batch, DerivedResult, RecalculationJob, SettingRevision, OperatorCredential, SourceLog
+from indexcal.models import (
+    AnalysisRun,
+    ComparisonRecord,
+    DerivedResult,
+    OperatorCredential,
+    RecalculationJob,
+    SettingRevision,
+)
+from indexcal.validation import build_comparison, evaluate_member, load_members, member_identity
 
 
 @pytest.fixture
@@ -35,7 +45,6 @@ def form(client, path, payload):
 
 def initialize(client):
     assert form(client, '/companies', {'name': 'Version tests', 'password': 'test-password'}).status_code == 302
-    batch = form(client, '/companies/1/batches', {'notebook': json.dumps({'analyte': 'TnI', 'profile_id': None, 'record': {'sample': 'sample'}})}).json['batch_id']
     lines = ['DATE,TIME,SEQ_NUM,TEST,RET']
     start = datetime(2026, 12, 8, 17)
     for i in range(405):
@@ -44,8 +53,34 @@ def initialize(client):
         y2 = 2000 + 48000 / (1 + np.exp(-.03 * (i - 180)))
         lines.append(f'{t:%Y-%m-%d},{t:%H:%M:%S},1,{y1:.8f},{y2:.8f}')
     raw = ('\n'.join(lines) + '\n').encode()
-    uploaded = form(client, f'/batches/{batch}/items', {'files': (io.BytesIO(raw), 'LOG_1_CH1_20261208_170000.csv'), 'concentration_0': '1'})
-    assert uploaded.status_code == 200
+    filename = 'LOG_1_CH1_20261208_170000.csv'
+    accepted = post(client, '/companies/1/batch-manifests', {
+        'request_key': 'validation-web-fixture',
+        'analyte': 'TnI',
+        'memo': '',
+        'notebook': {
+            'analyte': 'TnI',
+            'profile_id': None,
+            'record': {'sample': 'sample'},
+        },
+        'slots': [{
+            'slot_key': 'validation-source',
+            'filename': filename,
+            'size': len(raw),
+            'sha256': hashlib.sha256(raw).hexdigest(),
+            'concentration': 1,
+            'unit': 'pg/mL',
+        }],
+    })
+    assert accepted.status_code == 201
+    batch = accepted.json['batch_id']
+    slot = accepted.json['slots'][0]
+    uploaded = form(client, f'/batches/{batch}/manifest/slots/fill', {
+        'slot_key': slot['slot_key'],
+        'attempt_id': str(slot['current_attempt_id']),
+        'file': (io.BytesIO(raw), filename),
+    })
+    assert uploaded.status_code == 201
     row = uploaded.json['rows'][0]
     review = client.get(f'/batches/{batch}/review').json
     approved = post(client, f'/batches/{batch}/review', {'excluded': [], 'review_token': review['review_token']})
@@ -59,102 +94,61 @@ def scope(path, company=None, **query):
     return path + '?' + urlencode({'analyte': 'TnI', **({'company_id': company} if company else {}), **query})
 
 
-def test_validation_handoff_keeps_exact_runs_and_separate_tool_limits(app):
-    owner, visitor, other = app.test_client(), app.test_client(), app.test_client()
-    initial_id, _ = initialize(owner)
-    assert form(other, '/companies', {'name': 'Other scope', 'password': 'test-password'}).status_code == 302
-    with app.app_context(), write_session() as db:
-        reference = db.get(AnalysisRun, initial_id)
-        original = db.get(SourceLog, reference.source_id)
-        unclassified = Batch(company_id=1)
-        hidden = Batch(company_id=1, visibility='hidden')
-        foreign = Batch(company_id=2)
-        db.add_all([unclassified, hidden, foreign])
-        db.flush()
-
-        def add_run(batch_id, *, source_id=None, company_id=1, status='succeeded'):
-            source = None
-            if source_id is None:
-                source = SourceLog(company_id=company_id, batch_id=batch_id, filename=original.filename,
-                                   serial=original.serial, channel=original.channel, raw_bytes=original.raw_bytes,
-                                   sha256=original.sha256)
-                db.add(source)
-                db.flush()
-            run = AnalysisRun(company_id=company_id, source_id=source_id or source.id, alpha=1, alpha_mode='unregistered',
-                              concentration=reference.concentration, version=reference.version, result=reference.result,
-                              status=status)
-            db.add(run)
-            db.flush()
-            return run.id
-
-        ids = [initial_id] + [add_run(original.batch_id) for _ in range(500)]
-        alternate = add_run(original.batch_id, source_id=original.id)
-        mixed = add_run(unclassified.id)
-        hidden_id = add_run(hidden.id)
-        foreign_id = add_run(foreign.id, company_id=2)
-        failed = add_run(original.batch_id, status='failed')
-
-    path = '/validation?company_id=1'
-
-    def handoff(client, selected):
-        return form(client, path, {'run_ids': json.dumps(selected)})
-
-    def payload(response, element):
-        return json.loads(re.search(fr'id="{element}">(.*?)</script>'.encode(), response.data).group(1))
-
-    assert visitor.post(path, data={'run_ids': json.dumps(ids[:1])}).status_code == 400
-    exact = ids[:500][::-1]
-    accepted = handoff(visitor, exact)
-    assert accepted.status_code == 200
-    assert payload(accepted, 'validation-handoff-data') == {'analyte': 'TnI', 'member_ids': exact}
-    assert [row['run_id'] for row in payload(accepted, 'validation-selected-data')] == exact
-    for denied in ([], ids, [initial_id, initial_id], [initial_id, alternate], [initial_id, foreign_id],
-                   [initial_id, hidden_id], [initial_id, failed], [initial_id, 2**32]):
-        response = handoff(visitor, denied)
-        assert response.status_code == 400
-        assert payload(response, 'validation-selected-data') == []
-        assert payload(response, 'validation-handoff-data')['member_ids'] == []
-    mixed_selection = handoff(visitor, [mixed, alternate])
-    assert payload(mixed_selection, 'validation-handoff-data') == {'analyte': None, 'member_ids': []}
-    assert [row['run_id'] for row in payload(mixed_selection, 'validation-selected-data')] == [mixed, alternate]
-    assert handoff(owner, [hidden_id]).status_code == 200
-    visible_ids = {row['run_id'] for row in visitor.get('/validation/selected-files?company_id=1').json['rows']}
-    assert {initial_id, alternate, mixed} <= visible_ids
-    assert not {hidden_id, foreign_id, failed} & visible_ids
-
-    selected = exact[:101]
-    result = post(visitor, '/companies/1/index-comparison', {'run_ids': selected})
-    assert result.status_code == 400 and '100' in result.json['error']
-    result = post(visitor, scope('/validation/preview', 1), {'member_ids': selected, 'metric': 'index_original', 'candidates': []})
-    assert result.status_code == 400 and '100' in result.json['error']
-    scenario = post(visitor, '/companies/1/scenarios', {'run_ids': selected, 'mode': 'unregistered', 'preview': True})
-    assert scenario.status_code == 200
-    assert [row['run_id'] for row in scenario.json['results']] == selected
+def test_retired_validation_and_scenario_workspace_routes_are_unregistered(app):
+    client = app.test_client()
+    for path in (
+        '/validation',
+        '/validation/selected-files',
+        '/validation/data',
+        '/companies/1/scenarios',
+    ):
+        assert client.get(path).status_code == 404
+    for path in (
+        '/validation',
+        '/validation/preview',
+        '/validation/records',
+        '/validation/settings',
+        '/validation/jobs',
+        '/validation/jobs/1/retry',
+        '/companies/1/scenarios',
+        '/companies/1/index-comparison',
+    ):
+        assert post(client, path, {}).status_code == 404
+    for path in (
+        '/validation/records/1',
+        '/validation/records/1/export',
+        '/validation/jobs/1',
+        '/companies/1/scenarios/1',
+    ):
+        assert post(client, path, {}).status_code == 405
 
 
-def test_validation_scope_saved_exports_and_operator(app):
+def test_saved_validation_records_exports_jobs_and_operator_survive(app):
     owner, visitor = app.test_client(), app.test_client()
-    run_id, copy_id = initialize(owner)
-    assert visitor.get(scope('/validation/data', 1)).json['members'][0]['id'] == run_id
-    assert visitor.get(scope('/validation/data')).json['members'][0]['id'] == copy_id
+    _run_id, copy_id = initialize(owner)
     request = {'metric': 'index_k_adjusted', 'member_ids': [copy_id], 'candidates': [{'gamma': .5}], 'name': 'Historical display'}
-    preview = post(visitor, scope('/validation/preview'), request)
-    assert preview.status_code == 200
-    assert preview.json['common_ids'] == [copy_id]
-    assert post(owner, scope('/validation/records'), request).status_code == 400
-    for invalid_token in (None, 'invalid', '0' * 64):
-        assert post(owner, scope('/validation/records'), dict(request, preview_token=invalid_token)).status_code == 400
-    request = {**request, 'preview_token': preview.json['preview_token']}
-    malformed = dict(request, metric='index_t50', candidates=[{'mode': []}])
-    assert post(owner, scope('/validation/preview'), malformed).status_code == 400
-    assert post(visitor, scope('/validation/records'), request).status_code == 403
-    saved = post(owner, scope('/validation/records'), request)
-    assert saved.status_code == 201
-    record_id = saved.json['id']
+    with app.app_context(), write_session() as db:
+        snapshot = build_comparison(db, None, 'TnI', request)
+        record = ComparisonRecord(
+            company_id=None,
+            analyte='TnI',
+            actor='company:1',
+            payload=snapshot,
+            created_at=snapshot['created_at'],
+        )
+        db.add(record)
+        db.flush()
+        record_id = record.id
     path = scope(f'/validation/records/{record_id}')
-    assert visitor.get(path).json['payload'] == saved.json['payload']
+    saved = visitor.get(path)
+    assert saved.status_code == 200
+    assert saved.json['payload'] == snapshot
+    assert saved.json['payload']['common_ids'] == [copy_id]
+    assert visitor.get(scope(f'/validation/records/{record_id}', 1)).status_code == 404
+    assert post(visitor, path, {}).status_code == 405
     export = visitor.get(scope(f'/validation/records/{record_id}/export', format='csv'))
     assert export.status_code == 200
+    assert post(visitor, scope(f'/validation/records/{record_id}/export'), {}).status_code == 405
     rows = list(csv.DictReader(io.StringIO(export.data.decode('utf-8-sig'))))
     assert len(rows) == 2 and all(row['member_id'] == str(copy_id) for row in rows)
     assert all(row['sha256'] for row in rows)
@@ -176,56 +170,101 @@ def test_validation_scope_saved_exports_and_operator(app):
         assert json.loads(values['member_provenance']) == payload['members'][0]
     assert json.loads(''.join(row[1] for row in list(wb['Snapshot JSON'].values)[1:])) == saved.json
     wb.close()
-    confirm = {'comparison_id': record_id, 'candidate_index': 0, 'expected_setting_id': None, 'confirm': True}
-    assert post(owner, scope('/validation/settings'), confirm).status_code == 403
+
     with app.app_context(), write_session() as db:
         db.add(OperatorCredential(id=1, password_hash=generate_password_hash('operator-password'), credential_epoch=1))
+        member = load_members(db, None, 'TnI', [copy_id])[0]
+        result = evaluate_member(member, 'index_k_adjusted', {'gamma': .5})
+        assert result['error'] is None
+        setting = SettingRevision(
+            company_id=None,
+            analyte='TnI',
+            metric='index_k_adjusted',
+            value={'gamma': .5},
+            version=1,
+            actor='operator',
+        )
+        db.add(setting)
+        db.flush()
+        derived = DerivedResult(
+            setting_id=setting.id,
+            run_id=None,
+            copy_id=copy_id,
+            value=result['value'],
+            error=None,
+            details=result['details'],
+        )
+        db.add(derived)
+        db.flush()
+        job = RecalculationJob(
+            setting_id=setting.id,
+            actor='operator',
+            status='succeeded',
+            items=[{
+                'member_id': copy_id,
+                'identity': member_identity(member),
+                'status': 'succeeded',
+                'error': None,
+                'derived_id': derived.id,
+            }],
+        )
+        db.add(job)
+        db.flush()
+        setting_id, job_id, derived_id = setting.id, job.id, derived.id
+
+    assert visitor.get('/operator/status').json == {'operator': False}
+    assert post(visitor, '/operator/unlock', {'password': 'incorrect'}).status_code == 403
+    assert visitor.get('/operator/status').json == {'operator': False}
     assert post(visitor, '/operator/unlock', {'password': 'operator-password'}).status_code == 200
-    assert visitor.get(scope('/validation/data', 1)).json['writable'] is False
-    confirmed = post(visitor, scope('/validation/settings'), confirm)
-    assert confirmed.status_code == 201
-    setting_id = confirmed.json['id']
-    job = post(visitor, scope('/validation/jobs'), {'setting_id': setting_id, 'member_ids': [copy_id]})
-    assert job.status_code == 201
-    assert job.json['status'] == 'succeeded'
-    assert visitor.get(scope(f'/validation/jobs/{job.json["id"]}')).status_code == 200
+    assert visitor.get('/operator/status').json == {'operator': True}
+    loaded_job = visitor.get(scope(f'/validation/jobs/{job_id}'))
+    assert loaded_job.status_code == 200
+    assert loaded_job.json['setting_id'] == setting_id
+    assert loaded_job.json['status'] == 'succeeded'
+    assert loaded_job.json['items'][0]['derived_id'] == derived_id
+    assert loaded_job.json['items'][0]['identity'] == payload['members'][0]
+    assert visitor.get(scope(f'/validation/jobs/{job_id}', 1)).status_code == 404
+    assert post(visitor, scope(f'/validation/jobs/{job_id}'), {}).status_code == 405
     assert post(visitor, '/operator/lock', {}).status_code == 200
+    assert visitor.get('/operator/status').json == {'operator': False}
     assert post(owner, f'/shared/copies/{copy_id}/withdraw', {'reason': 'archived correction'}).status_code == 200
-    assert visitor.get(path).status_code in (400, 404)
-    assert visitor.get(scope(f'/validation/records/{record_id}/export')).status_code in (400, 404)
-    assert visitor.get(scope('/validation/data')).json['comparisons'] == []
+    assert visitor.get(path).status_code == 404
+    assert visitor.get(scope(f'/validation/records/{record_id}/export')).status_code == 404
+    assert visitor.get(scope(f'/validation/jobs/{job_id}')).status_code == 404
 
 
 def test_derived_focus_detail_and_exports_use_one_projection(app):
     owner, visitor = app.test_client(), app.test_client()
     run_id, _copy_id = initialize(owner)
-    candidate = {
-        'metric': 'index_t50',
-        'member_ids': [run_id],
-        'candidates': [{'mode': 'manual', 'alpha': 1.2}],
-        'name': 'T50 result view',
-    }
-    preview = post(owner, scope('/validation/preview', 1), candidate)
-    assert preview.status_code == 200
-    saved = post(owner, scope('/validation/records', 1), {
-        **candidate,
-        'preview_token': preview.json['preview_token'],
-    })
-    assert saved.status_code == 201
-    confirmed = post(owner, scope('/validation/settings', 1), {
-        'comparison_id': saved.json['id'],
-        'candidate_index': 0,
-        'expected_setting_id': None,
-        'confirm': True,
-    })
-    assert confirmed.status_code == 201
-    setting_id = confirmed.json['id']
-    job = post(owner, scope('/validation/jobs', 1), {
-        'setting_id': setting_id,
-        'member_ids': [run_id],
-    })
-    assert job.status_code == 201
-    assert job.json['status'] == 'succeeded'
+    with app.test_request_context('/'):
+        assert unlock(1, 'test-password')
+        with write_session() as db:
+            member = load_members(db, 1, 'TnI', [run_id])[0]
+            result = evaluate_member(
+                member,
+                'index_t50',
+                {'mode': 'manual', 'alpha': 1.2},
+            )
+            assert result['error'] is None
+            setting = SettingRevision(
+                company_id=1,
+                analyte='TnI',
+                metric='index_t50',
+                value={'mode': 'manual', 'alpha': 1.2},
+                version=1,
+                actor='company:1',
+            )
+            db.add(setting)
+            db.flush()
+            db.add(DerivedResult(
+                setting_id=setting.id,
+                run_id=run_id,
+                copy_id=None,
+                value=result['value'],
+                error=None,
+                details=result['details'],
+            ))
+            setting_id = setting.id
 
     row = owner.get('/batches/1/items').json['rows'][0]
     assert len(row['derived_versions']) == 1
@@ -247,11 +286,13 @@ def test_derived_focus_detail_and_exports_use_one_projection(app):
     assert set(focused) == {
         'run_id', 'filename', 'result', 'repairs', 'experimental',
         'derived', 'alpha', 'alpha_mode', 'revision_id', 'view', 'error',
-        'base_experimental', 'display_warnings',
+        'base_experimental', 'display_warnings', 'stored_alpha', 'stored_curves',
     }
     assert focused['derived'] == derived
     assert focused['view'] == f'derived:{setting_id}'
     assert focused['alpha'] == pytest.approx(1.2)
+    assert focused['stored_alpha'] == stored['alpha']
+    assert focused['stored_curves'] == stored['result']['curves']
     assert focused['alpha_mode'] == 'manual'
     assert focused['revision_id'] is None
     assert focused['error'] is None
@@ -300,23 +341,18 @@ def test_derived_focus_detail_and_exports_use_one_projection(app):
     assert float(selected_row['index_t50']) == pytest.approx(float(exported['index_t50']))
     assert selected_row['derived_details'] == exported['derived_details']
 
-    replacement = {
-        'metric': 'index_t50',
-        'member_ids': [run_id],
-        'candidates': [{'mode': 'manual', 'alpha': 1.3}],
-        'name': 'Missing recalculation',
-    }
-    replacement_preview = post(owner, scope('/validation/preview', 1), replacement)
-    replacement_saved = post(owner, scope('/validation/records', 1), {
-        **replacement,
-        'preview_token': replacement_preview.json['preview_token'],
-    })
-    missing_setting = post(owner, scope('/validation/settings', 1), {
-        'comparison_id': replacement_saved.json['id'],
-        'candidate_index': 0,
-        'expected_setting_id': setting_id,
-        'confirm': True,
-    }).json['id']
+    with app.app_context(), write_session() as db:
+        missing = SettingRevision(
+            company_id=1,
+            analyte='TnI',
+            metric='index_t50',
+            value={'mode': 'manual', 'alpha': 1.3},
+            version=2,
+            actor='company:1',
+        )
+        db.add(missing)
+        db.flush()
+        missing_setting = missing.id
     missing = owner.get(f'/runs/{run_id}/focus?view=derived:{missing_setting}')
     assert missing.status_code == 200
     assert missing.json['result']['index_t50'] is None

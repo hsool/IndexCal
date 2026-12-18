@@ -4,10 +4,11 @@ import math
 from typing import Any
 
 import numpy as np
-from sqlalchemy import select, tuple_
+from sqlalchemy import select
 from sqlalchemy.orm import Load, Session
 
 from .auth import can_write, require_write
+from .basis import get_confirmed_basis
 from .calc.indices import _index_from_delta
 from .calc.qc import quality_flags, comparison_review_flags
 from .db import write_session
@@ -351,29 +352,11 @@ def _calibrations_for_mode(
             )
         return resolved
 
-    revisions = db.scalars(
-        select(CalibrationRevision)
-        .where(
-            CalibrationRevision.company_id == company_id,
-            tuple_(CalibrationRevision.serial, CalibrationRevision.channel).in_(
-                list(selected_channels)
-            ),
-        )
-        .order_by(
-            CalibrationRevision.revision.desc(), CalibrationRevision.id.desc()
-        )
-    ).all()
-    latest: dict[tuple[str, str], CalibrationRevision] = {}
-    for revision in revisions:
-        latest.setdefault((revision.serial, revision.channel), revision)
+    confirmed = get_confirmed_basis(db, company_id)
     return {
         key: (
-            (
-                _positive_number(latest[key].alpha, "calibration alpha"),
-                latest[key].id,
-                "latest",
-            )
-            if key in latest
+            (calibration.alpha, calibration.revision_id, "latest")
+            if (calibration := confirmed.calibration_for(*key)) is not None
             else (1.0, None, "unregistered")
         )
         for key in selected_channels

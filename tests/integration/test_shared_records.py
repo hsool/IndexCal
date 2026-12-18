@@ -1,6 +1,5 @@
 import hashlib
 import io
-import json
 import re
 import sqlite3
 from datetime import datetime, timedelta
@@ -10,17 +9,29 @@ import pytest
 from sqlalchemy import select
 
 from indexcal import create_app
+from indexcal.auth import unlock
 from indexcal.db import db_session, write_session
 from indexcal.models import (
     AnalysisRun,
     Batch,
+    BatchReflection,
     BatchItem,
+    BasisRevision,
+    CalibrationRevision,
+    CompanyBasisState,
+    ExperimentalIndex,
     NotebookRevision,
     SharedCopy,
     SharedEvent,
     SourceLog,
 )
-from indexcal.services import shared_copies_for_ids
+from indexcal.calc.experimental import METHOD_VERSION
+from indexcal.services import (
+    create_analysis_batch as create_legacy_analysis_batch,
+    set_concentration as set_legacy_concentration,
+    shared_copies_for_ids,
+    upload_analysis as upload_legacy_analysis,
+)
 
 
 @pytest.fixture
@@ -96,33 +107,124 @@ def notebook_payload(sample="archived sample", analyte="cTnI"):
     }
 
 
-def create_batch(client, company_id, memo="archive memo"):
-    response = post_form(
-        client, f"/companies/{company_id}/batches", {"memo_json": json.dumps(memo)}
-    )
-    assert response.status_code == 201
-    return response.json["batch_id"]
-
-
-def upload(client, batch_id, filename, *, concentration="1", raw=None):
-    response = post_form(
-        client,
-        f"/batches/{batch_id}/items",
+def create_batch(
+    client,
+    company_id,
+    files,
+    *,
+    memo="archive memo",
+    analyte="cTnI",
+):
+    prepared = [
         {
-            "files": (io.BytesIO(make_log() if raw is None else raw), filename),
-            "concentration_0": concentration,
-            "alpha_mode_0": "off",
+            **definition,
+            "raw": (
+                make_log()
+                if definition.get("raw") is None
+                else definition["raw"]
+            ),
+        }
+        for definition in files
+    ]
+    request_hash = hashlib.sha256(
+        "\0".join(
+            f"{definition['filename']}:{hashlib.sha256(definition['raw']).hexdigest()}"
+            for definition in prepared
+        ).encode()
+    ).hexdigest()
+    accepted = post_json(
+        client,
+        f"/companies/{company_id}/batch-manifests",
+        {
+            "request_key": f"shared-records-{request_hash}",
+            "analyte": analyte,
+            "memo": memo,
+            "notebook": None,
+            "slots": [
+                {
+                    "slot_key": f"archive-{index}",
+                    "filename": definition["filename"],
+                    "size": len(definition["raw"]),
+                    "sha256": hashlib.sha256(definition["raw"]).hexdigest(),
+                    "concentration": definition.get("concentration", "1"),
+                    "unit": definition.get("unit", "pg/mL"),
+                }
+                for index, definition in enumerate(prepared)
+            ],
         },
     )
-    assert response.status_code == 200
-    return response.json["rows"][-1]
+    assert accepted.status_code == 201
+    batch_id = accepted.json["batch_id"]
+    rows = []
+    for definition, slot in zip(prepared, accepted.json["slots"], strict=True):
+        filled = post_form(
+            client,
+            f"/batches/{batch_id}/manifest/slots/fill",
+            {
+                "slot_key": slot["slot_key"],
+                "attempt_id": str(slot["current_attempt_id"]),
+                "file": (
+                    io.BytesIO(definition["raw"]),
+                    definition["filename"],
+                ),
+            },
+        )
+        assert filled.status_code == 201
+        rows.append(
+            next(
+                row
+                for row in filled.json["rows"]
+                if row["item_id"] == slot["batch_item_id"]
+            )
+        )
+    return batch_id, rows
+
+
+def create_legacy_batch(app, company_id, name, *, memo="archive memo"):
+    with app.test_request_context("/"):
+        assert unlock(company_id, f"passphrase-{name}")
+        return create_legacy_analysis_batch(company_id, memo=memo)
+
+
+def upload_legacy(
+    app,
+    client,
+    company_id,
+    name,
+    batch_id,
+    filename,
+    *,
+    concentration="1",
+):
+    with app.test_request_context("/"):
+        assert unlock(company_id, f"passphrase-{name}")
+        _, item_ids = upload_legacy_analysis(
+            company_id,
+            None,
+            [{
+                "filename": filename,
+                "raw": make_log(),
+                "concentration": concentration,
+            }],
+            batch_id=batch_id,
+            return_items=True,
+        )
+    rows = client.get(f"/batches/{batch_id}/items").json["rows"]
+    return next(row for row in rows if row["item_id"] == item_ids[0])
 
 
 def categorize(client, batch_id, sample="archived sample", analyte="cTnI"):
+    url = f"/batches/{batch_id}/notebook"
+    current = client.get(url)
+    assert current.status_code == 200
     response = post_json(
         client,
-        f"/batches/{batch_id}/notebook",
-        notebook_payload(sample, analyte),
+        url,
+        {
+            **notebook_payload(sample, analyte),
+            "notebook_version": current.json["notebook_version"],
+            "memo_version": current.json["memo_version"],
+        },
     )
     assert response.status_code == 200
     return response.json
@@ -150,25 +252,25 @@ def test_review_requires_categorized_settled_batch_and_freezes_decisions(app):
     visitor = app.test_client()
     company_id = create_company(owner, "review-owner")
     create_company(visitor, "review-visitor")
-    batch_id = create_batch(owner, company_id)
-    first = upload(
+    batch_id, rows = create_batch(
         owner,
-        batch_id,
-        "LOG_00000002_CH1_20261208_170000.csv",
-        concentration="1",
+        company_id,
+        [
+            {
+                "filename": "LOG_00000002_CH1_20261208_170000.csv",
+                "concentration": "1",
+            },
+            {
+                "filename": "LOG_00000003_CH1_20261208_170100.csv",
+                "concentration": "2",
+            },
+            {
+                "filename": "LOG_00000004_CH1_20261208_170200.csv",
+                "raw": b"invalid",
+            },
+        ],
     )
-    second = upload(
-        owner,
-        batch_id,
-        "LOG_00000003_CH1_20261208_170100.csv",
-        concentration="2",
-    )
-    failed = upload(
-        owner,
-        batch_id,
-        "LOG_00000004_CH1_20261208_170200.csv",
-        raw=b"invalid",
-    )
+    first, second, failed = rows
 
     assert review(owner, batch_id).status_code == 400
     categorize(owner, batch_id)
@@ -229,11 +331,20 @@ def test_review_requires_categorized_settled_batch_and_freezes_decisions(app):
 def test_stale_review_and_shared_snapshot_are_fail_closed_and_independent(app):
     owner = app.test_client()
     visitor = app.test_client()
-    company_id = create_company(owner, "snapshot-owner")
+    name = "snapshot-owner"
+    company_id = create_company(owner, name)
     create_company(visitor, "snapshot-visitor")
-    batch_id = create_batch(owner, company_id, memo="memo at registration")
-    row = upload(
+    batch_id = create_legacy_batch(
+        app,
+        company_id,
+        name,
+        memo="memo at registration",
+    )
+    row = upload_legacy(
+        app,
         owner,
+        company_id,
+        name,
         batch_id,
         "LOG_00000005_CH2_20261208_170300.csv",
         concentration="2.5",
@@ -247,15 +358,15 @@ def test_stale_review_and_shared_snapshot_are_fail_closed_and_independent(app):
         archived.record = notebook['record']
     first_review = review(owner, batch_id).json
 
-    concentration_response = post_form(
-        owner,
-        f"/logs/{row['source_id']}/concentration",
-        {"concentration": "9", "run_id": str(row["run_id"])},
-    )
-    assert concentration_response.status_code == 302
+    with app.test_request_context("/"):
+        assert unlock(company_id, f"passphrase-{name}")
+        set_legacy_concentration(row["source_id"], 9)
     before_added = owner.get(f"/batches/{batch_id}/review").json["review_token"]
-    added = upload(
+    added = upload_legacy(
+        app,
         owner,
+        company_id,
+        name,
         batch_id,
         "LOG_00000007_CH2_20261208_170500.csv",
         concentration="4",
@@ -308,6 +419,7 @@ def test_stale_review_and_shared_snapshot_are_fail_closed_and_independent(app):
         "batch_id",
         "source_id",
         "run_id",
+        "shared_snapshot_version",
         "filename",
         "serial",
         "channel",
@@ -320,6 +432,13 @@ def test_stale_review_and_shared_snapshot_are_fail_closed_and_independent(app):
         "revision_id",
         "version",
         "experimental",
+        "gamma",
+        "soft_lambda",
+        "method_version",
+        "basis_id",
+        "measurement_time",
+        "measurement_timezone",
+        "measurement_time_status",
         "notebook",
         "batch_memo",
         "registered_at",
@@ -332,6 +451,12 @@ def test_stale_review_and_shared_snapshot_are_fail_closed_and_independent(app):
     }
     assert snapshot["batch_memo"] == "memo at registration"
     assert snapshot["experimental"]
+    assert snapshot["gamma"] == snapshot["experimental"]["gamma"]
+    assert snapshot["soft_lambda"] == snapshot["experimental"]["soft_lambda"]
+    assert snapshot["method_version"] == snapshot["experimental"]["method_version"]
+    assert snapshot["measurement_time"] == "2026-12-08T17:00:00"
+    assert snapshot["measurement_timezone"] is None
+    assert snapshot["measurement_time_status"] == "timezone_unknown"
     assert "curves" in snapshot["result"]
     assert visitor.get(f"/shared/copies/{copy_id}/download").data == original_raw
 
@@ -357,17 +482,184 @@ def test_stale_review_and_shared_snapshot_are_fail_closed_and_independent(app):
             shared_copies_for_ids(db, "other analyte", [copy_id])
 
 
+def test_share_freezes_exact_nondefault_basis_measurements_and_time_status(app):
+    owner = app.test_client()
+    visitor = app.test_client()
+    name = "frozen-basis-owner"
+    company_id = create_company(owner, name)
+    create_company(visitor, "frozen-basis-visitor")
+
+    with app.app_context(), write_session() as db:
+        calibration = CalibrationRevision(
+            company_id=company_id,
+            serial="00000030",
+            channel="CH1",
+            revision=1,
+            alpha=1.37,
+            mode="manual",
+            n=0,
+            sd=None,
+            reason=None,
+            producer_version="test",
+            profile_id=None,
+        )
+        db.add(calibration)
+        db.flush()
+        nondefault = BasisRevision(
+            company_id=company_id,
+            revision=2,
+            calibrations=[{
+                "serial": calibration.serial,
+                "channel": calibration.channel,
+                "revision_id": calibration.id,
+                "revision": calibration.revision,
+                "alpha": calibration.alpha,
+                "mode": calibration.mode,
+                "producer_version": calibration.producer_version,
+                "created_at": calibration.created_at,
+            }],
+            gamma=0.37,
+            soft_lambda=2.4,
+            method_version=METHOD_VERSION,
+        )
+        db.add(nondefault)
+        db.flush()
+        db.get(CompanyBasisState, company_id).confirmed_basis_id = nondefault.id
+        approved_basis_id = nondefault.id
+
+    batch_id, rows = create_batch(
+        owner,
+        company_id,
+        [
+            {
+                "filename": "LOG_00000030_CH1_20261208_170000.csv",
+                "concentration": "0",
+                "unit": "ng/L",
+            },
+        ],
+        memo="public frozen memo",
+        analyte="frozen-target",
+    )
+    other_batch_id, other_rows = create_batch(
+        owner,
+        company_id,
+        [
+            {
+                "filename": "LOG_00000031_CH1_20261208_170100.csv",
+                "concentration": "2.5",
+                "unit": "µg/L",
+            },
+        ],
+        memo="public frozen memo",
+        analyte="frozen-target",
+    )
+    notebook = categorize(owner, batch_id, analyte="frozen-target")
+    categorize(owner, other_batch_id, analyte="frozen-target")
+    with app.app_context(), write_session() as db:
+        first_source = db.get(SourceLog, rows[0]["source_id"])
+        second_source = db.get(SourceLog, other_rows[0]["source_id"])
+        first_source.observed_start = "2026-12-08T17:00:00+09:00"
+        second_source.observed_start = None
+        revision = db.get(NotebookRevision, notebook["id"])
+        revision.record = {**revision.record, "notes": "private notebook note"}
+        db.add(BatchReflection(
+            batch_id=batch_id,
+            text="private batch reflection",
+            version=1,
+        ))
+
+    approved = review(owner, batch_id)
+    other_approved = review(owner, other_batch_id)
+    assert approved.status_code == 200
+    assert other_approved.status_code == 200
+    with app.app_context(), write_session() as db:
+        replacement = BasisRevision(
+            company_id=company_id,
+            revision=3,
+            calibrations=[],
+            gamma=0.81,
+            soft_lambda=7.2,
+            method_version=METHOD_VERSION,
+        )
+        db.add(replacement)
+        db.flush()
+        db.get(CompanyBasisState, company_id).confirmed_basis_id = replacement.id
+
+    registered = share(
+        owner,
+        batch_id,
+        approved.json["review_id"],
+        [row["item_id"] for row in rows],
+    )
+    assert registered.status_code == 201
+    other_registered = share(owner, other_batch_id, other_approved.json["review_id"],
+                             [other_rows[0]["item_id"]])
+    assert other_registered.status_code == 201
+    first_id, = registered.json["copy_ids"]
+    second_id, = other_registered.json["copy_ids"]
+    first = visitor.get(f"/shared/copies/{first_id}").json
+    second = visitor.get(f"/shared/copies/{second_id}").json
+
+    assert first["shared_snapshot_version"] == 2
+    assert first["alpha"] == pytest.approx(1.37)
+    assert first["gamma"] == pytest.approx(0.37)
+    assert first["soft_lambda"] == pytest.approx(2.4)
+    assert first["method_version"] == METHOD_VERSION
+    assert first["basis_id"] == approved_basis_id
+    assert (first["concentration"], first["unit"]) == (0, "ng/L")
+    assert first["measurement_time"] == "2026-12-08T17:00:00+09:00"
+    assert first["measurement_timezone"] == "+09:00"
+    assert first["measurement_time_status"] == "known"
+    assert second["measurement_time"] is None
+    assert second["measurement_timezone"] is None
+    assert second["measurement_time_status"] == "time_unknown"
+    assert first["batch_memo"] == "public frozen memo"
+    assert "notes" not in first["notebook"]["record"]
+    assert "reflection" not in first
+    assert "private batch reflection" not in repr(first)
+
+    filtered = visitor.get(
+        "/shared/records",
+        query_string={
+            "analyte": "frozen-target",
+            "concentration": "0",
+            "unit": "ng/L",
+            "company_id": str(company_id),
+        },
+    )
+    assert filtered.status_code == 200
+    assert filtered.json["filters"] == {
+        "analyte": "frozen-target",
+        "concentration": 0.0,
+        "unit": "ng/L",
+        "company_id": company_id,
+    }
+    assert [row["id"] for row in filtered.json["rows"]] == [first_id]
+    assert filtered.json["laboratories"] == [{
+        "company_id": company_id,
+        "name": name,
+    }]
+    assert {
+        (option["value"], option["unit"])
+        for option in filtered.json["concentrations"]
+    } == {(0.0, "ng/L"), (2.5, "µg/L")}
+    assert visitor.get(
+        "/shared/records", query_string={"unit": "ng/L"}
+    ).status_code == 400
+
+
 def test_withdrawal_visibility_and_company_scope_deactivate_without_resurrection(app):
     owner = app.test_client()
     other = app.test_client()
     company_id = create_company(owner, "visibility-owner")
     create_company(other, "visibility-other")
-    batch_id = create_batch(owner, company_id)
-    row = upload(
+    batch_id, rows = create_batch(
         owner,
-        batch_id,
-        "LOG_00000006_CH3_20261208_170400.csv",
+        company_id,
+        [{"filename": "LOG_00000006_CH3_20261208_170400.csv"}],
+        analyte="Aβ42 oligomer",
     )
+    row = rows[0]
     categorize(owner, batch_id, analyte="Aβ42 oligomer")
     reviewed = review(owner, batch_id).json
     first_copy = share(
@@ -439,8 +731,15 @@ def test_v7_shared_copy_stays_frozen_when_new_copy_uses_the_cleared_memo(app):
     owner = app.test_client()
     name = 'historical-memo-copy'
     company_id = create_company(owner, name)
-    batch_id = create_batch(owner, company_id, memo='old batch memo')
-    files = [upload(owner, batch_id, f'LOG_{serial}_CH1_20261208_170000.csv') for serial in (20, 21)]
+    batch_id, files = create_batch(
+        owner,
+        company_id,
+        [
+            {"filename": f"LOG_{serial}_CH1_20261208_170000.csv"}
+            for serial in (20, 21)
+        ],
+        memo="old batch memo",
+    )
     note = categorize(owner, batch_id)
     historical_record = {
         **note['record'], 'notes': 'old notebook memo',
@@ -453,25 +752,52 @@ def test_v7_shared_copy_stays_frozen_when_new_copy_uses_the_cleared_memo(app):
     with app.app_context(), write_session() as db:
         db.get(NotebookRevision, note['id']).record = historical_record
         copy = db.get(SharedCopy, old_id)
-        frozen = {**copy.snapshot, 'notebook': {**copy.snapshot['notebook'], 'record': historical_record}}
+        frozen = {
+            key: value
+            for key, value in copy.snapshot.items()
+            if key not in {
+                'shared_snapshot_version', 'gamma', 'soft_lambda',
+                'method_version', 'basis_id', 'measurement_time',
+                'measurement_timezone', 'measurement_time_status',
+            }
+        }
+        frozen['notebook'] = {
+            **frozen['notebook'],
+            'record': historical_record,
+        }
         copy.snapshot = frozen
 
     app.extensions['indexcal_engine'].dispose()
     with sqlite3.connect(app.config['DATA_DIR'] / 'indexcal.sqlite3') as db:
+        db.execute('DROP TABLE batch_slot_attempts')
+        db.execute('DROP TABLE batch_manifest_slots')
+        db.execute('DROP TABLE batch_manifests')
+        db.execute('DROP TABLE company_basis_states')
+        db.execute('DROP TABLE basis_revisions')
+        db.execute('DROP INDEX ux_batch_items_batch_id_id')
+        db.execute('DROP INDEX ux_batches_company_id_id')
         db.execute('UPDATE indexcal_schema_version SET version=7')
     upgraded = create_app(app.config)
     owner, visitor = upgraded.test_client(), upgraded.test_client()
     assert post_form(owner, f'/companies/{company_id}/unlock', {'password': f'passphrase-{name}'}).status_code == 302
     note_url = f'/batches/{batch_id}/notebook'
-    assert owner.get(note_url).json['memo'] == 'old notebook memo\n\nold batch memo'
+    current = owner.get(note_url)
+    assert current.json['memo'] == 'old notebook memo\n\nold batch memo'
     assert visitor.get(old_url).json == frozen
-    cleared = post_json(owner, note_url, {'memo': ''})
+    cleared = post_json(owner, note_url, {
+        'memo': '',
+        'notebook_version': current.json['notebook_version'],
+        'memo_version': current.json['memo_version'],
+    })
     assert (cleared.json['id'], cleared.json['memo']) == (note['id'], '')
     approved = review(owner, batch_id).json
     added = share(owner, batch_id, approved['review_id'], [files[1]['item_id']])
     assert added.status_code == 201
     fresh = visitor.get(f"/shared/copies/{added.json['copy_ids'][0]}").json
+    assert fresh['shared_snapshot_version'] == 2
     assert fresh['batch_memo'] == ''
     assert fresh['notebook']['record'] == {key: value for key, value in historical_record.items() if key != 'notes'}
+    assert 'shared_snapshot_version' not in frozen
+    assert 'measurement_time_status' not in frozen
     assert visitor.get(old_url).json == frozen
     assert owner.get(note_url).json['record'] == historical_record

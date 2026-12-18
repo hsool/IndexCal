@@ -13,6 +13,13 @@ from .preprocess import Well, preprocess
 METHOD_VERSION = "experimental-1"
 DEFAULT_GAMMA = 0.86
 DEFAULT_SOFT_LAMBDA = 1.0
+_DETERMINISTIC_NUMERIC_ERRORS = (
+    ArithmeticError,
+    IndexError,
+    KeyError,
+    TypeError,
+    ValueError,
+)
 
 
 def _fit_terms(fit: dict) -> tuple[float, float, float]:
@@ -131,7 +138,7 @@ def compute_experimental_candidate(result, gamma=DEFAULT_GAMMA, soft_lambda=DEFA
         candidate['index_k_adjusted'] = k_adjusted_index(
             result['fit_test'], result['fit_ref'], gamma
         )
-    except Exception as exc:
+    except _DETERMINISTIC_NUMERIC_ERRORS as exc:
         errors.append(_calculation_error('K-adjusted RSF', exc))
     try:
         soft = soft_k_fit(*wells_from_snapshot(result), soft_lambda)
@@ -141,7 +148,7 @@ def compute_experimental_candidate(result, gamma=DEFAULT_GAMMA, soft_lambda=DEFA
             soft_k_ref=soft.k_ref,
             soft_min_r2=soft.min_r2,
         )
-    except Exception as exc:
+    except _DETERMINISTIC_NUMERIC_ERRORS as exc:
         errors.append(_calculation_error('Soft-K', exc))
     candidate['error'] = '; '.join(errors) or None
     return candidate

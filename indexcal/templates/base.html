@@ -21,13 +21,9 @@
            href="{{ url_for('web.analysis', company_id=nav_company.id) }}">분석</a>
         <a class="{{ 'active' if active_tab|default('') in ('compare', 'comparison') else '' }}"
            href="{{ url_for('web.comparison', company_id=nav_company.id) }}">비교</a>
-        <a class="{{ 'active' if active_tab|default('') == 'validation' else '' }}"
-           href="{{ url_for('validation_web.page', company_id=nav_company.id) }}">Index 검증</a>
       {% endif %}
       <a class="{{ 'active' if active_tab|default('') == 'shared' else '' }}"
          href="{{ url_for('web.shared') }}">공동 자료</a>
-      <a class="{{ 'active' if active_tab|default('') == 'shared_validation' else '' }}"
-         href="{{ url_for('validation_web.page') }}">공동 검증</a>
     </nav>
     <span class="spacer"></span>
     {% if nav_company %}
@@ -36,7 +32,7 @@
         <select id="company-select" aria-label="회사 선택" data-navigate>
           {% for item in nav_companies %}
             <option value="{{ item.id }}"
-                    data-url="{{ url_for('validation_web.page', company_id=item.id) if active_tab|default('') == 'validation' else url_for('web.analysis', company_id=item.id) }}"
+                    data-url="{{ url_for('web.analysis', company_id=item.id) }}"
                     {% if item.id == nav_company.id %}selected{% endif %}>{{ item.name }}</option>
           {% endfor %}
         </select>
@@ -60,7 +56,7 @@
           <section class="operator-menu__company" aria-labelledby="operator-company-heading">
             <strong id="operator-company-heading">{{ nav_company.name }}</strong>
             <a href="{{ url_for('web.company', company_id=nav_company.id) }}">회사 워크스페이스 · 설정</a>
-            <a href="{{ url_for('validation_web.page', company_id=nav_company.id, _anchor='channel-calibrations') }}">α 관리</a>
+            <a href="{{ url_for('web.company', company_id=nav_company.id, _anchor='channel-calibrations') }}">α 관리</a>
           </section>
         {% endif %}
         <section class="operator-menu__access" aria-labelledby="operator-access-heading">

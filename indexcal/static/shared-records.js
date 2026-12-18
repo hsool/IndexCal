@@ -45,6 +45,10 @@
     return typeof value === 'number' && Number.isFinite(value) ? numberFormat.format(value) : '—';
   }
 
+  function formatConcentration(value) {
+    return typeof value === 'number' && Number.isFinite(value) ? String(value) : '—';
+  }
+
   function formatTime(value) {
     if (!value) return '—';
     const date = new Date(value);
@@ -499,11 +503,12 @@
   }
 
   if (archive) {
-    const filter = document.querySelector('#shared-analyte-filter');
+    const analyteFilter = document.querySelector('#shared-analyte-filter');
+    const concentrationFilter = document.querySelector('#shared-concentration-filter');
+    const laboratoryFilter = document.querySelector('#shared-laboratory-filter');
     const count = archive.querySelector('[data-shared-count]');
     const status = archive.querySelector('[data-shared-status]');
     const rowsBody = archive.querySelector('[data-shared-rows]');
-    const selectAll = archive.querySelector('[data-shared-select-all]');
     const empty = archive.querySelector('[data-shared-empty]');
     const detail = archive.querySelector('[data-shared-detail]');
     const detailTitle = archive.querySelector('[data-detail-title]');
@@ -513,52 +518,59 @@
     const detailMetrics = archive.querySelector('[data-detail-metrics]');
     const detailNotebook = archive.querySelector('[data-detail-notebook]');
     const detailResult = archive.querySelector('[data-detail-result]');
-    const detailNotebookJSON = archive.querySelector('[data-detail-notebook-json]');
     const detailProvenance = archive.querySelector('[data-detail-provenance]');
+    const initialAnalyte = new URL(window.location.href).searchParams.get('analyte') || '';
     let listSequence = 0;
     let detailSequence = 0;
     let selectedId = null;
-    let selectedCopyIds = [];
-    let visibleCopyIds = [];
     let listLoading = false;
-    let comparisonBusy = false;
-    const initialAnalyte = new URL(window.location.href).searchParams.get('analyte') || '';
+    let listPhase = 'loading';
+    let visibleRows = [];
+
+    function measurementPresentation(snapshot) {
+      const measurementTime = typeof snapshot?.measurement_time === 'string'
+        ? snapshot.measurement_time.trim() : '';
+      if (snapshot?.measurement_time_status === 'known' && measurementTime) {
+        const timezone = typeof snapshot.measurement_timezone === 'string' && snapshot.measurement_timezone
+          ? `시간대 ${snapshot.measurement_timezone}` : '시간대 기록됨';
+        return {value: measurementTime.replace('T', ' '), state: timezone, status: 'known'};
+      }
+      if (snapshot?.measurement_time_status === 'timezone_unknown' && measurementTime) {
+        return {value: measurementTime.replace('T', ' '), state: '시간대 미상', status: 'timezone_unknown'};
+      }
+      return {value: '측정 시각 미상', state: '', status: 'time_unknown'};
+    }
+
+    function frozenBasis(snapshot) {
+      const method = typeof snapshot?.method_version === 'string' ? snapshot.method_version.trim() : '';
+      const frozenParameters = snapshot?.shared_snapshot_version === 2 &&
+        typeof snapshot.alpha === 'number' && Number.isFinite(snapshot.alpha) &&
+        typeof snapshot.gamma === 'number' && Number.isFinite(snapshot.gamma) &&
+        typeof snapshot.soft_lambda === 'number' && Number.isFinite(snapshot.soft_lambda) && Boolean(method);
+      const known = frozenParameters && positiveId(snapshot.basis_id) !== null;
+      if (frozenParameters && !known) {
+        return {
+          known: false,
+          label: `기준 ID 미상 · α ${formatNumber(snapshot.alpha)} · γ ${formatNumber(snapshot.gamma)} · λ ${formatNumber(snapshot.soft_lambda)} · ${method}`,
+        };
+      }
+      if (!known) return {known: false, label: '계산 기준 미상'};
+      return {
+        known: true,
+        label: `기준 #${snapshot.basis_id} · α ${formatNumber(snapshot.alpha)} · γ ${formatNumber(snapshot.gamma)} · λ ${formatNumber(snapshot.soft_lambda)} · ${method}`,
+      };
+    }
 
     function publishArchiveState(phase = 'ready') {
+      listPhase = phase;
       document.dispatchEvent(new CustomEvent('indexcal:shared-records', {
         detail: {
           phase,
-          analyte: filter.value,
-          visibleCopyIds: [...visibleCopyIds],
-          selectedCopyIds: [...selectedCopyIds],
+          analyte: analyteFilter.value,
+          rows: [...visibleRows],
+          filters: currentFilters(),
         },
       }));
-    }
-
-    function syncSelectionControls() {
-      const selected = new Set(selectedCopyIds);
-      for (const input of rowsBody.querySelectorAll('[data-shared-select]')) {
-        input.checked = selected.has(positiveId(input.value));
-        input.disabled = comparisonBusy || listLoading;
-      }
-      selectAll.checked = visibleCopyIds.length > 0 && selectedCopyIds.length === visibleCopyIds.length;
-      selectAll.indeterminate = selectedCopyIds.length > 0 && selectedCopyIds.length < visibleCopyIds.length;
-      selectAll.disabled = visibleCopyIds.length === 0 || comparisonBusy || listLoading;
-    }
-
-    function clearSelection(phase = 'loading') {
-      selectedCopyIds = [];
-      visibleCopyIds = [];
-      syncSelectionControls();
-      publishArchiveState(phase);
-    }
-
-    function updateSelection(copyId, checked) {
-      if (!visibleCopyIds.includes(copyId)) return;
-      selectedCopyIds = selectedCopyIds.filter(id => id !== copyId);
-      if (checked) selectedCopyIds.push(copyId);
-      syncSelectionControls();
-      publishArchiveState('selection');
     }
 
     function addDefinition(container, label, value) {
@@ -569,10 +581,9 @@
 
     function addMetric(label, value, information = '') {
       const row = document.createElement('tr');
-      row.append(element('th', label));
-      row.querySelector('th').scope = 'row';
-      row.append(element('td', formatNumber(value), 'num'));
-      row.append(element('td', information || '—', 'muted'));
+      const heading = element('th', label);
+      heading.scope = 'row';
+      row.append(heading, element('td', formatNumber(value), 'num'), element('td', information || '—', 'muted'));
       detailMetrics.append(row);
     }
 
@@ -595,25 +606,38 @@
       const experimental = snapshot?.experimental && typeof snapshot.experimental === 'object' ? snapshot.experimental : {};
       const notebook = snapshot?.notebook && typeof snapshot.notebook === 'object' ? snapshot.notebook : {};
       const record = notebook.record && typeof notebook.record === 'object' ? notebook.record : {};
+      const measurement = measurementPresentation(snapshot);
+      const basis = frozenBasis(snapshot);
+      const hasFrozenParameters = snapshot.shared_snapshot_version === 2 &&
+        typeof snapshot.alpha === 'number' && Number.isFinite(snapshot.alpha) &&
+        typeof snapshot.gamma === 'number' && Number.isFinite(snapshot.gamma) &&
+        typeof snapshot.soft_lambda === 'number' && Number.isFinite(snapshot.soft_lambda) &&
+        typeof snapshot.method_version === 'string' && Boolean(snapshot.method_version.trim());
 
-      detailTitle.textContent = `등록 당시 원본 사본 #${copyId} · ${displayValue(snapshot.filename)}`;
+      detailTitle.textContent = `등록 사본 #${copyId} · ${displayValue(snapshot.filename)}`;
       detailAnalyte.textContent = displayValue(row.analyte || notebook.analyte);
       detailDownload.href = replaceId(archive.dataset.downloadUrlTemplate, copyId);
       detailSummary.replaceChildren();
-      addDefinition(detailSummary, '연구실', snapshot.company_name);
+      addDefinition(detailSummary, '분석 대상', row.analyte || notebook.analyte);
+      addDefinition(detailSummary, '측정 시각', `${measurement.value}${measurement.state ? ` · ${measurement.state}` : ''}`);
+      addDefinition(detailSummary, '연구실', snapshot.company_name || `회사 #${row.company_id}`);
       addDefinition(detailSummary, '출처', `batch #${displayValue(snapshot.batch_id)} · source #${displayValue(snapshot.source_id)} · run #${displayValue(snapshot.run_id)}`);
       addDefinition(detailSummary, '파일', snapshot.filename);
       addDefinition(detailSummary, 'SHA-256', row.sha256);
       addDefinition(detailSummary, '기기 · 채널', `${displayValue(snapshot.serial)} · ${displayValue(snapshot.channel)}`);
-      addDefinition(detailSummary, '농도', `${displayValue(snapshot.concentration)} ${displayValue(snapshot.unit)}`);
+      addDefinition(detailSummary, '농도', `${formatConcentration(snapshot.concentration)} ${displayValue(snapshot.unit)}`);
       addDefinition(detailSummary, '등록 시각 (KST)', formatTime(snapshot.registered_at || row.created_at));
       addDefinition(detailSummary, '분석 판본', snapshot.version);
+      addDefinition(detailSummary, '등록 계산 기준', basis.label);
 
       detailMetrics.replaceChildren();
       addMetric('NormRSF', result.index_original, `등록 당시 분석 ${displayValue(snapshot.version)}`);
-      addMetric('K-adj RSF', experimental.index_k_adjusted, `등록 당시 γ ${displayValue(experimental.gamma)} · ${displayValue(experimental.method_version)}`);
-      addMetric('Soft-K RSF', experimental.index_soft_k, `등록 당시 λ ${displayValue(experimental.soft_lambda)} · ${displayValue(experimental.method_version)}`);
-      addMetric('ΔT50', result.index_t50, `등록 당시 α ${displayValue(snapshot.alpha)} · ${displayValue(snapshot.alpha_mode)}`);
+      addMetric('K-adj RSF', experimental.index_k_adjusted, hasFrozenParameters
+        ? `등록 당시 γ ${formatNumber(snapshot.gamma)} · ${displayValue(snapshot.method_version)}` : '등록 계산 기준 미상');
+      addMetric('Soft-K RSF', experimental.index_soft_k, hasFrozenParameters
+        ? `등록 당시 λ ${formatNumber(snapshot.soft_lambda)} · ${displayValue(snapshot.method_version)}` : '등록 계산 기준 미상');
+      addMetric('ΔT50', result.index_t50, hasFrozenParameters
+        ? `등록 당시 α ${formatNumber(snapshot.alpha)} · ${displayValue(snapshot.alpha_mode)}` : '등록 계산 기준 미상');
       addMetric('ΔAUC', result.index_auc, '등록 당시 참고 지표');
 
       detailNotebook.replaceChildren();
@@ -625,18 +649,23 @@
         ? '—' : `${record.detector_concentration} ${displayValue(record.detector_unit)}`;
       addDefinition(detailNotebook, '검출용 항체 농도', detectorConcentration);
       addDefinition(detailNotebook, '프로그램 명칭 · 버전', record.program);
-      addDefinition(detailNotebook, '자유 메모', snapshot.batch_memo);
-      if (record.notes) addDefinition(detailNotebook, '등록 당시 추가 메모', record.notes);
+      addDefinition(detailNotebook, '공개 메모', snapshot.batch_memo);
 
       detailResult.textContent = JSON.stringify(result, null, 2);
-      detailNotebookJSON.textContent = JSON.stringify(notebook, null, 2);
       detailProvenance.textContent = JSON.stringify({
+        shared_snapshot_version: snapshot.shared_snapshot_version,
         alpha: snapshot.alpha,
         alpha_mode: snapshot.alpha_mode,
+        gamma: snapshot.gamma,
+        soft_lambda: snapshot.soft_lambda,
+        method_version: snapshot.method_version,
+        basis_id: snapshot.basis_id,
         revision_id: snapshot.revision_id,
         version: snapshot.version,
+        measurement_time: snapshot.measurement_time,
+        measurement_timezone: snapshot.measurement_timezone,
+        measurement_time_status: snapshot.measurement_time_status,
         repairs: snapshot.repairs,
-        experimental: snapshot.experimental,
         registered_at: snapshot.registered_at,
       }, null, 2);
       detail.hidden = false;
@@ -662,59 +691,58 @@
       }
     }
 
-    function metricCell(value) {
-      return element('td', formatNumber(value), 'num');
+    function appendMetricSummary(container, label, value) {
+      container.append(element('small', `${label} ${formatNumber(value)}`));
     }
 
     function renderRows(rows) {
       rowsBody.replaceChildren();
+      visibleRows = rows;
       empty.hidden = rows.length !== 0;
-      visibleCopyIds = rows.map(row => positiveId(row.id)).filter(Boolean);
-      selectedCopyIds = selectedCopyIds.filter(id => visibleCopyIds.includes(id));
       for (const row of rows) {
         const snapshot = row.snapshot && typeof row.snapshot === 'object' ? row.snapshot : {};
         const result = snapshot.result && typeof snapshot.result === 'object' ? snapshot.result : {};
         const experimental = snapshot.experimental && typeof snapshot.experimental === 'object' ? snapshot.experimental : {};
         const record = snapshot.notebook?.record && typeof snapshot.notebook.record === 'object'
           ? snapshot.notebook.record : {};
+        const measurement = measurementPresentation(snapshot);
+        const basis = frozenBasis(snapshot);
         const tableRow = document.createElement('tr');
         tableRow.dataset.copyId = row.id;
-        const selection = element('td', '', 'shared-select-cell');
-        const checkbox = document.createElement('input');
-        checkbox.type = 'checkbox';
-        checkbox.value = row.id;
-        checkbox.dataset.sharedSelect = '';
-        checkbox.setAttribute('aria-label', `공동 사본 #${row.id} 비교 선택`);
-        checkbox.addEventListener('change', () => updateSelection(positiveId(row.id), checkbox.checked));
-        selection.append(checkbox, element('small', `#${row.id}`));
-        tableRow.append(selection);
         tableRow.append(element('td', displayValue(row.analyte)));
 
-        const source = element('td');
-        source.append(element('span', displayValue(snapshot.company_name || `회사 #${row.company_id}`)));
-        const provenance = element('small', `batch #${displayValue(row.batch_id)} · source #${displayValue(row.source_id)} · run #${displayValue(row.run_id)}`);
-        provenance.title = provenance.textContent;
-        source.append(provenance);
-        tableRow.append(source);
+        const measuredAt = element('td');
+        measuredAt.dataset.measurementStatus = measurement.status;
+        measuredAt.append(element('span', measurement.value));
+        if (measurement.state) measuredAt.append(element('small', measurement.state, 'muted'));
+        tableRow.append(measuredAt);
 
-        const filename = element('td', '', 'shared-filename');
-        filename.append(element('span', displayValue(snapshot.filename)));
-        filename.append(element('small', `SHA-256 ${displayValue(row.sha256).slice(0, 12)}…`));
-        tableRow.append(filename);
+        const laboratory = element('td');
+        laboratory.append(element('span', displayValue(snapshot.company_name || `회사 #${row.company_id}`)));
+        laboratory.append(element('small', `회사 #${displayValue(row.company_id)} · 사본 #${displayValue(row.id)}`, 'muted'));
+        tableRow.append(laboratory);
 
-        const sample = element('td');
-        sample.append(element('span', `${displayValue(snapshot.serial)} · ${displayValue(snapshot.channel)}`));
-        sample.append(element('small', `${displayValue(snapshot.concentration)} ${displayValue(snapshot.unit)}`));
+        const notebookSummary = element('td', '', 'shared-notebook-cell');
         const {label} = sampleSummary(record);
-        const sampleText = element('small', label);
-        sampleText.title = label;
-        sample.append(sampleText);
-        tableRow.append(sample);
-        tableRow.append(metricCell(result.index_original));
-        tableRow.append(metricCell(experimental.index_k_adjusted));
-        tableRow.append(metricCell(experimental.index_soft_k));
-        tableRow.append(metricCell(result.index_t50));
-        tableRow.append(element('td', formatTime(snapshot.registered_at || row.created_at)));
+        notebookSummary.append(element('span', label));
+        if (snapshot.batch_memo) notebookSummary.append(element('small', snapshot.batch_memo, 'muted'));
+        tableRow.append(notebookSummary);
+
+        const concentration = element('td', formatConcentration(snapshot.concentration), 'num');
+        concentration.append(element('small', displayValue(snapshot.unit), 'muted'));
+        tableRow.append(concentration);
+
+        const metrics = element('td', '', 'shared-metrics-cell');
+        appendMetricSummary(metrics, 'NormRSF', result.index_original);
+        appendMetricSummary(metrics, 'K-adj', experimental.index_k_adjusted);
+        appendMetricSummary(metrics, 'Soft-K', experimental.index_soft_k);
+        appendMetricSummary(metrics, 'ΔT50', result.index_t50);
+        tableRow.append(metrics);
+
+        const basisCell = element('td', basis.label, basis.known ? '' : 'shared-basis-unknown');
+        basisCell.dataset.basisStatus = basis.known ? 'known' : 'unknown';
+        tableRow.append(basisCell);
+
         const action = element('td');
         const button = element('button', '상세 · 원본', 'secondary mini');
         button.type = 'button';
@@ -724,90 +752,182 @@
         rowsBody.append(tableRow);
       }
       updateSelectedRow();
-      syncSelectionControls();
       publishArchiveState();
     }
 
-    function populateAnalytes(analytes, selected) {
-      filter.replaceChildren(new Option('분석 대상 선택', ''));
-      for (const analyte of analytes) filter.append(new Option(analyte, analyte));
-      const preferred = selected || initialAnalyte;
-      if (preferred && [...filter.options].some(option => option.value === preferred)) {
-        filter.value = preferred;
-      } else if (analytes.length) {
-        filter.value = analytes[0];
-      }
-      return filter.value;
+    function concentrationToken(value, unit) {
+      return JSON.stringify([value, unit === null || unit === undefined ? null : String(unit)]);
     }
 
-    async function loadRecords() {
+    function selectedConcentration() {
+      if (!concentrationFilter.value) return null;
+      try {
+        const parsed = JSON.parse(concentrationFilter.value);
+        if (!Array.isArray(parsed) || parsed.length !== 2 || typeof parsed[0] !== 'number' || !Number.isFinite(parsed[0])) return null;
+        return {value: parsed[0], unit: typeof parsed[1] === 'string' && parsed[1] ? parsed[1] : null};
+      } catch {
+        return null;
+      }
+    }
+
+    function currentFilters() {
+      const concentration = selectedConcentration();
+      return {
+        analyte: analyteFilter.value,
+        concentration: concentration?.value ?? null,
+        unit: concentration?.unit ?? null,
+        company_id: positiveId(laboratoryFilter.value),
+      };
+    }
+
+    function populateAnalytes(analytes, preferred) {
+      analyteFilter.replaceChildren(new Option('분석 대상 선택', ''));
+      for (const analyte of analytes) {
+        if (typeof analyte === 'string' && analyte) analyteFilter.append(new Option(analyte, analyte));
+      }
+      const selected = preferred || initialAnalyte;
+      if (selected && [...analyteFilter.options].some(option => option.value === selected)) {
+        analyteFilter.value = selected;
+      } else if (analyteFilter.options.length > 1) {
+        analyteFilter.selectedIndex = 1;
+      }
+      return analyteFilter.value;
+    }
+
+    function populateConcentrations(options, preferred) {
+      concentrationFilter.replaceChildren(new Option('전체 농도', ''));
+      for (const option of options) {
+        if (!option || typeof option.value !== 'number' || !Number.isFinite(option.value)) continue;
+        const unit = typeof option.unit === 'string' && option.unit ? option.unit : null;
+        const label = `${formatConcentration(option.value)} ${unit || '단위 미상'}`;
+        concentrationFilter.append(new Option(label, concentrationToken(option.value, unit)));
+      }
+      const preferredAvailable = !preferred ||
+        [...concentrationFilter.options].some(option => option.value === preferred);
+      if (preferred && preferredAvailable) {
+        concentrationFilter.value = preferred;
+      }
+      concentrationFilter.disabled = listLoading || concentrationFilter.options.length <= 1;
+      return preferredAvailable;
+    }
+
+    function populateLaboratories(laboratories, preferred) {
+      laboratoryFilter.replaceChildren(new Option('전체 연구실', ''));
+      for (const laboratory of laboratories) {
+        const companyId = positiveId(laboratory?.company_id);
+        if (!companyId) continue;
+        const name = typeof laboratory.name === 'string' && laboratory.name
+          ? laboratory.name : `회사 #${companyId}`;
+        laboratoryFilter.append(new Option(name, String(companyId)));
+      }
+      const preferredAvailable = !preferred ||
+        [...laboratoryFilter.options].some(option => option.value === preferred);
+      if (preferred && preferredAvailable) {
+        laboratoryFilter.value = preferred;
+      }
+      laboratoryFilter.disabled = listLoading || laboratoryFilter.options.length <= 1;
+      return preferredAvailable;
+    }
+
+    function updateAddress(filters) {
+      const url = new URL(window.location.href);
+      for (const key of ['analyte', 'concentration', 'unit', 'company_id']) url.searchParams.delete(key);
+      if (filters.analyte) url.searchParams.set('analyte', filters.analyte);
+      if (filters.concentration !== null) url.searchParams.set('concentration', String(filters.concentration));
+      if (filters.unit) url.searchParams.set('unit', filters.unit);
+      if (filters.company_id) url.searchParams.set('company_id', String(filters.company_id));
+      history.replaceState(null, '', url);
+    }
+
+    async function loadRecords({resetConcentration = false, resetLaboratory = false} = {}) {
       const sequence = ++listSequence;
-      const selected = filter.value;
+      const requestedAnalyte = analyteFilter.value;
+      const requestedConcentration = resetConcentration ? '' : concentrationFilter.value;
+      const requestedLaboratory = resetConcentration || resetLaboratory ? '' : laboratoryFilter.value;
+      const concentration = requestedConcentration ? selectedConcentration() : null;
       const url = new URL(archive.dataset.recordsUrl, window.location.href);
-      if (selected) url.searchParams.set('analyte', selected);
+      if (requestedAnalyte) url.searchParams.set('analyte', requestedAnalyte);
+      if (concentration) {
+        url.searchParams.set('concentration', String(concentration.value));
+        if (concentration.unit) url.searchParams.set('unit', concentration.unit);
+      }
+      const companyId = positiveId(requestedLaboratory);
+      if (companyId) url.searchParams.set('company_id', String(companyId));
+
       closeDetail();
       rowsBody.replaceChildren();
+      visibleRows = [];
       empty.hidden = true;
-      clearSelection('loading');
       count.textContent = '불러오는 중';
       setStatus(status, '공동 자료를 불러오는 중입니다.');
       listLoading = true;
-      filter.disabled = true;
-      selectAll.disabled = true;
+      analyteFilter.disabled = true;
+      concentrationFilter.disabled = true;
+      laboratoryFilter.disabled = true;
+      publishArchiveState('loading');
       try {
         const data = await requestJSON(url.toString());
         if (sequence !== listSequence) return;
         const analytes = Array.isArray(data.analytes) ? data.analytes : [];
-        const rows = Array.isArray(data.rows) ? data.rows : [];
-        const resolved = populateAnalytes(analytes, selected);
-        if (resolved && resolved !== selected) {
-          loadRecords();
+        const resolvedAnalyte = populateAnalytes(analytes, requestedAnalyte);
+        if (resolvedAnalyte && resolvedAnalyte !== requestedAnalyte) {
+          loadRecords({resetConcentration: true, resetLaboratory: true});
           return;
         }
+        const concentrationAvailable = populateConcentrations(
+          Array.isArray(data.concentrations) ? data.concentrations : [],
+          requestedConcentration,
+        );
+        if (!concentrationAvailable) {
+          laboratoryFilter.value = '';
+          updateAddress(currentFilters());
+          loadRecords({resetConcentration: true, resetLaboratory: true});
+          return;
+        }
+        const laboratoryAvailable = populateLaboratories(
+          Array.isArray(data.laboratories) ? data.laboratories : [],
+          requestedLaboratory,
+        );
+        if (!laboratoryAvailable) {
+          updateAddress(currentFilters());
+          loadRecords({resetLaboratory: true});
+          return;
+        }
+        const rows = Array.isArray(data.rows) ? data.rows : [];
         renderRows(rows);
         count.textContent = `${rows.length}개 사본`;
-        setStatus(status, rows.length ? '' : '선택한 분석 대상에 등록된 자료가 없습니다.');
+        setStatus(status, rows.length ? '' : '선택한 필터에 등록된 자료가 없습니다.');
+        updateAddress(currentFilters());
       } catch (error) {
         if (sequence !== listSequence) return;
         rowsBody.replaceChildren();
-        selectedCopyIds = [];
-        visibleCopyIds = [];
-        syncSelectionControls();
-        publishArchiveState('error');
+        visibleRows = [];
         empty.hidden = true;
         count.textContent = '불러오기 실패';
         setStatus(status, error.message, true);
+        publishArchiveState('error');
       } finally {
         if (sequence === listSequence) {
           listLoading = false;
-          filter.disabled = comparisonBusy;
-          syncSelectionControls();
+          analyteFilter.disabled = false;
+          concentrationFilter.disabled = concentrationFilter.options.length <= 1;
+          laboratoryFilter.disabled = laboratoryFilter.options.length <= 1;
         }
       }
     }
 
-    filter.addEventListener('change', loadRecords);
-    selectAll.addEventListener('change', () => {
-      selectedCopyIds = selectAll.checked ? [...visibleCopyIds] : [];
-      syncSelectionControls();
-      publishArchiveState('selection');
-    });
+    analyteFilter.addEventListener('change', () => loadRecords({resetConcentration: true, resetLaboratory: true}));
+    concentrationFilter.addEventListener('change', () => loadRecords({resetLaboratory: true}));
+    laboratoryFilter.addEventListener('change', () => loadRecords());
     archive.querySelector('[data-detail-close]').addEventListener('click', closeDetail);
     window.IndexCalSharedRecords = Object.freeze({
-      getAnalyte: () => filter.value,
-      getVisibleCopyIds: () => [...visibleCopyIds],
-      getSelectedCopyIds: () => [...selectedCopyIds],
-      clearSelection: () => {
-        selectedCopyIds = [];
-        syncSelectionControls();
-        publishArchiveState('selection');
-      },
-      setSelectionDisabled: disabled => {
-        comparisonBusy = disabled === true;
-        filter.disabled = listLoading || comparisonBusy;
-        syncSelectionControls();
-      },
+      getState: () => ({
+        phase: listPhase,
+        analyte: analyteFilter.value,
+        rows: [...visibleRows],
+        filters: currentFilters(),
+      }),
     });
-    loadRecords();
+    loadRecords({resetConcentration: true, resetLaboratory: true});
   }
 })();

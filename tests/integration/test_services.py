@@ -6,8 +6,9 @@ import pytest
 from sqlalchemy import func, select
 from werkzeug.exceptions import Forbidden
 
-from indexcal import create_app
+from indexcal import basis_worker, create_app
 from indexcal.auth import create_company, require_write, rotate_password, unlock
+from indexcal.basis import get_confirmed_basis
 from indexcal.db import db_session, init_db, write_session
 from indexcal.models import (
     AnalysisRun,
@@ -67,6 +68,18 @@ def _fake_result(log, alpha: float, calibrated: bool):
     }
 
 
+def _confirm_candidate_basis(app, company_id: int) -> None:
+    for _ in range(100):
+        cycle = basis_worker.run_basis_worker_cycle(
+            app.extensions["indexcal_engine"],
+            owner=f"services-test-{company_id}",
+            company_id=company_id,
+        )
+        if cycle.cutovers == 1:
+            return
+    raise AssertionError("candidate basis did not become confirmed")
+
+
 def test_upload_freezes_latest_revision_and_isolates_item_failures(
     app, monkeypatch
 ):
@@ -75,6 +88,7 @@ def test_upload_freezes_latest_revision_and_isolates_item_failures(
         first_revision = services.publish_manual(
             company_id, profile_id, "23003560002", "CH1", 1.1
         )
+        _confirm_candidate_basis(app, company_id)
         published_during_fit: list[int] = []
 
         def analyze_with_concurrent_revision(log, alpha, calibrated):
@@ -154,6 +168,19 @@ def test_upload_freezes_latest_revision_and_isolates_item_failures(
             assert {source.batch_id for source in sources} == {batch_id}
             assert all(source.company_id == company_id for source in sources)
         assert len(published_during_fit) == 1
+        with db_session() as db:
+            before_cutover = get_confirmed_basis(db, company_id).calibration_for(
+                "23003560002", "CH1"
+            )
+            assert before_cutover is not None
+            assert before_cutover.revision_id == first_revision
+        _confirm_candidate_basis(app, company_id)
+        with db_session() as db:
+            after_cutover = get_confirmed_basis(db, company_id).calibration_for(
+                "23003560002", "CH1"
+            )
+            assert after_cutover is not None
+            assert after_cutover.revision_id == published_during_fit[0]
 
 
 def test_upload_limits_and_cross_company_references_write_nothing(app, monkeypatch):
@@ -612,6 +639,10 @@ def test_reanalysis_uses_same_source_and_preserves_old_snapshots(app, monkeypatc
         latest_revision = services.publish_manual(
             company_id, profile_id, "23003560002", "CH1", 1.5
         )
+        before_cutover_id = services.reanalyze(
+            original_id, profile_id, alpha_mode="latest"
+        )
+        _confirm_candidate_basis(app, company_id)
         latest_id = services.reanalyze(original_id, profile_id, alpha_mode="latest")
         wrong_channel = services.publish_manual(
             company_id, profile_id, "23003560002", "CH2", 1.8
@@ -630,6 +661,7 @@ def test_reanalysis_uses_same_source_and_preserves_old_snapshots(app, monkeypatc
             assert db.scalar(select(func.count(AnalysisRun.id))) == count_before
             original = db.get(AnalysisRun, original_id)
             previous = db.get(AnalysisRun, previous_id)
+            before_cutover = db.get(AnalysisRun, before_cutover_id)
             latest = db.get(AnalysisRun, latest_id)
             source = db.get(SourceLog, source_id)
 
@@ -647,6 +679,13 @@ def test_reanalysis_uses_same_source_and_preserves_old_snapshots(app, monkeypatc
             assert previous.alpha == original.alpha
             assert previous.concentration == 0
             assert previous.result["calibrated"] is True
+
+            assert before_cutover.parent_id == original.id
+            assert before_cutover.source_id == original.source_id
+            assert before_cutover.alpha_mode == "latest"
+            assert before_cutover.alpha == 1
+            assert before_cutover.revision_id is None
+            assert before_cutover.result["calibrated"] is False
 
             assert latest.parent_id == original.id
             assert latest.source_id == original.source_id

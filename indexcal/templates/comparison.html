@@ -6,6 +6,77 @@
   <span class="muted">저장된 분석 이력을 조건별로 조회하고 선택해 비교합니다.</span>
 </div>
 
+<section class="panel" id="basis-status">
+  <div class="panel-head">
+    <h2>계산 기준 상태</h2>
+    {% if basis.initializing %}
+      <span class="chip">초기 비교 미준비</span>
+    {% elif basis.candidate %}
+      <span class="chip">후보 재계산 중</span>
+    {% else %}
+      <span class="chip">확정 기준 사용 중</span>
+    {% endif %}
+    <span class="spacer"></span>
+    {% if writable %}
+      <a class="button secondary" href="{{ url_for('web.company', company_id=company.id, _anchor='basis-rollout') }}">연구실 설정</a>
+    {% endif %}
+  </div>
+  {% if basis.initializing %}
+    <p>
+      <strong>초기 판본 #{{ basis.confirmed.id }} · r{{ basis.confirmed.revision }}</strong>
+      <span class="muted">γ {{ basis.confirmed.gamma }} · λ {{ basis.confirmed.soft_lambda }} · 비교 미준비</span>
+    </p>
+    <p class="notice">초기 백필 완료 전에는 종전 저장 수치를 현재 확정값으로 표시하지 않으며 현재 비교값과 내보내기를 제공하지 않습니다.</p>
+  {% else %}
+    <p>
+      <strong>활성 확정 판본 #{{ basis.confirmed.id }} · r{{ basis.confirmed.revision }}</strong>
+      <span class="muted">γ {{ basis.confirmed.gamma }} · λ {{ basis.confirmed.soft_lambda }}</span>
+    </p>
+  {% endif %}
+  {% if basis.candidate %}
+    <p>
+      <strong>진행 후보 판본 #{{ basis.candidate.id }} · r{{ basis.candidate.revision }}</strong>
+      <span class="muted">γ {{ basis.candidate.gamma }} · λ {{ basis.candidate.soft_lambda }}</span>
+    </p>
+    <p class="muted">원자 전환 전까지 활성 확정 판본을 유지하며 후보 수치를 섞지 않습니다.</p>
+  {% else %}
+    <p class="muted">진행 후보 없음</p>
+  {% endif %}
+  {% if basis.lock_reason %}<p class="notice">{{ basis.lock_reason }}</p>{% endif %}
+  {% if basis.progress %}
+    <p>
+      <strong>진행 상태</strong>
+      {{ '초기 백필' if basis.progress.kind == 'initial' else '후보 재계산' }}
+      · {{ '이력 열거 중' if basis.progress.status == 'enumerating' else '재계산 및 전환 대기' }}
+    </p>
+    {% if basis.progress.counts %}
+      <p>
+        {% for item in basis.progress.counts %}<span class="chip">{{ item.label }} {{ item.count }}</span>{% endfor %}
+      </p>
+    {% endif %}
+    {% if basis.progress.failure_counts %}
+      <p>
+        <strong>표준 실패 범주</strong>
+        {% for item in basis.progress.failure_counts %}
+          <span class="chip">{{ item.label }} <code>{{ item.code }}</code> · {{ item.count }}건</span>
+        {% endfor %}
+      </p>
+    {% else %}
+      <p class="muted">표준 실패 범주에 해당하는 항목 없음</p>
+    {% endif %}
+    <p class="notice">재계산 중에도 분석 화면에서 새 업로드를 접수할 수 있습니다.</p>
+  {% endif %}
+  {% if basis.confirmed_failure_counts and not basis.initializing %}
+    <p>
+      <strong>활성 확정 판본 처리 불가</strong>
+      {% for item in basis.confirmed_failure_counts %}
+        <span class="chip">{{ item.label }} <code>{{ item.code }}</code> · {{ item.count }}건</span>
+      {% endfor %}
+    </p>
+    <p class="muted">현재 조회 권한 범위의 종결 사유 집계이며 개별 오류 상세는 공개하지 않습니다.</p>
+  {% endif %}
+</section>
+
 <section class="panel filter-panel">
   <form class="filter" method="get" action="{{ url_for('web.comparison', company_id=company.id) }}">
     <label>
@@ -49,22 +120,114 @@
         {% endfor %}
       </select>
     </label>
-    <label>
-      재분석
-      <select name="version">
-        <option value="latest" {% if filter_values.version|default('latest') == 'latest' %}selected{% endif %}>
-          원본별 최신 결과
-        </option>
-        <option value="all" {% if filter_values.version|default('latest') == 'all' %}selected{% endif %}>
-          모든 버전
-        </option>
-      </select>
-    </label>
     <span class="spacer"></span>
     <button type="submit">필터 적용</button>
     <a class="button secondary" href="{{ url_for('web.comparison', company_id=company.id) }}">초기화</a>
   </form>
 </section>
 
-{% include 'dashboard.html' %}
+{% if basis.initializing %}
+  <section class="panel">
+    <h2>현재 비교값 준비 중</h2>
+    <p class="notice">초기 백필과 원자 전환이 끝난 뒤 동일 확정 판본의 비교 결과를 표시합니다.</p>
+  </section>
+{% else %}
+  <section id="comparison-workspace"
+           class="comparison-workspace"
+           data-company-id="{{ company.id }}"
+           data-export-url="{{ comparison_export_url }}"
+           data-selection-limit="{{ comparison_workspace.selection_limit }}"
+           data-notebook-url="{{ url_for('web.batch_notebook', batch_id=0, view='summary') }}"
+           data-reflection-url="{{ url_for('web.batch_reflection', batch_id=0) }}">
+    <input type="hidden" id="comparison-csrf" value="{{ csrf_token() }}">
+    <script type="application/json" id="dashboard-data">{{ comparison_workspace.rows|tojson }}</script>
+
+    <section class="panel comparison-selection-panel">
+      <div class="panel-head">
+        <div>
+          <h2>확정 자료 선택</h2>
+          <p class="muted comparison-basis-label">
+            확정 판본 #{{ comparison_workspace.basis.id }} · r{{ comparison_workspace.basis.revision }}
+            · {{ comparison_workspace.basis.method_version|default('계산법 판본 미상', true) }}
+          </p>
+        </div>
+        <span id="comparison-selected-count" class="chip">0개 선택</span>
+        <span class="spacer"></span>
+        <label class="select-all">
+          <input type="checkbox" id="comparison-select-all">
+          전체 자료
+        </label>
+        <button type="button" id="comparison-export-csv" class="secondary">선택 CSV</button>
+        <button type="button" id="comparison-export-xlsx" class="secondary">선택 Excel</button>
+      </div>
+      <p id="comparison-export-status"
+         class="muted comparison-export-status"
+         role="status"
+         aria-live="polite"></p>
+      <p id="comparison-selection-status"
+         class="muted comparison-selection-status"
+         role="status"
+         aria-live="polite"></p>
+      <button type="button"
+              id="comparison-refresh"
+              class="secondary"
+              hidden>전체 자료 갱신</button>
+      <div id="comparison-groups" class="comparison-groups"></div>
+      <noscript><p class="notice error">확정 자료 선택과 통계를 보려면 JavaScript가 필요합니다.</p></noscript>
+    </section>
+
+    <section id="comparison-current-detail"
+             class="panel comparison-current-detail"
+             aria-labelledby="comparison-current-detail-title"
+             tabindex="-1"
+             hidden>
+      <div class="panel-head">
+        <div>
+          <h2 id="comparison-current-detail-title">현재 확정 상세</h2>
+          <p class="muted">현재 확정 판본과 선택 토큰이 일치할 때만 표시합니다. 당시 저장값과 구분됩니다.</p>
+        </div>
+        <span class="spacer"></span>
+        <button type="button"
+                id="comparison-current-detail-close"
+                class="mini secondary"
+                aria-label="현재 확정 상세 닫기">닫기</button>
+      </div>
+      <div id="comparison-current-detail-content"
+           class="comparison-current-detail-content"
+           aria-live="polite"></div>
+    </section>
+
+    <div class="comparison-analysis-grid">
+      <section class="panel comparison-linearity-panel">
+        <div class="panel-head">
+          <h2>농도별 선형성</h2>
+          <span class="spacer"></span>
+          <div id="comparison-metric-picker" class="metric-picker" aria-label="선형성 지표">
+            <button type="button" data-metric="index_original">NormRSF</button>
+            <button type="button" data-metric="index_k_adjusted">K-adj RSF</button>
+            <button type="button" data-metric="index_soft_k">Soft-K RSF</button>
+            <button type="button" data-metric="index_t50" class="active" aria-pressed="true">ΔT50</button>
+          </div>
+        </div>
+        <div id="comparison-linearity-plots" class="comparison-linearity-plots"></div>
+      </section>
+
+      <section class="panel comparison-statistics-panel">
+        <div class="panel-head">
+          <h2>농도별 반복 측정 통계</h2>
+          <span class="muted">n · 평균 · 표본 SD · CV (%)</span>
+        </div>
+        <div id="comparison-statistics"></div>
+      </section>
+    </div>
+
+    <section class="panel comparison-exclusion-panel">
+      <h2>집계 제외 및 미산출 근거</h2>
+      <p id="comparison-exclusion-reasons" class="muted"></p>
+    </section>
+  </section>
+  <script src="{{ url_for('web.plotly_js') }}" defer></script>
+  <script src="{{ url_for('static', filename='statistics.js') }}" defer></script>
+  <script src="{{ url_for('static', filename='comparison-workspace.js') }}" defer></script>
+{% endif %}
 {% endblock %}

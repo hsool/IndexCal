@@ -16,6 +16,30 @@ DERIVED_COLUMNS = ('derived_setting_id', 'derived_metric', 'derived_version', 'd
 BASE_COLUMNS = ('company', 'batch_id', 'batch_memo', 'profile', 'source_id', 'run_id', 'parent_id', 'filename', 'sha256', 'serial', 'channel', 'observed_start', 'observed_end', 'concentration_pg_ml', 'alpha', 'alpha_mode', 'calibration_revision_id', 'result_view', 'stored_alpha', 'stored_alpha_mode', 'stored_calibration_revision_id', 'calculation_version', 'status', 'error', 'timestamp_repair_count', 'timestamp_repairs', 'quality_flags', *METRICS, *EXPERIMENTAL_FIELDS, *(f'experimental_{key}' for key in EXPERIMENTAL_METADATA), *(f'{well}_{k}' for well in ('test', 'ref') for k in FIT))
 _DERIVED_COLUMN_OFFSET = BASE_COLUMNS.index('error') + 1
 COLUMNS = BASE_COLUMNS[:_DERIVED_COLUMN_OFFSET] + DERIVED_COLUMNS + BASE_COLUMNS[_DERIVED_COLUMN_OFFSET:]
+ANALYSIS_BASE_COLUMNS = (
+    *BASE_COLUMNS[:BASE_COLUMNS.index('concentration_pg_ml')],
+    'concentration',
+    'concentration_unit',
+    *BASE_COLUMNS[BASE_COLUMNS.index('concentration_pg_ml') + 1:],
+)
+_ANALYSIS_DERIVED_COLUMN_OFFSET = ANALYSIS_BASE_COLUMNS.index('error') + 1
+ANALYSIS_COLUMNS = (
+    ANALYSIS_BASE_COLUMNS[:_ANALYSIS_DERIVED_COLUMN_OFFSET]
+    + DERIVED_COLUMNS
+    + ANALYSIS_BASE_COLUMNS[_ANALYSIS_DERIVED_COLUMN_OFFSET:]
+)
+COMPARISON_COLUMNS = (
+    'company', 'company_id', 'batch_id', 'batch_visibility',
+    'analyte', 'basis_id', 'basis_revision', 'evidence_kind', 'evidence_id',
+    'representative_generation', 'slot_id', 'attempt_id', 'item_id',
+    'source_id', 'run_id', 'filename', 'sha256', 'serial', 'channel',
+    'observed_start', 'observed_end', 'concentration',
+    'concentration_unit', 'result_state', 'result_key', 'input_version',
+    'unavailable_reason', 'alpha', 'alpha_mode', 'calibration_revision_id',
+    'gamma', 'soft_lambda', 'method_version', 'status', 'error',
+    'quality_flags', *METRICS, *EXPERIMENTAL_FIELDS, 'experimental_error',
+    *(f'{well}_{key}' for well in ('test', 'ref') for key in FIT),
+)
 REPAIR_COLUMNS = ('run_id', 'source_id', 'filename', 'row', 'original', 'corrected', 'offset_seconds', 'reason')
 EXCEL_MAX_ROWS = 1_048_576
 EXCEL_TEXT_CHUNK = 30_000
@@ -148,17 +172,22 @@ def project(run, experimental, view='stored', derived=None):
     }
 
 
-def record(run, source, company, item=None, *, batch=None, view='stored', experimental=None, derived=None):
+def record(run, source, company, item=None, *, batch=None, view='stored', experimental=None, derived=None,
+           concentration=None, concentration_unit=None):
     projection = project(run, experimental, view, derived)
     result = projection['result'] or {}
     experimental = projection['experimental']
     repairs = run.repairs or [] if run else []
+    concentration_pg_ml = run.concentration if run else None
+    if concentration_unit == 'pg/mL':
+        concentration_pg_ml = concentration
     row = dict(company=company.name, batch_id=batch.id if batch else None, batch_memo=batch.memo if batch else None, profile=run.profile_name if run else None,
                source_id=source.id if source else None, run_id=run.id if run else None,
                parent_id=run.parent_id if run else None, filename=source.filename if source else item.filename,
                sha256=source.sha256 if source else None, serial=source.serial if source else None,
                channel=source.channel if source else None, observed_start=source.observed_start if source else None,
-               observed_end=source.observed_end if source else None, concentration_pg_ml=run.concentration if run else None,
+               observed_end=source.observed_end if source else None, concentration_pg_ml=concentration_pg_ml,
+               concentration=concentration, concentration_unit=concentration_unit,
                alpha=projection['alpha'], alpha_mode=projection['alpha_mode'],
                calibration_revision_id=projection['revision_id'], calculation_version=run.version if run else None,
                status=run.status if run else item.status, error=(run.error if run else item.error),
@@ -226,8 +255,15 @@ def excel_memo(value):
     return ''.join(f'\\u{ord(c):04x}' if (ord(c) < 32 and c not in '\t\n\r') or ord(c) in (0xfffe, 0xffff) or 0xd800 <= ord(c) <= 0xdfff else c for c in value)
 
 
-def export(rows, format, include_derived=False):
-    columns = COLUMNS if include_derived else BASE_COLUMNS
+def export(
+    rows,
+    format,
+    include_derived=False,
+    *,
+    columns=None,
+    xml_safe_text=False,
+):
+    columns = columns or (COLUMNS if include_derived else BASE_COLUMNS)
     if format == 'csv':
         target = io.StringIO(newline='')
         writer = csv.writer(target)
@@ -269,7 +305,10 @@ def export(rows, format, include_derived=False):
                     cell.data_type = 's'
                     derived_sheet.append((result_sheet, result_row, row.get('run_id'), row.get('derived_setting_id'),
                                           offset // EXCEL_TEXT_CHUNK + 1, cell))
-            ws.append([safe_text(summary.get(key)) for key in columns])
+            values = [safe_text(summary.get(key)) for key in columns]
+            if xml_safe_text:
+                values = [excel_memo(value) for value in values]
+            ws.append(values)
             result_count += 1
             for repair in repairs:
                 if repair_count == EXCEL_MAX_ROWS:
@@ -284,3 +323,13 @@ def export(rows, format, include_derived=False):
         wb.save(buffer)
         return buffer.getvalue(), 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
     raise ValueError('지원하지 않는 내보내기 형식입니다.')
+
+
+def export_comparison(rows, format):
+    """Export the exact row projection used by the comparison workspace."""
+    return export(
+        rows,
+        format,
+        columns=COMPARISON_COLUMNS,
+        xml_safe_text=True,
+    )

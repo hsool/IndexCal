@@ -35,17 +35,22 @@
     };
   }
 
-  function curveTraces(curves, alpha) {
+  function curveTraces(curves, alpha, options = {}) {
     const displayAlpha = typeof alpha === 'number' && Number.isFinite(alpha) && alpha > 0 ? alpha : null;
+    const appliedOnly = Boolean(options.appliedOnly);
+    const hasCorrection = displayAlpha !== null && displayAlpha !== 1;
     const raw = [
       curveSeries(curves, 'test_raw', 'TEST', palette[0]),
       curveSeries(curves, 'ref_raw', 'Ref', palette[1]),
     ].filter(Boolean);
-    const normalized = [
+    const normalized = (appliedOnly ? [
+      hasCorrection ? curveSeries(curves, 'test_processed', `TEST 실제 α ${displayAlpha} 적용`, palette[2], displayAlpha) : null,
+      hasCorrection ? curveSeries(curves, 'ref_processed', 'Ref', palette[1]) : null,
+    ] : [
       curveSeries(curves, 'test_processed', 'TEST 원시 시간축', palette[0]),
       curveSeries(curves, 'ref_processed', 'Ref', palette[1]),
       displayAlpha === null ? null : curveSeries(curves, 'test_processed', 'TEST α 보정', palette[2], displayAlpha),
-    ].filter(Boolean);
+    ]).filter(Boolean);
     const dips = [];
 
     for (const [key, name, color] of [
@@ -72,11 +77,12 @@
         }
       }
       dips.push(`${name}: ${count}회${count ? ` · 최대 감소 ${Number((largest * 100).toPrecision(4))}%p (${source.t[index - 1]}→${source.t[index]} s)` : ''}`);
-      if (count) {
+      if (count && (!appliedOnly || hasCorrection)) {
+        const markerScale = appliedOnly && key === 'test_processed' ? displayAlpha : 1;
         normalized.push({
           type: 'scatter',
           mode: 'markers',
-          x: [source.t[index - 1], source.t[index]],
+          x: [source.t[index - 1] * markerScale, source.t[index] * markerScale],
           y: [source.y[index - 1], source.y[index]],
           marker: {color, size: 8, symbol: 'circle-open', line: {width: 2}},
           name: `${name} 최대 감소`,
@@ -85,24 +91,48 @@
         });
       }
     }
-    return {raw, normalized, dips};
+    return {raw, normalized, dips, hasCorrection};
   }
 
   function renderCurvePair(rawTarget, normalizedTarget, curves, alpha, options = {}) {
     if (!root.Plotly || typeof root.Plotly.react !== 'function') return null;
-    const traces = curveTraces(curves, alpha);
+    const rawElement = typeof rawTarget === 'string' ? document.getElementById(rawTarget) : rawTarget;
+    const normalizedElement = typeof normalizedTarget === 'string'
+      ? document.getElementById(normalizedTarget)
+      : normalizedTarget;
+    const appliedOnly = options.appliedOnly === undefined
+      ? Boolean(rawElement?.closest('.analysis-workspace'))
+      : Boolean(options.appliedOnly);
+    const traces = curveTraces(curves, alpha, {...options, appliedOnly});
     root.Plotly.react(
       rawTarget,
       traces.raw,
       layout(options.rawTitle || '원본 신호 (복구 시간축)', '시간 (s)', '신호', Boolean(options.compact)),
       config,
     );
-    root.Plotly.react(
-      normalizedTarget,
-      traces.normalized,
-      layout(options.normalizedTitle || '정규화 반응곡선', '시간 (s)', '정규화 신호', Boolean(options.compact)),
-      config,
-    );
+    if (appliedOnly && !traces.hasCorrection) {
+      if (normalizedElement) {
+        if (typeof root.Plotly.purge === 'function') root.Plotly.purge(normalizedElement);
+        normalizedElement.hidden = true;
+      }
+    } else {
+      if (normalizedElement) {
+        normalizedElement.hidden = false;
+        normalizedElement.setAttribute(
+          'aria-label',
+          appliedOnly ? `실제 적용 보정 곡선 α ${alpha}` : '선택 파일 TEST 및 Ref 정규화 반응곡선',
+        );
+      }
+      const normalizedTitle = appliedOnly
+        ? `실제 적용 보정 곡선 (α ${alpha})`
+        : '정규화 반응곡선';
+      root.Plotly.react(
+        normalizedTarget,
+        traces.normalized,
+        layout(options.normalizedTitle || normalizedTitle, '시간 (s)', '정규화 신호', Boolean(options.compact)),
+        config,
+      );
+    }
     return traces;
   }
 

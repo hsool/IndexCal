@@ -129,10 +129,10 @@
 {%- endmacro %}
 
 {% macro upload_panel(company) -%}
-<details class="notebook-archive-panel notebook-archive-panel--upload" data-notebook-upload-panel>
+<details class="notebook-archive-panel notebook-archive-panel--upload" data-notebook-upload-panel open>
   <summary class="notebook-archive-panel__summary">
-    <span>새 배치 기록 (선택)</span>
-    <span class="muted">분석 대상과 사용자 제공 실험 메타데이터</span>
+    <span>분석 대상과 새 배치 연구노트</span>
+    <span class="muted">분석 대상은 필수이며 연구노트는 선택입니다.</span>
   </summary>
   <div class="notebook-archive-panel__body">
     {{ editor(company, 'upload', true) }}

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import sqlite3
 from datetime import datetime, timedelta
 
@@ -8,8 +9,9 @@ import numpy as np
 import pytest
 from sqlalchemy import func, select
 
-from indexcal import create_app
+from indexcal import basis_worker, create_app
 from indexcal.auth import create_company, lock, unlock
+from indexcal.batch_manifest import accept_batch_manifest
 from indexcal.calc.indices import analyze
 from indexcal.calc.logio import parse_log
 from indexcal.db import db_session, write_session
@@ -23,7 +25,7 @@ from indexcal.models import (
     SettingRevision,
     SourceLog,
 )
-from indexcal.notebook import save_batch_notebook
+from indexcal.notebook import get_batch_notebook, save_batch_notebook
 from indexcal.scenarios import (
     build_scenario,
     list_scenarios,
@@ -32,12 +34,13 @@ from indexcal.scenarios import (
     uncorrected_indices,
 )
 from indexcal.services import (
-    create_analysis_batch,
+    create_analysis_batch as create_legacy_analysis_batch,
+    fill_batch_slot,
     publish_manual,
-    reanalyze,
+    reanalyze as reanalyze_legacy,
     set_batch_visibility,
-    set_concentration,
-    upload_analysis,
+    set_concentration as set_legacy_concentration,
+    upload_analysis as upload_legacy_analysis,
 )
 
 
@@ -80,11 +83,80 @@ def _create_company(name: str) -> int:
     return company_id
 
 
+def _confirm_candidate_basis(app, company_id: int) -> None:
+    for _ in range(100):
+        cycle = basis_worker.run_basis_worker_cycle(
+            app.extensions["indexcal_engine"],
+            owner=f"scenario-test-{company_id}",
+            company_id=company_id,
+        )
+        if cycle.cutovers == 1:
+            return
+    raise AssertionError("candidate basis did not become confirmed")
+
+
 def _upload_runs(
     company_id: int,
     entries: list[dict[str, object]],
 ) -> tuple[int, list[int]]:
-    batch_id = upload_analysis(company_id, None, entries)
+    prepared = [
+        {
+            **entry,
+            "raw": bytes(entry["raw"]),
+            "filename": str(entry["filename"]),
+        }
+        for entry in entries
+    ]
+    request_key = hashlib.sha256(
+        "\0".join(
+            f"{entry['filename']}:{hashlib.sha256(entry['raw']).hexdigest()}"
+            for entry in prepared
+        ).encode()
+    ).hexdigest()
+    manifest = accept_batch_manifest(
+        company_id,
+        f"scenario-{request_key}",
+        analyte="scenario test",
+        memo="",
+        notebook={
+            "analyte": "scenario test",
+            "profile_id": None,
+            "record": {},
+        },
+        slots=[
+            {
+                "slot_key": f"scenario-{index}",
+                "filename": entry["filename"],
+                "size": len(entry["raw"]),
+                "sha256": hashlib.sha256(entry["raw"]).hexdigest(),
+                "concentration": entry.get("concentration", 0),
+                "unit": "pg/mL",
+            }
+            for index, entry in enumerate(prepared)
+        ],
+    )
+    run_ids = []
+    for entry, slot in zip(prepared, manifest.slots, strict=True):
+        filled = fill_batch_slot(
+            company_id,
+            manifest.batch_id,
+            slot.slot_key,
+            slot.current_attempt_id,
+            filename=entry["filename"],
+            sha256=slot.expected_sha256,
+            raw=entry["raw"],
+        )
+        assert filled.status == "succeeded"
+        assert filled.run_id is not None
+        run_ids.append(filled.run_id)
+    return manifest.batch_id, run_ids
+
+
+def _upload_legacy_runs(
+    company_id: int,
+    entries: list[dict[str, object]],
+) -> tuple[int, list[int]]:
+    batch_id = upload_legacy_analysis(company_id, None, entries)
     with db_session() as db:
         run_ids = db.scalars(
             select(BatchItem.run_id)
@@ -111,7 +183,7 @@ def test_batch_settings_are_pinned_across_chunks_and_reanalysis_is_current(app, 
             db.flush()
             first_setting_id = first.id
 
-        batch_id = create_analysis_batch(
+        batch_id = create_legacy_analysis_batch(
             company_id,
             notebook={
                 "analyte": "troponin",
@@ -132,7 +204,7 @@ def test_batch_settings_are_pinned_across_chunks_and_reanalysis_is_current(app, 
             db.flush()
             second_setting_id = second.id
 
-        upload_analysis(
+        upload_legacy_analysis(
             company_id,
             None,
             [
@@ -143,7 +215,7 @@ def test_batch_settings_are_pinned_across_chunks_and_reanalysis_is_current(app, 
             ],
             batch_id=batch_id,
         )
-        upload_analysis(
+        upload_legacy_analysis(
             company_id,
             None,
             [
@@ -180,7 +252,7 @@ def test_batch_settings_are_pinned_across_chunks_and_reanalysis_is_current(app, 
             )
             assert all(row.details["actual_value"] == row.value for row in derived)
 
-        child_id = reanalyze(int(run_ids[0]), None)
+        child_id = reanalyze_legacy(int(run_ids[0]), None)
         with db_session() as db:
             assert db.get(BatchSettingPin, batch_id).setting_ids == [first_setting_id]
             child_derived = db.scalar(
@@ -195,11 +267,35 @@ def test_batch_settings_are_pinned_across_chunks_and_reanalysis_is_current(app, 
             db.add(other)
             db.flush()
             other_setting_id = other.id
-        classified = save_batch_notebook(batch_id, {'analyte': 'other category', 'profile_id': None, 'record': {}})
-        _, failed_ids = upload_analysis(company_id, None, [{'filename': _filename('23003560002', 'CH1', 2), 'raw': b'invalid'}],
-                                        batch_id=batch_id, return_items=True)
-        upload_analysis(company_id, None, [{'filename': _filename('23003560002', 'CH1', 2), 'raw': _cardiac_log(),
-                                            'retry_item_id': failed_ids[0]}], batch_id=batch_id)
+        with db_session() as db:
+            notebook_baseline = get_batch_notebook(db, batch_id)
+        classified = save_batch_notebook(batch_id, {
+            'analyte': 'other category',
+            'profile_id': None,
+            'record': {},
+            'notebook_version': notebook_baseline['notebook_version'],
+            'memo_version': notebook_baseline['memo_version'],
+        })
+        _, failed_ids = upload_legacy_analysis(
+            company_id,
+            None,
+            [{
+                'filename': _filename('23003560002', 'CH1', 2),
+                'raw': b'invalid',
+            }],
+            batch_id=batch_id,
+            return_items=True,
+        )
+        upload_legacy_analysis(
+            company_id,
+            None,
+            [{
+                'filename': _filename('23003560002', 'CH1', 2),
+                'raw': _cardiac_log(),
+                'retry_item_id': failed_ids[0],
+            }],
+            batch_id=batch_id,
+        )
         with db_session() as db:
             retry_run = db.get(BatchItem, failed_ids[0]).run_id
             retry_derived = db.scalar(select(DerivedResult).where(DerivedResult.run_id == retry_run))
@@ -208,14 +304,14 @@ def test_batch_settings_are_pinned_across_chunks_and_reanalysis_is_current(app, 
             assert retry_derived.details['provenance']['notebook_analyte'] == 'other category'
             assert retry_derived.details['provenance']['notebook_revision_id'] == classified['id']
 
-        recategorized_child = reanalyze(int(run_ids[0]), None)
+        recategorized_child = reanalyze_legacy(int(run_ids[0]), None)
         with db_session() as db:
             derived = db.scalar(select(DerivedResult).where(DerivedResult.run_id == recategorized_child))
             assert derived.setting_id == other_setting_id
             assert derived.details['provenance']['analyte'] == 'other category'
         from indexcal import validation
         monkeypatch.setattr(validation, 'evaluate_member', lambda *_args: {'value': None, 'error': 'synthetic display failure', 'details': {}})
-        failed_child = reanalyze(int(run_ids[0]), None)
+        failed_child = reanalyze_legacy(int(run_ids[0]), None)
         with db_session() as db:
             assert db.get(AnalysisRun, failed_child).status == 'succeeded'
             assert db.get(AnalysisRun, failed_child).result is not None
@@ -231,7 +327,7 @@ def test_scenario_matches_production_analysis_and_save_is_immutable(app):
 
     with app.test_request_context("/"):
         company_id = _create_company("numerical-parity")
-        _batch_id, run_ids = _upload_runs(
+        _batch_id, run_ids = _upload_legacy_runs(
             company_id,
             [
                 {
@@ -300,7 +396,7 @@ def test_scenario_matches_production_analysis_and_save_is_immutable(app):
         saved = save_scenario(company_id, payload)
         assert saved["id"] is not None
         assert saved["results"] == preview["results"]
-        set_concentration(source_id, 99)
+        set_legacy_concentration(source_id, 99)
         publish_manual(company_id, None, "23003560002", "CH1", 1.25)
 
         with db_session() as db:
@@ -328,7 +424,34 @@ def test_modes_resolve_exact_channel_calibrations_and_reject_bad_mappings(app):
             ],
         )
         ch1_old = publish_manual(company_id, None, "11111111", "CH1", 1.05)
+        with db_session() as db:
+            before_first_cutover = build_scenario(
+                db,
+                company_id,
+                {"mode": "latest", "run_ids": run_ids},
+            )
+        assert all(
+            row["alpha_mode"] == "unregistered"
+            for row in before_first_cutover["results"]
+        )
+        with pytest.raises(ValueError, match="already has a candidate basis"):
+            publish_manual(company_id, None, "11111111", "CH1", 1.15)
+        _confirm_candidate_basis(app, company_id)
+
         ch1_latest = publish_manual(company_id, None, "11111111", "CH1", 1.15)
+        with db_session() as db:
+            before_latest_cutover = build_scenario(
+                db,
+                company_id,
+                {"mode": "latest", "run_ids": run_ids},
+            )
+        by_channel = {
+            row["channel"]: row for row in before_latest_cutover["results"]
+        }
+        assert by_channel["CH1"]["alpha"] == 1.05
+        assert by_channel["CH1"]["revision_id"] == ch1_old
+        assert by_channel["CH2"]["alpha_mode"] == "unregistered"
+        _confirm_candidate_basis(app, company_id)
 
         with db_session() as db:
             latest = build_scenario(
@@ -444,7 +567,7 @@ def test_modes_resolve_exact_channel_calibrations_and_reject_bad_mappings(app):
 def test_invalid_runs_and_batch_visibility_do_not_leak_saved_results(app):
     with app.test_request_context("/"):
         company_id = _create_company("visibility-owner")
-        batch_id, run_ids = _upload_runs(
+        batch_id, run_ids = _upload_legacy_runs(
             company_id,
             [
                 {
@@ -459,7 +582,12 @@ def test_invalid_runs_and_batch_visibility_do_not_leak_saved_results(app):
             "run_ids": run_ids,
         }
         saved = save_scenario(company_id, payload)
-        child_id = reanalyze(run_ids[0], None, alpha_mode="manual", alpha=1.03)
+        child_id = reanalyze_legacy(
+            run_ids[0],
+            None,
+            alpha_mode="manual",
+            alpha=1.03,
+        )
         with db_session() as db, pytest.raises(ValueError, match="same source"):
             build_scenario(
                 db,
@@ -601,8 +729,33 @@ def test_v3_migrates_scenario_and_experimental_tables_and_corrupt_current_schema
     database_path = app.config["DATA_DIR"] / "indexcal.sqlite3"
     app.extensions["indexcal_engine"].dispose()
     with sqlite3.connect(database_path) as connection:
+        for table in (
+            "batch_reflections",
+            "basis_work_results",
+            "basis_work_items",
+            "basis_rollouts",
+            "batch_slot_attempts",
+            "batch_manifest_slots",
+            "batch_manifests",
+            "company_basis_states",
+            "basis_revisions",
+            "batch_setting_pins",
+            "recalculation_jobs",
+            "derived_results",
+            "comparison_records",
+            "setting_revisions",
+            "shared_events",
+            "shared_copies",
+            "batch_reviews",
+            "notebook_revisions",
+            "notebook_profiles",
+            "operator_credentials",
+        ):
+            connection.execute(f"DROP TABLE {table}")
         connection.execute("DROP TABLE calibration_scenarios")
         connection.execute("DROP TABLE experimental_indices")
+        connection.execute("DROP INDEX ux_batch_items_batch_id_id")
+        connection.execute("DROP INDEX ux_batches_company_id_id")
         connection.execute("UPDATE indexcal_schema_version SET version = 3")
 
     upgraded = create_app(
@@ -616,7 +769,7 @@ def test_v3_migrates_scenario_and_experimental_tables_and_corrupt_current_schema
     with sqlite3.connect(database_path) as connection:
         assert connection.execute(
             "SELECT version FROM indexcal_schema_version"
-        ).fetchone() == (8,)
+        ).fetchone() == (12,)
         assert connection.execute(
             "SELECT name FROM sqlite_master "
             "WHERE type = 'table' AND name = 'calibration_scenarios'"

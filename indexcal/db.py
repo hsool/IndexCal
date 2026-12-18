@@ -20,12 +20,24 @@ from sqlalchemy import (
 from sqlalchemy.engine import Engine, URL
 from sqlalchemy.orm import Session
 
+from .basis import create_initial_basis
+from .basis_rollout import seed_initial_rollout
 from .models import (
     Base,
     Batch,
+    BatchManifest,
+    BatchManifestSlot,
+    BatchReflection,
     BatchReview,
     BatchSettingPin,
+    BatchSlotAttempt,
+    BasisRevision,
+    BasisRollout,
+    BasisWorkItem,
+    BasisWorkResult,
     ComparisonRecord,
+    Company,
+    CompanyBasisState,
     DerivedResult,
     ExperimentalIndex,
     NotebookProfile,
@@ -39,7 +51,7 @@ from .models import (
     utc_now,
 )
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 12
 
 _SCHEMA_V6_MODELS = (
     NotebookProfile,
@@ -56,6 +68,14 @@ _SCHEMA_V6_MODELS = (
 
 _SCHEMA_V7_MODELS = (BatchSettingPin,)
 
+_SCHEMA_V9_MODELS = (BasisRevision, CompanyBasisState)
+
+_SCHEMA_V10_MODELS = (BatchManifest, BatchManifestSlot, BatchSlotAttempt)
+
+_SCHEMA_V11_MODELS = (BasisRollout, BasisWorkItem, BasisWorkResult)
+
+_SCHEMA_V12_MODELS = (BatchReflection,)
+
 schema_version = Table(
     "indexcal_schema_version",
     Base.metadata,
@@ -66,7 +86,7 @@ schema_version = Table(
 )
 
 
-def init_db(app: Flask) -> Engine:
+def init_db(app: Flask, *, upgrade: bool = False) -> Engine:
     """Initialize and register the application's versioned SQLite database."""
     existing = app.extensions.get("indexcal_engine")
     if existing is not None:
@@ -109,6 +129,10 @@ def init_db(app: Flask) -> Engine:
                 tables = set(inspect(connection).get_table_names())
                 expected_tables = set(Base.metadata.tables)
                 if not tables:
+                    if upgrade:
+                        raise RuntimeError(
+                            "Cannot upgrade an uninitialized IndexCal database"
+                        )
                     Base.metadata.create_all(connection)
                     connection.execute(
                         schema_version.insert().values(
@@ -124,6 +148,10 @@ def init_db(app: Flask) -> Engine:
                         Scenario.__tablename__,
                         *(model.__tablename__ for model in _SCHEMA_V6_MODELS),
                         *(model.__tablename__ for model in _SCHEMA_V7_MODELS),
+                        *(model.__tablename__ for model in _SCHEMA_V9_MODELS),
+                        *(model.__tablename__ for model in _SCHEMA_V10_MODELS),
+                        *(model.__tablename__ for model in _SCHEMA_V11_MODELS),
+                        *(model.__tablename__ for model in _SCHEMA_V12_MODELS),
                     }
                     unexpected_missing = missing - migratable_tables
                     if unexpected_missing:
@@ -170,6 +198,92 @@ def init_db(app: Flask) -> Engine:
                     }
                     if missing_v7_tables and version not in (1, 2, 3, 4, 5, 6):
                         missing_names = ", ".join(sorted(missing_v7_tables))
+                        raise RuntimeError(
+                            "IndexCal database schema is incomplete; missing: "
+                            f"{missing_names}"
+                        )
+                    missing_v9_tables = {
+                        model.__tablename__
+                        for model in _SCHEMA_V9_MODELS
+                        if model.__tablename__ in missing
+                    }
+                    if missing_v9_tables and version not in (
+                        1,
+                        2,
+                        3,
+                        4,
+                        5,
+                        6,
+                        7,
+                        8,
+                    ):
+                        missing_names = ", ".join(sorted(missing_v9_tables))
+                        raise RuntimeError(
+                            "IndexCal database schema is incomplete; missing: "
+                            f"{missing_names}"
+                        )
+                    missing_v10_tables = {
+                        model.__tablename__
+                        for model in _SCHEMA_V10_MODELS
+                        if model.__tablename__ in missing
+                    }
+                    if missing_v10_tables and version not in (
+                        1,
+                        2,
+                        3,
+                        4,
+                        5,
+                        6,
+                        7,
+                        8,
+                        9,
+                    ):
+                        missing_names = ", ".join(sorted(missing_v10_tables))
+                        raise RuntimeError(
+                            "IndexCal database schema is incomplete; missing: "
+                            f"{missing_names}"
+                        )
+                    missing_v11_tables = {
+                        model.__tablename__
+                        for model in _SCHEMA_V11_MODELS
+                        if model.__tablename__ in missing
+                    }
+                    if missing_v11_tables and version not in (
+                        1,
+                        2,
+                        3,
+                        4,
+                        5,
+                        6,
+                        7,
+                        8,
+                        9,
+                        10,
+                    ):
+                        missing_names = ", ".join(sorted(missing_v11_tables))
+                        raise RuntimeError(
+                            "IndexCal database schema is incomplete; missing: "
+                            f"{missing_names}"
+                        )
+                    missing_v12_tables = {
+                        model.__tablename__
+                        for model in _SCHEMA_V12_MODELS
+                        if model.__tablename__ in missing
+                    }
+                    if missing_v12_tables and version not in (
+                        1,
+                        2,
+                        3,
+                        4,
+                        5,
+                        6,
+                        7,
+                        8,
+                        9,
+                        10,
+                        11,
+                    ):
+                        missing_names = ", ".join(sorted(missing_v12_tables))
                         raise RuntimeError(
                             "IndexCal database schema is incomplete; missing: "
                             f"{missing_names}"
@@ -306,10 +420,217 @@ def init_db(app: Flask) -> Engine:
                             .values(version=8, applied_at=utc_now())
                         )
                         version = 8
+                    if version == 8:
+                        for model in _SCHEMA_V9_MODELS:
+                            if model.__tablename__ in missing:
+                                model.__table__.create(connection)
+                        migration_db = Session(
+                            bind=connection, expire_on_commit=False
+                        )
+                        try:
+                            company_ids = migration_db.scalars(
+                                select(Company.id).order_by(Company.id)
+                            ).all()
+                            for company_id in company_ids:
+                                create_initial_basis(
+                                    migration_db,
+                                    company_id=company_id,
+                                    comparison_ready=False,
+                                )
+                            migration_db.flush()
+                        finally:
+                            migration_db.close()
+                        connection.execute(
+                            schema_version.update()
+                            .where(schema_version.c.singleton == 1)
+                            .values(version=9, applied_at=utc_now())
+                        )
+                        version = 9
+                    if version == 9:
+                        connection.exec_driver_sql(
+                            "CREATE UNIQUE INDEX IF NOT EXISTS "
+                            "ux_batches_company_id_id "
+                            "ON batches (company_id, id)"
+                        )
+                        connection.exec_driver_sql(
+                            "CREATE UNIQUE INDEX IF NOT EXISTS "
+                            "ux_batch_items_batch_id_id "
+                            "ON batch_items (batch_id, id)"
+                        )
+                        for model in _SCHEMA_V10_MODELS:
+                            if model.__tablename__ in missing:
+                                model.__table__.create(connection)
+                        connection.execute(
+                            schema_version.update()
+                            .where(schema_version.c.singleton == 1)
+                            .values(version=10, applied_at=utc_now())
+                        )
+                        version = 10
+                    if version == 10:
+                        for model in _SCHEMA_V11_MODELS:
+                            if model.__tablename__ in missing:
+                                model.__table__.create(connection)
+                        connection.exec_driver_sql(
+                            """
+                            UPDATE batch_items
+                            SET status = 'interrupted',
+                                error = COALESCE(
+                                    error,
+                                    'legacy analysis was interrupted by schema upgrade'
+                                )
+                            WHERE run_id IN (
+                                SELECT analysis_runs.id
+                                FROM analysis_runs
+                                WHERE analysis_runs.status IN ('pending', 'running')
+                                  AND NOT EXISTS (
+                                      SELECT 1
+                                      FROM batch_slot_attempts
+                                      WHERE batch_slot_attempts.run_id =
+                                            analysis_runs.id
+                                  )
+                            )
+                            """
+                        )
+                        connection.exec_driver_sql(
+                            """
+                            UPDATE analysis_runs
+                            SET status = 'interrupted',
+                                error = COALESCE(
+                                    error,
+                                    'legacy analysis was interrupted by schema upgrade'
+                                )
+                            WHERE status IN ('pending', 'running')
+                              AND NOT EXISTS (
+                                  SELECT 1
+                                  FROM batch_slot_attempts
+                                  WHERE batch_slot_attempts.run_id =
+                                        analysis_runs.id
+                              )
+                            """
+                        )
+                        connection.exec_driver_sql(
+                            """
+                            UPDATE batch_items
+                            SET status = 'interrupted',
+                                error = COALESCE(
+                                    error,
+                                    'legacy upload was interrupted by schema upgrade'
+                                )
+                            WHERE run_id IS NULL
+                              AND status NOT IN ('failed', 'interrupted')
+                              AND NOT EXISTS (
+                                  SELECT 1
+                                  FROM batch_manifest_slots
+                                  WHERE batch_manifest_slots.batch_item_id =
+                                        batch_items.id
+                              )
+                            """
+                        )
+                        connection.exec_driver_sql(
+                            """
+                            UPDATE company_basis_states
+                            SET comparison_ready = 0
+                            WHERE candidate_basis_id IS NULL
+                              AND (
+                                  EXISTS (
+                                      SELECT 1
+                                      FROM analysis_runs
+                                      WHERE analysis_runs.company_id =
+                                            company_basis_states.company_id
+                                  )
+                                  OR EXISTS (
+                                      SELECT 1
+                                      FROM batch_items
+                                      JOIN batches
+                                        ON batches.id = batch_items.batch_id
+                                      WHERE batches.company_id =
+                                            company_basis_states.company_id
+                                  )
+                              )
+                            """
+                        )
+                        migration_db = Session(
+                            bind=connection, expire_on_commit=False
+                        )
+                        try:
+                            company_ids = migration_db.scalars(
+                                select(CompanyBasisState.company_id)
+                                .where(CompanyBasisState.comparison_ready == 0)
+                                .order_by(CompanyBasisState.company_id)
+                            ).all()
+                            for company_id in company_ids:
+                                seed_initial_rollout(
+                                    migration_db,
+                                    company_id=company_id,
+                                )
+                            migration_db.flush()
+                        finally:
+                            migration_db.close()
+                        connection.execute(
+                            schema_version.update()
+                            .where(schema_version.c.singleton == 1)
+                            .values(version=11, applied_at=utc_now())
+                        )
+                        version = 11
+                    if version == 11:
+                        for model in _SCHEMA_V12_MODELS:
+                            if model.__tablename__ in missing:
+                                model.__table__.create(connection)
+                        connection.execute(
+                            schema_version.update()
+                            .where(schema_version.c.singleton == 1)
+                            .values(version=12, applied_at=utc_now())
+                        )
+                        version = 12
                     if version != SCHEMA_VERSION:
                         raise RuntimeError(
                             "Unsupported IndexCal database schema version "
                             f"{version!r}; expected {SCHEMA_VERSION}"
+                        )
+                    if upgrade:
+                        from .recalculation import (
+                            interrupt_pending_recalculations,
+                        )
+
+                        migration_db = Session(
+                            bind=connection, expire_on_commit=False
+                        )
+                        try:
+                            interrupt_pending_recalculations(
+                                migration_db,
+                                "recalculation was interrupted by schema upgrade",
+                            )
+                            migration_db.flush()
+                        finally:
+                            migration_db.close()
+                    connection.exec_driver_sql(
+                        "CREATE UNIQUE INDEX IF NOT EXISTS "
+                        "uq_batch_slot_attempts_source_owner "
+                        "ON batch_slot_attempts (source_id) "
+                        "WHERE source_id IS NOT NULL"
+                    )
+                    connection.exec_driver_sql(
+                        "CREATE UNIQUE INDEX IF NOT EXISTS "
+                        "uq_batch_slot_attempts_run_owner "
+                        "ON batch_slot_attempts (run_id) "
+                        "WHERE run_id IS NOT NULL"
+                    )
+                    attempt_columns = {
+                        column["name"]: column
+                        for column in inspect(connection).get_columns(
+                            BatchSlotAttempt.__tablename__
+                        )
+                    }
+                    receive_deadline = attempt_columns.get(
+                        "receive_expires_at"
+                    )
+                    if (
+                        receive_deadline is None
+                        or receive_deadline.get("nullable") is not False
+                    ):
+                        raise RuntimeError(
+                            "IndexCal v10 batch slot attempts require a "
+                            "non-null receive_expires_at deadline"
                         )
                 connection.commit()
             except BaseException:

@@ -627,13 +627,20 @@ def list_recalculations(
     return visible
 
 
+def interrupt_pending_recalculations(db: Session, message: str) -> None:
+    """Interrupt legacy recalculations within the caller's transaction."""
+    jobs = db.scalars(
+        select(RecalculationJob).where(
+            RecalculationJob.status.in_(("pending", "running"))
+        )
+    ).all()
+    for job in jobs:
+        _interrupt_pending(job, message)
+
+
 def recover_recalculations() -> None:
     """Mark work left in progress by a stopped process as interrupted."""
     with write_session() as db:
-        jobs = db.scalars(
-            select(RecalculationJob).where(
-                RecalculationJob.status.in_(("pending", "running"))
-            )
-        ).all()
-        for job in jobs:
-            _interrupt_pending(job, "recalculation was interrupted by restart")
+        interrupt_pending_recalculations(
+            db, "recalculation was interrupted by restart"
+        )

@@ -332,7 +332,7 @@ def test_candidate_validity_sets_intersect_by_member_not_count(app, monkeypatch)
 
 
 def test_baseline_only_snapshot_and_preview_token(app):
-    from indexcal.notebook import save_batch_notebook
+    from indexcal.notebook import get_batch_notebook, save_batch_notebook
     with app.test_request_context('/'):
         company_id = create_company('preview owner', 'preview-password')
         assert unlock(company_id, 'preview-password')
@@ -354,7 +354,15 @@ def test_baseline_only_snapshot_and_preview_token(app):
         assert archived['payload']['range_ids'] == [run_ids[1]]
         with pytest.raises(ValueError, match='preview changed'):
             save_comparison(company_id, 'cTnI', dict(payload, preview_token=scoped['preview_token']))
-        save_batch_notebook(batch_id, {'analyte': 'cTnI', 'profile_id': None, 'record': {'sample': 'changed record'}})
+        with db_session() as db:
+            notebook_baseline = get_batch_notebook(db, batch_id)
+        save_batch_notebook(batch_id, {
+            'analyte': 'cTnI',
+            'profile_id': None,
+            'record': {'sample': 'changed record'},
+            'notebook_version': notebook_baseline['notebook_version'],
+            'memo_version': notebook_baseline['memo_version'],
+        })
         with pytest.raises(ValueError, match='preview changed'):
             save_comparison(company_id, 'cTnI', dict(payload, preview_token=preview['preview_token']))
 

@@ -195,6 +195,50 @@
     return stats && stats.finiteNumber(value) ? formatNumber(value, 6) : '미입력';
   }
 
+  function analysisConcentrationUnit() {
+    if (!elements.dashboard?.hasAttribute('data-analysis-batch-id')) return null;
+    const units = new Set(state.rows.map(row => (
+      typeof row.concentration_unit === 'string' ? row.concentration_unit.trim() : ''
+    )).filter(Boolean));
+    return units.size === 1 ? [...units][0] : null;
+  }
+
+  function concentrationAxisTitle() {
+    const unit = analysisConcentrationUnit();
+    if (unit) return `농도 (${unit})`;
+    return elements.dashboard?.hasAttribute('data-analysis-batch-id')
+      ? '농도'
+      : '농도 (pg/mL)';
+  }
+
+  function renderConcentrationUnit() {
+    if (!elements.dashboard?.hasAttribute('data-analysis-batch-id')) return;
+    const label = concentrationAxisTitle();
+    if (elements.statisticsConcentrationHeading) {
+      elements.statisticsConcentrationHeading.textContent = label;
+    }
+    if (elements.resultConcentrationHeading) {
+      elements.resultConcentrationHeading.textContent = label;
+    }
+  }
+
+  function renderAnalysisExportLinks() {
+    if (!elements.dashboard?.hasAttribute('data-analysis-batch-id')) return;
+    const batchId = Number(elements.dashboard.dataset.analysisBatchId);
+    for (const link of elements.dashboard.querySelectorAll('[data-batch-export]')) {
+      const href = new URL(link.href, document.baseURI);
+      href.searchParams.delete('batch_id');
+      href.searchParams.delete('company_id');
+      href.searchParams.delete('analysis_batch_id');
+      href.searchParams.delete('item_ids');
+      if (Number.isSafeInteger(batchId) && batchId > 0) {
+        href.searchParams.set('analysis_batch_id', String(batchId));
+      }
+      link.href = href.toString();
+      link.hidden = !Number.isSafeInteger(batchId) || batchId <= 0 || state.rows.length === 0;
+    }
+  }
+
   function metricLabel(metric) {
     return metricLabels[metric] || String(metric || '지표');
   }
@@ -744,7 +788,7 @@
       },
       hovertemplate: `${metricLabels[metric]}<br>Index %{y:.4f}<extra></extra>`,
     }));
-    const layout = chartLayout('Index 비교', '농도', 'Index');
+    const layout = chartLayout('Index 비교', concentrationAxisTitle(), 'Index');
     layout.barmode = 'group';
     layout.xaxis.tickmode = 'array';
     layout.xaxis.tickvals = positions;
@@ -883,7 +927,7 @@
       });
     }
 
-    const layout = chartLayout('농도별 선형성', '농도 (pg/mL)', metricLabels[state.metric]);
+    const layout = chartLayout('농도별 선형성', concentrationAxisTitle(), metricLabels[state.metric]);
     layout.xaxis.type = logarithmic ? 'log' : 'linear';
     root.Plotly.react(elements.linearityChart, traces, layout, plotConfig());
     if (typeof elements.linearityChart.on === 'function' && elements.linearityChart.dataset.focusBound !== 'true') {
@@ -963,7 +1007,9 @@
   }
 
   function renderAnalysis() {
+    renderAnalysisExportLinks();
     if (!stats) return;
+    renderConcentrationUnit();
     const selected = selectedRows().map(displayedRow);
     const grouped = stats.group(selected);
     const regressionSelected = state.regressionRangeValid
@@ -1001,7 +1047,13 @@
       elements.axisNote.hidden = !logarithmic;
       elements.axisNote.textContent = logarithmic ? `로그 축에서는 0 이하 농도 ${omitted}개를 표시하지 않습니다. 회귀식·R²·통계는 원래 농도 기준으로 유지됩니다.` : '';
     }
-    if (elements.lod) elements.lod.textContent = lodResult ? `${formatNumber(lodResult.value, 4)} pg/mL` : '—';
+    if (elements.lod) {
+      const unit = analysisConcentrationUnit();
+      const suffix = unit || !elements.dashboard?.hasAttribute('data-analysis-batch-id')
+        ? ` ${unit || 'pg/mL'}`
+        : '';
+      elements.lod.textContent = lodResult ? `${formatNumber(lodResult.value, 4)}${suffix}` : '—';
+    }
     if (elements.lodNote) {
       const count = selected.filter(row => row.concentration === 0 && stats.finiteNumber(row[state.metric])).length;
       elements.lodNote.textContent = lodResult
@@ -1241,6 +1293,9 @@
 
   function renderFocusPayload(payload, row) {
     const result = payload && payload.result && typeof payload.result === 'object' ? payload.result : null;
+    const analysisCurve = elements.dashboard?.hasAttribute('data-analysis-batch-id');
+    const curves = analysisCurve ? payload.stored_curves : result?.curves;
+    const curveAlpha = analysisCurve ? payload.stored_alpha : payload.alpha;
     if (elements.focusRun) {
       elements.focusRun.textContent = `${payload.filename || row.filename || '이름 없음'} · 결과 #${payload.run_id ?? row.run_id}`;
     }
@@ -1252,7 +1307,7 @@
     renderFocusIntermediate(result, payload.experimental, payload.derived);
     renderFocusRepairs(payload.repairs);
 
-    if (!result) {
+    if (!result && !curves) {
       const message = payload.error || '반응곡선 결과를 불러올 수 없습니다.';
       if (elements.focusStatus) elements.focusStatus.textContent = message;
       renderNoData(elements.focusRawPlot, '원본 신호', message);
@@ -1260,22 +1315,22 @@
       return;
     }
 
-    const curves = result.curves;
     const charts = root.IndexCalCharts;
     if (charts && typeof charts.renderCurvePair === 'function' && curves) {
       const rendered = charts.renderCurvePair(
         elements.focusRawPlot,
         elements.focusNormalizedPlot,
         curves,
-        payload.alpha,
+        curveAlpha,
         {compact: true},
       );
       if (elements.focusStatus) {
         const dipText = rendered ? rendered.dips.join(' | ') : '';
-        const alpha = stats.finiteNumber(payload.alpha) && payload.alpha > 0
-          ? formatNumber(payload.alpha, 6)
+        const alpha = stats.finiteNumber(curveAlpha) && curveAlpha > 0
+          ? formatNumber(curveAlpha, 6)
           : '이용 불가';
-        elements.focusStatus.textContent = `${focusViewLabel(payload.view)} · 표시 α ${alpha}${dipText ? ` · ${dipText}` : ''}`;
+        const alphaLabel = analysisCurve ? '당시 실제 적용 α' : '표시 α';
+        elements.focusStatus.textContent = `${focusViewLabel(payload.view)} · ${alphaLabel} ${alpha}${dipText ? ` · ${dipText}` : ''}`;
       }
     } else {
       const message = '반응곡선 데이터가 없습니다.';
@@ -1493,6 +1548,7 @@
       dashboard: document.getElementById('dashboard'),
       validationHandoff: document.getElementById('validation-handoff'),
       resultRows: document.getElementById('result-rows'),
+      resultConcentrationHeading: document.getElementById('result-concentration-heading'),
       resultView: document.getElementById('result-view'),
       viewProvenance: document.getElementById('result-view-provenance'),
       methodNote: document.getElementById('dashboard-method-note-text'),
@@ -1503,6 +1559,7 @@
       barChart: document.getElementById('bar-chart'),
       linearityChart: document.getElementById('linearity-chart'),
       statsRows: document.getElementById('stats-rows'),
+      statisticsConcentrationHeading: document.getElementById('statistics-concentration-heading'),
       metricPicker: document.getElementById('metric-picker'),
       r2: document.getElementById('r2'),
       regressionEquation: document.getElementById('regression-equation'),

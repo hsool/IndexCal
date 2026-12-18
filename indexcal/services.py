@@ -1,20 +1,43 @@
 from __future__ import annotations
 
 import copy
+from contextlib import contextmanager
 import hashlib
 import math
 import re
+import secrets
+import sqlite3
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any
+from threading import Event, Lock, Thread
+from time import time
+from typing import Any, Iterator
 
 from flask import current_app
-from sqlalchemy import and_, func, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 from werkzeug.exceptions import Forbidden
 
 from .auth import require_write
+from .basis import get_basis_revision, get_confirmed_basis
+from .basis_rollout import (
+    BasisRolloutConflict,
+    begin_candidate_rollout,
+    replace_legacy_failure,
+    sync_legacy_failure,
+    sync_run_work,
+    sync_slot_work,
+)
+from .batch_manifest import (
+    SlotAttemptConflict,
+    _expected_sha256,
+    _grant_snapshot,
+    _recover_expired_attempt,
+    normalize_manifest_filename,
+    normalize_slot_key,
+)
 from .calc.calibration import calibration_member, group_calibration
 from .calc.experimental import (
     DEFAULT_GAMMA,
@@ -27,12 +50,17 @@ from .calc.logio import ParsedLog, parse_log
 from .db import db_session, write_session
 from .models import (
     AnalysisRun,
+    BasisRollout,
     Batch,
     BatchItem,
+    BatchManifest,
+    BatchManifestSlot,
     BatchSettingPin,
+    BatchSlotAttempt,
     CalibrationMember,
     CalibrationRevision,
     Company,
+    CompanyBasisState,
     DerivedResult,
     ExperimentalIndex,
     NotebookRevision,
@@ -50,6 +78,7 @@ _INTERRUPTED_ERROR = "processing was interrupted by an application restart"
 _AUTHORIZATION_INTERRUPTED_ERROR = (
     "processing was interrupted because write authorization changed"
 )
+_LEASE_INTERRUPTED_ERROR = "processing was interrupted because its lease expired"
 _FILENAME_RE = re.compile(
     r"\ALOG_(?P<serial>\d+)_(?P<channel>CH\d+)_"
     r"(?P<date>\d{8})_(?P<time>\d{6})\.csv\Z"
@@ -85,6 +114,50 @@ class _AnalysisWork:
     calibrated: bool | None
     settings: tuple[_SettingSnapshot, ...]
     member: dict[str, object]
+
+
+@dataclass(slots=True)
+class _ManifestAnalysisWork:
+    company_id: int
+    batch_id: int
+    slot_id: int
+    slot_key: str
+    attempt_id: int
+    lease_owner: str
+    lease_token: str
+    source_id: int
+    run_id: int
+    item_id: int
+    filename: str
+    raw: bytes
+    alpha: float
+    calibrated: bool
+    gamma: float
+    soft_lambda: float
+    method_version: str
+    settings: tuple[_SettingSnapshot, ...]
+    member: dict[str, object]
+
+
+@dataclass(frozen=True, slots=True)
+class SlotAnalysisReceipt:
+    batch_id: int
+    slot_id: int
+    slot_key: str
+    attempt_id: int
+    source_id: int
+    run_id: int
+    status: str
+    created: bool
+
+
+@dataclass(frozen=True, slots=True)
+class SlotLeaseReceipt:
+    batch_id: int
+    slot_id: int
+    attempt_id: int
+    status: str
+    lease_expires_at: float | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -364,19 +437,12 @@ def _resolve_calibration(
     if alpha_mode != "latest":
         raise ValueError("invalid alpha mode")
 
-    revision = db.scalar(
-        select(CalibrationRevision)
-        .where(
-            CalibrationRevision.company_id == company_id,
-            CalibrationRevision.serial == serial,
-            CalibrationRevision.channel == channel,
-        )
-        .order_by(CalibrationRevision.revision.desc())
-        .limit(1)
+    calibration = get_confirmed_basis(db, company_id).calibration_for(
+        serial, channel
     )
-    if revision is None:
+    if calibration is None:
         return 1.0, None, False
-    return revision.alpha, revision.id, True
+    return calibration.alpha, calibration.revision_id, True
 
 
 def _new_source(
@@ -402,16 +468,16 @@ def _new_source(
     )
 
 
-def _default_experimental_candidate(result: object) -> dict[str, object]:
+def _experimental_candidate(
+    result: object, gamma: float, soft_lambda: float
+) -> dict[str, object]:
     try:
-        return compute_experimental_candidate(
-            result, DEFAULT_GAMMA, DEFAULT_SOFT_LAMBDA
-        )
+        return compute_experimental_candidate(result, gamma, soft_lambda)
     except Exception as exc:
         detail = str(exc).strip() or type(exc).__name__
         return {
-            "gamma": DEFAULT_GAMMA,
-            "soft_lambda": DEFAULT_SOFT_LAMBDA,
+            "gamma": gamma,
+            "soft_lambda": soft_lambda,
             "index_k_adjusted": None,
             "index_soft_k": None,
             "soft_k_test": None,
@@ -419,6 +485,10 @@ def _default_experimental_candidate(result: object) -> dict[str, object]:
             "soft_min_r2": None,
             "error": f"Experimental index: {detail}",
         }
+
+
+def _default_experimental_candidate(result: object) -> dict[str, object]:
+    return _experimental_candidate(result, DEFAULT_GAMMA, DEFAULT_SOFT_LAMBDA)
 
 
 def get_default_experimental(
@@ -557,6 +627,7 @@ def _analysis_member(
     batch_id: int | None,
     analyte: str | None,
     notebook: dict[str, object],
+    concentration_unit: str = "pg/mL",
 ) -> dict[str, object]:
     return {
         "id": run.id,
@@ -570,7 +641,7 @@ def _analysis_member(
         "serial": source.serial,
         "channel": source.channel,
         "concentration": run.concentration,
-        "unit": "pg/mL",
+        "unit": concentration_unit,
         "sha256": source.sha256,
         "version": run.version,
         "alpha": run.alpha,
@@ -716,6 +787,7 @@ def _complete_analysis(
                 raise RuntimeError("batch item disappeared during processing")
             item.status = run.status
             item.error = error
+        sync_run_work(db, run_id=run.id)
 
 
 def _interrupt_analysis(run_id: int, item_id: int | None) -> None:
@@ -736,6 +808,7 @@ def _interrupt_analysis(run_id: int, item_id: int | None) -> None:
             if item.status in {"pending", "running"}:
                 item.status = "interrupted"
                 item.error = _AUTHORIZATION_INTERRUPTED_ERROR
+        sync_run_work(db, run_id=run.id)
 
 
 def _execute_analysis(work: _AnalysisWork) -> None:
@@ -766,12 +839,686 @@ def _execute_analysis(work: _AnalysisWork) -> None:
         _interrupt_analysis(work.run_id, work.item_id)
 
 
+def _manifest_lease_seconds() -> float:
+    value = current_app.config.get("MANIFEST_SLOT_LEASE_SECONDS", 300)
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or not 1 <= value <= 24 * 60 * 60
+    ):
+        raise RuntimeError(
+            "MANIFEST_SLOT_LEASE_SECONDS must be between 1 and 86400"
+        )
+    return float(value)
+
+
+def _worker_identity(value: object) -> str:
+    if not isinstance(value, str):
+        raise ValueError("worker_id must be text")
+    worker_id = value.strip()
+    if (
+        not worker_id
+        or len(worker_id) > 128
+        or any(ord(character) < 32 or ord(character) == 127 for character in worker_id)
+    ):
+        raise ValueError("worker_id is invalid")
+    return worker_id
+
+
+class _ManifestLeaseHeartbeat:
+    """Renew one processing token from its own Flask context and DB sessions."""
+
+    def __init__(self, work: _ManifestAnalysisWork) -> None:
+        self._work = work
+        self._app = current_app._get_current_object()
+        self._interval = min(15.0, _manifest_lease_seconds() / 4.0)
+        self._stop = Event()
+        self._lock = Lock()
+        self._interrupted: SlotAnalysisReceipt | None = None
+        self._error: Exception | None = None
+        self._thread = Thread(
+            target=self._run,
+            name=f"indexcal-slot-heartbeat-{work.attempt_id}",
+            daemon=True,
+        )
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._thread.join()
+
+    def interrupted_receipt(self) -> SlotAnalysisReceipt | None:
+        with self._lock:
+            if self._error is not None:
+                raise self._error
+            return self._interrupted
+
+    def _run(self) -> None:
+        # A Flask app context is intentionally created in this thread. Each
+        # renewal opens and closes its own write_session; request/session state
+        # is neither copied nor accessed by the heartbeat.
+        with self._app.app_context():
+            while not self._stop.wait(self._interval):
+                try:
+                    renewed = renew_batch_slot_lease(
+                        self._work.company_id,
+                        self._work.batch_id,
+                        self._work.slot_key,
+                        self._work.attempt_id,
+                        worker_id=self._work.lease_owner,
+                        lease_token=self._work.lease_token,
+                    )
+                except SlotAttemptConflict:
+                    # The final synchronous renewal will report the lost token.
+                    return
+                except OperationalError as exc:
+                    code = getattr(exc.orig, "sqlite_errorcode", None)
+                    if code is not None and code & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                        continue
+                    with self._lock:
+                        self._error = exc
+                    return
+                except Exception as exc:
+                    with self._lock:
+                        self._error = exc
+                    return
+                if renewed.status == "running":
+                    continue
+                interrupted = SlotAnalysisReceipt(
+                    batch_id=self._work.batch_id,
+                    slot_id=self._work.slot_id,
+                    slot_key=self._work.slot_key,
+                    attempt_id=self._work.attempt_id,
+                    source_id=self._work.source_id,
+                    run_id=self._work.run_id,
+                    status=renewed.status,
+                    created=True,
+                )
+                with self._lock:
+                    self._interrupted = interrupted
+                return
+
+
+@contextmanager
+def _manifest_lease_heartbeat(
+    work: _ManifestAnalysisWork,
+) -> Iterator[_ManifestLeaseHeartbeat]:
+    heartbeat = _ManifestLeaseHeartbeat(work)
+    heartbeat.start()
+    try:
+        yield heartbeat
+    finally:
+        heartbeat.stop()
+
+
+def _slot_analysis_receipt(
+    slot: BatchManifestSlot,
+    attempt: BatchSlotAttempt,
+    *,
+    created: bool,
+) -> SlotAnalysisReceipt:
+    if attempt.source_id is None or attempt.run_id is None:
+        raise RuntimeError("manifest slot attempt has no analysis projection")
+    return SlotAnalysisReceipt(
+        batch_id=slot.batch_id,
+        slot_id=slot.id,
+        slot_key=slot.slot_key,
+        attempt_id=attempt.id,
+        source_id=attempt.source_id,
+        run_id=attempt.run_id,
+        status=attempt.status,
+        created=created,
+    )
+
+
+def _interrupt_manifest_attempt(
+    db: Session,
+    slot: BatchManifestSlot,
+    attempt: BatchSlotAttempt,
+    error: str,
+) -> None:
+    if slot.current_attempt_id != attempt.id:
+        raise SlotAttemptConflict("slot current attempt changed")
+    attempt.status = "interrupted"
+    attempt.error = error
+    attempt.lease_owner = None
+    attempt.lease_token = None
+    attempt.lease_expires_at = None
+
+    if attempt.run_id is not None:
+        run = db.get(AnalysisRun, attempt.run_id)
+        if run is None or run.source_id != attempt.source_id:
+            raise RuntimeError("manifest slot attempt analysis run is invalid")
+        if run.status in {"pending", "running"}:
+            run.status = "interrupted"
+            run.result = None
+            run.error = error
+
+    if slot.current_attempt_id == attempt.id:
+        item = db.get(BatchItem, slot.batch_item_id)
+        if item is None or item.batch_id != slot.batch_id:
+            raise RuntimeError("manifest slot batch item is invalid")
+        if item.run_id == attempt.run_id and item.source_id == attempt.source_id:
+            item.status = "interrupted"
+            item.error = error
+    sync_slot_work(db, slot_id=slot.id)
+
+
+def _admit_manifest_slot(
+    company_id: int,
+    batch_id: int,
+    slot_key: str,
+    attempt_id: int,
+    *,
+    filename: str,
+    supplied_sha256: str,
+    raw: bytes,
+    worker_id: str,
+) -> _ManifestAnalysisWork | SlotAnalysisReceipt | str:
+    slot_key = normalize_slot_key(slot_key)
+    filename = normalize_manifest_filename(filename)
+    actual_sha256 = hashlib.sha256(raw).hexdigest()
+    with write_session() as db:
+        require_write(db, company_id)
+        manifest = db.scalar(
+            select(BatchManifest).where(
+                BatchManifest.batch_id == batch_id,
+                BatchManifest.company_id == company_id,
+            )
+        )
+        if manifest is None:
+            raise ValueError("batch manifest not found")
+        batch = db.get(Batch, batch_id)
+        if (
+            batch is None
+            or batch.company_id != company_id
+            or batch.visibility == "deleted"
+        ):
+            raise ValueError("batch manifest not found")
+        slot = db.scalar(
+            select(BatchManifestSlot).where(
+                BatchManifestSlot.batch_id == batch_id,
+                BatchManifestSlot.slot_key == slot_key,
+            )
+        )
+        if slot is None:
+            raise ValueError("batch manifest slot not found")
+        if slot.current_attempt_id != attempt_id:
+            raise SlotAttemptConflict("slot current attempt changed")
+        attempt = db.get(BatchSlotAttempt, attempt_id)
+        if attempt is None or attempt.slot_id != slot.id:
+            raise RuntimeError("manifest slot current attempt is invalid")
+
+        if attempt.status == "succeeded":
+            source = (
+                db.get(SourceLog, attempt.source_id)
+                if attempt.source_id is not None
+                else None
+            )
+            if (
+                source is None
+                or source.filename != filename
+                or source.sha256 != supplied_sha256
+                or source.raw_bytes != raw
+            ):
+                raise SlotAttemptConflict(
+                    "completed slot attempt is bound to different bytes"
+                )
+            return _slot_analysis_receipt(slot, attempt, created=False)
+        if _recover_expired_attempt(
+            db,
+            slot,
+            attempt,
+            recovered_at=time(),
+        ):
+            return "slot attempt deadline expired"
+        if attempt.status != "reserved":
+            raise ValueError("slot attempt is not reserved")
+        if (
+            attempt.source_id is not None
+            or attempt.run_id is not None
+            or attempt.lease_owner is not None
+            or attempt.lease_token is not None
+            or attempt.lease_expires_at is not None
+        ):
+            raise RuntimeError("reserved manifest slot attempt is invalid")
+
+        fingerprint_error = None
+        if filename != slot.filename:
+            fingerprint_error = "uploaded filename does not match the manifest slot"
+        elif supplied_sha256 != actual_sha256:
+            fingerprint_error = "uploaded SHA-256 does not match the measured bytes"
+        elif attempt.generation == 1 and (
+            len(raw) != slot.expected_size
+            or actual_sha256 != slot.expected_sha256
+        ):
+            fingerprint_error = "uploaded bytes do not match the manifest fingerprint"
+        if fingerprint_error is not None:
+            attempt.status = "failed"
+            attempt.error = fingerprint_error
+            item = db.get(BatchItem, slot.batch_item_id)
+            if item is None or item.batch_id != batch_id:
+                raise RuntimeError("manifest slot batch item is invalid")
+            item.status = "failed"
+            item.error = fingerprint_error
+            sync_slot_work(db, slot_id=slot.id)
+            return fingerprint_error
+
+        basename, serial, channel = _filename_identity(filename)
+        basis = get_basis_revision(
+            db, company_id=company_id, basis_id=manifest.basis_id
+        )
+        if basis.method_version != METHOD_VERSION:
+            raise RuntimeError("pinned basis method version is not supported")
+        calibration = basis.calibration_for(serial, channel)
+        effective_alpha = calibration.alpha if calibration is not None else 1.0
+        revision_id = (
+            calibration.revision_id if calibration is not None else None
+        )
+        alpha_mode = "history" if calibration is not None else "off"
+        credential_epoch, grant_expires_at = _grant_snapshot()
+        lease_token = secrets.token_urlsafe(32)
+        lease_expires_at = min(
+            time() + _manifest_lease_seconds(),
+            grant_expires_at,
+        )
+
+        source = SourceLog(
+            company_id=company_id,
+            batch_id=batch_id,
+            filename=basename,
+            serial=serial,
+            channel=channel,
+            raw_bytes=raw,
+            sha256=actual_sha256,
+            observed_start=None,
+            observed_end=None,
+            concentration=slot.concentration,
+            profile_id=None,
+        )
+        db.add(source)
+        db.flush()
+        run = AnalysisRun(
+            source_id=source.id,
+            company_id=company_id,
+            parent_id=None,
+            profile_id=None,
+            profile_name=None,
+            alpha=effective_alpha,
+            alpha_mode=alpha_mode,
+            revision_id=revision_id,
+            concentration=slot.concentration,
+            version=PRODUCER_VERSION,
+            repairs=[],
+            result=None,
+            status="running",
+            error=None,
+        )
+        db.add(run)
+        db.flush()
+        item = db.get(BatchItem, slot.batch_item_id)
+        if item is None or item.batch_id != batch_id:
+            raise RuntimeError("manifest slot batch item is invalid")
+        item.filename = slot.filename
+        item.source_id = source.id
+        item.run_id = run.id
+        item.status = "running"
+        item.error = None
+        attempt.status = "running"
+        attempt.credential_epoch = credential_epoch
+        attempt.grant_expires_at = grant_expires_at
+        attempt.lease_owner = worker_id
+        attempt.lease_token = lease_token
+        attempt.lease_expires_at = lease_expires_at
+        attempt.source_id = source.id
+        attempt.run_id = run.id
+        attempt.error = None
+        sync_slot_work(db, slot_id=slot.id)
+
+        setting_pin, pinned_settings = _pin_batch_settings(
+            db, batch, manifest.analyte
+        )
+        notebook_snapshot = _notebook_snapshot(db, batch_id)
+        member = _analysis_member(
+            run,
+            source,
+            batch_id=batch_id,
+            analyte=setting_pin.analyte,
+            notebook=notebook_snapshot,
+            concentration_unit=slot.concentration_unit,
+        )
+        return _ManifestAnalysisWork(
+            company_id=company_id,
+            batch_id=batch_id,
+            slot_id=slot.id,
+            slot_key=slot.slot_key,
+            attempt_id=attempt.id,
+            lease_owner=worker_id,
+            lease_token=lease_token,
+            source_id=source.id,
+            run_id=run.id,
+            item_id=item.id,
+            filename=basename,
+            raw=raw,
+            alpha=effective_alpha,
+            calibrated=calibration is not None,
+            gamma=basis.gamma,
+            soft_lambda=basis.soft_lambda,
+            method_version=basis.method_version,
+            settings=pinned_settings,
+            member=member,
+        )
+
+
+def renew_batch_slot_lease(
+    company_id: int,
+    batch_id: int,
+    slot_key: str,
+    attempt_id: int,
+    *,
+    worker_id: str,
+    lease_token: str,
+) -> SlotLeaseReceipt:
+    """Renew only a live current processing token without extending its grant."""
+    parsed_company_id = _positive_id(company_id, "company_id")
+    parsed_batch_id = _positive_id(batch_id, "batch_id")
+    parsed_attempt_id = _positive_id(attempt_id, "attempt_id")
+    normalized_slot_key = normalize_slot_key(slot_key)
+    normalized_worker_id = _worker_identity(worker_id)
+    if not isinstance(lease_token, str) or not lease_token or len(lease_token) > 128:
+        raise ValueError("lease_token is invalid")
+
+    with write_session() as db:
+        renewed_at = time()
+        manifest = db.scalar(
+            select(BatchManifest).where(
+                BatchManifest.batch_id == parsed_batch_id,
+                BatchManifest.company_id == parsed_company_id,
+            )
+        )
+        if manifest is None:
+            raise ValueError("batch manifest not found")
+        slot = db.scalar(
+            select(BatchManifestSlot).where(
+                BatchManifestSlot.batch_id == parsed_batch_id,
+                BatchManifestSlot.slot_key == normalized_slot_key,
+            )
+        )
+        if slot is None:
+            raise ValueError("batch manifest slot not found")
+        if slot.current_attempt_id != parsed_attempt_id:
+            raise SlotAttemptConflict("slot current attempt changed")
+        attempt = db.get(BatchSlotAttempt, parsed_attempt_id)
+        if attempt is None or attempt.slot_id != slot.id:
+            raise RuntimeError("manifest slot current attempt is invalid")
+        if (
+            attempt.status != "running"
+            or attempt.lease_owner != normalized_worker_id
+            or attempt.lease_token is None
+            or not secrets.compare_digest(attempt.lease_token, lease_token)
+        ):
+            raise SlotAttemptConflict("slot attempt lease changed")
+
+        company = db.get(Company, parsed_company_id)
+        if company is None:
+            raise RuntimeError("manifest slot company disappeared during processing")
+        if (
+            company.credential_epoch != attempt.credential_epoch
+            or attempt.grant_expires_at <= renewed_at
+        ):
+            _interrupt_manifest_attempt(
+                db, slot, attempt, _AUTHORIZATION_INTERRUPTED_ERROR
+            )
+        elif _recover_expired_attempt(
+            db,
+            slot,
+            attempt,
+            recovered_at=renewed_at,
+        ):
+            pass
+        else:
+            attempt.lease_expires_at = min(
+                renewed_at + _manifest_lease_seconds(),
+                attempt.grant_expires_at,
+            )
+        return SlotLeaseReceipt(
+            batch_id=parsed_batch_id,
+            slot_id=slot.id,
+            attempt_id=attempt.id,
+            status=attempt.status,
+            lease_expires_at=attempt.lease_expires_at,
+        )
+
+
+def _renew_manifest_work(
+    work: _ManifestAnalysisWork,
+) -> SlotAnalysisReceipt | None:
+    renewed = renew_batch_slot_lease(
+        work.company_id,
+        work.batch_id,
+        work.slot_key,
+        work.attempt_id,
+        worker_id=work.lease_owner,
+        lease_token=work.lease_token,
+    )
+    if renewed.status == "running":
+        return None
+    return SlotAnalysisReceipt(
+        batch_id=work.batch_id,
+        slot_id=work.slot_id,
+        slot_key=work.slot_key,
+        attempt_id=work.attempt_id,
+        source_id=work.source_id,
+        run_id=work.run_id,
+        status=renewed.status,
+        created=True,
+    )
+
+
+def _publish_manifest_analysis(
+    work: _ManifestAnalysisWork,
+    *,
+    parsed: ParsedLog | None,
+    result: dict[str, object] | None,
+    error: str | None,
+    experimental: dict[str, object] | None,
+    derived: tuple[_DerivedSnapshot, ...],
+) -> SlotAnalysisReceipt:
+    with write_session() as db:
+        completed_at = time()
+        slot = db.get(BatchManifestSlot, work.slot_id)
+        attempt = db.get(BatchSlotAttempt, work.attempt_id)
+        if slot is None or slot.batch_id != work.batch_id:
+            raise RuntimeError("manifest slot disappeared during processing")
+        if attempt is None or attempt.slot_id != slot.id:
+            raise RuntimeError("manifest slot attempt disappeared during processing")
+        if slot.current_attempt_id != attempt.id:
+            raise SlotAttemptConflict("slot current attempt changed")
+        if (
+            attempt.status != "running"
+            or attempt.lease_owner != work.lease_owner
+            or attempt.lease_token != work.lease_token
+            or attempt.source_id != work.source_id
+            or attempt.run_id != work.run_id
+        ):
+            raise SlotAttemptConflict("slot attempt lease changed")
+
+        company = db.get(Company, work.company_id)
+        if company is None:
+            raise RuntimeError("manifest slot company disappeared during processing")
+        if (
+            company.credential_epoch != attempt.credential_epoch
+            or attempt.grant_expires_at <= completed_at
+        ):
+            _interrupt_manifest_attempt(
+                db, slot, attempt, _AUTHORIZATION_INTERRUPTED_ERROR
+            )
+            return _slot_analysis_receipt(slot, attempt, created=True)
+        if (
+            attempt.lease_expires_at is None
+            or attempt.lease_expires_at <= completed_at
+        ):
+            _interrupt_manifest_attempt(
+                db, slot, attempt, _LEASE_INTERRUPTED_ERROR
+            )
+            return _slot_analysis_receipt(slot, attempt, created=True)
+
+        source = db.get(SourceLog, work.source_id)
+        run = db.get(AnalysisRun, work.run_id)
+        item = db.get(BatchItem, work.item_id)
+        if (
+            source is None
+            or source.company_id != work.company_id
+            or source.batch_id != work.batch_id
+            or run is None
+            or run.source_id != source.id
+            or run.company_id != work.company_id
+            or run.status != "running"
+            or item is None
+            or item.batch_id != work.batch_id
+            or item.source_id != source.id
+            or item.run_id != run.id
+        ):
+            raise RuntimeError("manifest analysis projection changed")
+
+        if parsed is not None:
+            source.observed_start = parsed.observed_start
+            source.observed_end = parsed.observed_end
+            run.repairs = parsed.repairs
+        status = "succeeded" if error is None else "failed"
+        run.status = status
+        run.result = result
+        run.error = error
+        if error is None:
+            if result is None or experimental is None:
+                raise RuntimeError("successful analysis has no calculated result")
+            db.add(
+                ExperimentalIndex(
+                    run_id=run.id,
+                    method_version=work.method_version,
+                    **experimental,
+                )
+            )
+            for calculated in derived:
+                db.add(
+                    DerivedResult(
+                        setting_id=calculated.setting_id,
+                        run_id=run.id,
+                        copy_id=None,
+                        value=calculated.value,
+                        error=calculated.error,
+                        details=calculated.details,
+                    )
+                )
+        item.status = status
+        item.error = error
+        attempt.status = status
+        attempt.error = error
+        attempt.lease_owner = None
+        attempt.lease_token = None
+        attempt.lease_expires_at = None
+        sync_slot_work(db, slot_id=slot.id)
+        return _slot_analysis_receipt(slot, attempt, created=True)
+
+
+def fill_batch_slot(
+    company_id: int,
+    batch_id: int,
+    slot_key: str,
+    attempt_id: int,
+    *,
+    filename: str,
+    sha256: str,
+    raw: bytes,
+    worker_id: str = "inline",
+) -> SlotAnalysisReceipt:
+    """Store and analyze the current immutable manifest-slot attempt."""
+    parsed_company_id = _positive_id(company_id, "company_id")
+    parsed_batch_id = _positive_id(batch_id, "batch_id")
+    parsed_attempt_id = _positive_id(attempt_id, "attempt_id")
+    normalized_slot_key = normalize_slot_key(slot_key)
+    normalized_filename = normalize_manifest_filename(filename)
+    supplied_sha256 = _expected_sha256(sha256)
+    checked = _bounded_entries(
+        [{"filename": normalized_filename, "raw": raw}]
+    )
+    normalized_worker_id = _worker_identity(worker_id)
+
+    admitted = _admit_manifest_slot(
+        parsed_company_id,
+        parsed_batch_id,
+        normalized_slot_key,
+        parsed_attempt_id,
+        filename=normalized_filename,
+        supplied_sha256=supplied_sha256,
+        raw=checked[0]["raw"],
+        worker_id=normalized_worker_id,
+    )
+    if isinstance(admitted, SlotAnalysisReceipt):
+        return admitted
+    if isinstance(admitted, str):
+        raise ValueError(admitted)
+    work = admitted
+
+    with _manifest_lease_heartbeat(work) as heartbeat:
+        parsed_log = None
+        try:
+            parsed_log = parse_log(
+                work.filename,
+                work.raw,
+                max_rows=int(current_app.config["MAX_ROWS"]),
+            )
+        except Exception as exc:
+            result = None
+            error = _safe_error(exc)
+            experimental = None
+            derived: tuple[_DerivedSnapshot, ...] = ()
+        else:
+            try:
+                result = analyze(
+                    parsed_log,
+                    alpha=work.alpha,
+                    calibrated=work.calibrated,
+                )
+            except Exception as exc:
+                result = None
+                error = _safe_error(exc)
+                experimental = None
+                derived = ()
+            else:
+                error = None
+                experimental = _experimental_candidate(
+                    result, work.gamma, work.soft_lambda
+                )
+                derived = _evaluate_pinned_settings(
+                    work, result, experimental
+                )
+
+    interrupted = heartbeat.interrupted_receipt()
+    if interrupted is not None:
+        return interrupted
+    interrupted = _renew_manifest_work(work)
+    if interrupted is not None:
+        return interrupted
+    return _publish_manifest_analysis(
+        work,
+        parsed=parsed_log,
+        result=result,
+        error=error,
+        experimental=experimental,
+        derived=derived,
+    )
+
+
 def _batch_memo(value: str, current: str = "") -> str:
     return validate_batch_memo(value, current)
 
 
 def _batch_has_active_work(db: Session, batch_id: int) -> bool:
-    active_statuses = ("pending", "running")
+    active_statuses = ("reserved", "pending", "running")
     active_item_id = db.scalar(
         select(BatchItem.id)
         .where(
@@ -930,11 +1677,16 @@ def upload_analysis(
                 raise ValueError("batch does not belong to the company")
             if batch.visibility == "deleted":
                 raise ValueError("batch not found")
+            if db.get(BatchManifest, batch.id) is not None:
+                raise ValueError(
+                    "manifest batches accept files only through their reserved slots"
+                )
 
         notebook_snapshot = _notebook_snapshot(db, batch.id)
         setting_pin, pinned_settings = _pin_batch_settings(db, batch, notebook_snapshot["analyte"])
 
         retry_items: dict[int, BatchItem] = {}
+        retry_inputs: dict[int, tuple[int | None, int | None]] = {}
         for entry in prepared:
             if entry.retry_item_id is None:
                 continue
@@ -944,6 +1696,7 @@ def upload_analysis(
             if item.status not in {"failed", "interrupted"}:
                 raise ValueError("retry item must be failed or interrupted")
             retry_items[item.id] = item
+            retry_inputs[item.id] = (item.source_id, item.run_id)
 
         max_batch_items = int(
             current_app.config.get("MAX_BATCH_ITEMS", 500)
@@ -982,6 +1735,16 @@ def upload_analysis(
                     error=entry.error,
                 )
                 admitted_item_ids.append(item.id)
+                if retry_item is None:
+                    sync_legacy_failure(db, batch_item_id=item.id)
+                else:
+                    previous_source_id, previous_run_id = retry_inputs[item.id]
+                    replace_legacy_failure(
+                        db,
+                        batch_item_id=item.id,
+                        previous_source_id=previous_source_id,
+                        previous_run_id=previous_run_id,
+                    )
                 continue
 
             source = _new_source(
@@ -1017,6 +1780,16 @@ def upload_analysis(
                     error=str(exc),
                 )
                 admitted_item_ids.append(item.id)
+                if retry_item is None:
+                    sync_legacy_failure(db, batch_item_id=item.id)
+                else:
+                    previous_source_id, previous_run_id = retry_inputs[item.id]
+                    replace_legacy_failure(
+                        db,
+                        batch_item_id=item.id,
+                        previous_source_id=previous_source_id,
+                        previous_run_id=previous_run_id,
+                    )
                 continue
             initial_status = "failed" if entry.error is not None else "pending"
             run = AnalysisRun(
@@ -1048,6 +1821,15 @@ def upload_analysis(
                 error=entry.error,
             )
             admitted_item_ids.append(item.id)
+            if retry_item is not None:
+                previous_source_id, previous_run_id = retry_inputs[item.id]
+                replace_legacy_failure(
+                    db,
+                    batch_item_id=item.id,
+                    previous_source_id=previous_source_id,
+                    previous_run_id=previous_run_id,
+                )
+            sync_run_work(db, run_id=run.id)
             if entry.parsed is not None:
                 work_items.append(
                     _AnalysisWork(
@@ -1115,6 +1897,8 @@ def reanalyze(
                 or batch.visibility == "deleted"
             ):
                 raise ValueError("analysis source is unavailable")
+            if db.get(BatchManifest, batch.id) is not None:
+                raise ValueError("manifest batch analyses cannot be reanalyzed")
         notebook_snapshot = _notebook_snapshot(db, source.batch_id)
         analyte = notebook_snapshot["analyte"]
         pinned_settings = (
@@ -1154,6 +1938,7 @@ def reanalyze(
         db.add(child)
         db.flush()
         child_id = child.id
+        sync_run_work(db, run_id=child.id)
         filename = source.filename
         raw = source.raw_bytes
         member_snapshot = _analysis_member(
@@ -1179,6 +1964,7 @@ def reanalyze(
                 require_write(db, child.company_id)
                 child.status = "failed"
                 child.error = _safe_error(exc)
+                sync_run_work(db, run_id=child.id)
         except Forbidden:
             _interrupt_analysis(child_id, None)
         return child_id
@@ -1237,6 +2023,26 @@ def _next_revision(
     return int(current or 0) + 1
 
 
+def _require_candidate_rollout_available(
+    db: Session, *, company_id: int
+) -> None:
+    state = db.get(CompanyBasisState, company_id)
+    if state is None or db.get(Company, company_id) is None:
+        raise BasisRolloutConflict("company basis state is missing")
+    if state.comparison_ready != 1:
+        raise BasisRolloutConflict("initial comparison backfill is still in progress")
+    if state.candidate_basis_id is not None:
+        raise BasisRolloutConflict("company already has a candidate basis")
+    active = db.scalar(
+        select(BasisRollout.target_basis_id).where(
+            BasisRollout.company_id == company_id,
+            BasisRollout.status != "cutover",
+        )
+    )
+    if active is not None:
+        raise BasisRolloutConflict("company already has a rollout in progress")
+
+
 def publish_manual(
     company_id: int,
     profile_id: int | None,
@@ -1245,7 +2051,7 @@ def publish_manual(
     alpha: float,
     reason: str = "",
 ) -> int:
-    """Append a manual calibration revision for one device channel."""
+    """Approve a manual calibration and its whole-history candidate atomically."""
     company_id = _positive_id(company_id, "company_id")
     profile_id = _optional_positive_id(profile_id, "profile_id")
     serial, channel = _validate_device_key(serial, channel)
@@ -1257,6 +2063,7 @@ def publish_manual(
     with write_session() as db:
         require_write(db, company_id)
         _validate_company_profile(db, company_id, profile_id)
+        _require_candidate_rollout_available(db, company_id=company_id)
         record = CalibrationRevision(
             company_id=company_id,
             serial=serial,
@@ -1274,6 +2081,11 @@ def publish_manual(
         )
         db.add(record)
         db.flush()
+        begin_candidate_rollout(
+            db,
+            company_id=company_id,
+            actor="manual-calibration",
+        )
         return record.id
 
 
@@ -1282,7 +2094,7 @@ def publish_blank(
     profile_id: int | None,
     entries: list[dict[str, Any]],
 ) -> list[int]:
-    """Publish one calibration revision per device channel from blank logs."""
+    """Approve blank calibrations and one whole-history candidate atomically."""
     company_id = _positive_id(company_id, "company_id")
     profile_id = _optional_positive_id(profile_id, "profile_id")
     checked = _bounded_entries(entries)
@@ -1323,6 +2135,7 @@ def publish_blank(
     with write_session() as db:
         require_write(db, company_id)
         _validate_company_profile(db, company_id, profile_id)
+        _require_candidate_rollout_available(db, company_id=company_id)
         for (serial, channel), members in grouped.items():
             aggregate = aggregates[(serial, channel)]
             revision = CalibrationRevision(
@@ -1365,7 +2178,33 @@ def publish_blank(
                         result=provenance,
                     )
                 )
+        begin_candidate_rollout(
+            db,
+            company_id=company_id,
+            actor="blank-calibration",
+        )
     return revision_ids
+
+
+def publish_basis_parameters(
+    company_id: int,
+    *,
+    gamma: float,
+    soft_lambda: float,
+) -> int:
+    """Approve explicit gamma and lambda values as one whole-history candidate."""
+    company_id = _positive_id(company_id, "company_id")
+    with write_session() as db:
+        require_write(db, company_id)
+        _require_candidate_rollout_available(db, company_id=company_id)
+        rollout = begin_candidate_rollout(
+            db,
+            company_id=company_id,
+            actor="basis-parameters",
+            gamma=gamma,
+            soft_lambda=soft_lambda,
+        )
+        return rollout.target_basis_id
 
 
 def set_concentration(source_id: int, value: float | None) -> None:
@@ -1385,6 +2224,10 @@ def set_concentration(source_id: int, value: float | None) -> None:
                 or batch.visibility == "deleted"
             ):
                 raise ValueError("source log not found")
+            if db.get(BatchManifest, batch.id) is not None:
+                raise ValueError(
+                    "manifest slot concentrations are immutable"
+                )
         source.concentration = concentration
 
 
@@ -1434,39 +2277,149 @@ def backfill_experimental_indices() -> None:
         last_run_id = snapshots[-1][0]
 
 
+def recover_expired_manifest_attempts_page(
+    db: Session,
+    *,
+    recovered_at: float,
+    company_id: int | None = None,
+    limit: int = 100,
+) -> int:
+    """Interrupt one bounded page of expired current manifest attempts."""
+    if (
+        isinstance(recovered_at, bool)
+        or not isinstance(recovered_at, (int, float))
+        or not math.isfinite(recovered_at)
+        or recovered_at <= 0
+    ):
+        raise ValueError("recovered_at must be a positive finite timestamp")
+    if company_id is not None and (
+        isinstance(company_id, bool)
+        or not isinstance(company_id, int)
+        or company_id <= 0
+    ):
+        raise ValueError("company_id must be a positive integer")
+    if (
+        isinstance(limit, bool)
+        or not isinstance(limit, int)
+        or not 1 <= limit <= 100
+    ):
+        raise ValueError("limit must be an integer from 1 to 100")
+
+    filters = [
+        BatchManifestSlot.current_attempt_id == BatchSlotAttempt.id,
+        or_(
+            and_(
+                BatchSlotAttempt.status == "reserved",
+                BatchSlotAttempt.receive_expires_at <= recovered_at,
+            ),
+            and_(
+                BatchSlotAttempt.status.in_(("pending", "running")),
+                BatchSlotAttempt.lease_expires_at.is_not(None),
+                BatchSlotAttempt.lease_expires_at <= recovered_at,
+            ),
+        ),
+    ]
+    if company_id is not None:
+        filters.append(BatchManifest.company_id == company_id)
+    attempts = db.scalars(
+        select(BatchSlotAttempt)
+        .join(
+            BatchManifestSlot,
+            BatchManifestSlot.id == BatchSlotAttempt.slot_id,
+        )
+        .join(
+            BatchManifest,
+            BatchManifest.batch_id == BatchManifestSlot.batch_id,
+        )
+        .where(*filters)
+        .order_by(BatchSlotAttempt.id)
+        .limit(limit)
+    ).all()
+    recovered = 0
+    for attempt in attempts:
+        slot = db.get(BatchManifestSlot, attempt.slot_id)
+        if slot is None:
+            raise RuntimeError("manifest slot attempt references a missing slot")
+        if _recover_expired_attempt(
+            db,
+            slot,
+            attempt,
+            recovered_at=float(recovered_at),
+        ):
+            recovered += 1
+    return recovered
+
+
+def recover_expired_manifest_attempts(
+    *, company_id: int | None = None, limit: int = 100
+) -> int:
+    """Interrupt a bounded company-scoped page of expired manifest attempts."""
+    with write_session() as db:
+        recovered_at = time()
+        return recover_expired_manifest_attempts_page(
+            db,
+            recovered_at=recovered_at,
+            company_id=company_id,
+            limit=limit,
+        )
+
+
 def recover_interrupted() -> None:
-    """Mark incomplete work interrupted without attempting it a second time."""
-    # Startup recovery is an internal operation: no request session exists from
-    # which require_write could obtain a company grant.
+    """Interrupt incomplete legacy work during an explicit upgrade operation."""
     with write_session() as db:
         runs = db.scalars(
-            select(AnalysisRun).where(
-                AnalysisRun.status.in_(("pending", "running"))
+            select(AnalysisRun)
+            .join(SourceLog, SourceLog.id == AnalysisRun.source_id)
+            .outerjoin(
+                BatchManifest,
+                BatchManifest.batch_id == SourceLog.batch_id,
+            )
+            .where(
+                AnalysisRun.status.in_(("pending", "running")),
+                BatchManifest.batch_id.is_(None),
             )
         ).all()
         for run in runs:
             run.status = "interrupted"
             run.result = None
             run.error = _INTERRUPTED_ERROR
+            sync_run_work(db, run_id=run.id)
 
         items = db.scalars(
-            select(BatchItem).where(
-                BatchItem.status.in_(("pending", "running"))
+            select(BatchItem)
+            .outerjoin(
+                BatchManifest,
+                BatchManifest.batch_id == BatchItem.batch_id,
+            )
+            .where(
+                BatchItem.status.in_(("pending", "running")),
+                BatchManifest.batch_id.is_(None),
             )
         ).all()
         for item in items:
             item.status = "interrupted"
             item.error = _INTERRUPTED_ERROR
+            if item.run_id is None:
+                sync_legacy_failure(db, batch_item_id=item.id)
+            else:
+                sync_run_work(db, run_id=item.run_id)
 
 
 __all__ = [
     "backfill_experimental_indices",
     "create_analysis_batch",
+    "fill_batch_slot",
     "get_default_experimental",
     "publish_blank",
+    "publish_basis_parameters",
     "publish_manual",
     "reanalyze",
+    "recover_expired_manifest_attempts",
+    "recover_expired_manifest_attempts_page",
     "recover_interrupted",
+    "renew_batch_slot_lease",
+    "SlotAnalysisReceipt",
+    "SlotLeaseReceipt",
     "set_batch_memo",
     "set_batch_visibility",
     "set_concentration",

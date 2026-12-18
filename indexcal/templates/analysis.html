@@ -2,6 +2,7 @@
 {% import 'notebook_panel.html' as notebook %}
 {% block title %}LOG 분석 · IndexCal{% endblock %}
 {% block content %}
+<div class="analysis-workspace">
 <div class="toolbar page-toolbar">
   <h1>LOG 분석</h1>
   <span id="batch-label" class="muted">
@@ -20,68 +21,154 @@
     {% endfor %}
   </select>
   {% if writable %}
-    <button type="button" id="new-upload" class="secondary">새 분석</button>
+    <button type="button" id="new-upload" class="secondary"
+            data-new-url="{{ url_for('web.analysis', company_id=company.id) }}">새 분석</button>
   {% endif %}
 </div>
+
+<section class="panel" id="basis-status">
+  <div class="panel-head">
+    <h2>계산 기준 상태</h2>
+    {% if basis.initializing %}
+      <span class="chip">초기 비교 미준비</span>
+    {% elif basis.candidate %}
+      <span class="chip">후보 재계산 중</span>
+    {% else %}
+      <span class="chip">확정 기준 사용 중</span>
+    {% endif %}
+    <span class="spacer"></span>
+    {% if writable %}
+      <a class="button secondary" href="{{ url_for('web.company', company_id=company.id, _anchor='basis-rollout') }}">연구실 설정</a>
+    {% endif %}
+  </div>
+  {% if basis.initializing %}
+    <p>
+      <strong>초기 판본 #{{ basis.confirmed.id }} · r{{ basis.confirmed.revision }}</strong>
+      <span class="muted">γ {{ basis.confirmed.gamma }} · λ {{ basis.confirmed.soft_lambda }} · 비교 미준비</span>
+    </p>
+    <p class="notice">초기 백필 완료 전 종전 저장 수치는 당시 상세일 뿐 현재 확정값이 아닙니다.</p>
+  {% else %}
+    <p>
+      <strong>활성 확정 판본 #{{ basis.confirmed.id }} · r{{ basis.confirmed.revision }}</strong>
+      <span class="muted">γ {{ basis.confirmed.gamma }} · λ {{ basis.confirmed.soft_lambda }}</span>
+    </p>
+  {% endif %}
+  {% if basis.candidate %}
+    <p>
+      <strong>진행 후보 판본 #{{ basis.candidate.id }} · r{{ basis.candidate.revision }}</strong>
+      <span class="muted">γ {{ basis.candidate.gamma }} · λ {{ basis.candidate.soft_lambda }}</span>
+    </p>
+    <p class="muted">전환 완료 전까지 화면과 신규 배치는 활성 확정 판본을 사용합니다.</p>
+  {% else %}
+    <p class="muted">진행 후보 없음</p>
+  {% endif %}
+  {% if basis.lock_reason %}<p class="notice">{{ basis.lock_reason }}</p>{% endif %}
+  {% if basis.progress %}
+    <p>
+      <strong>진행 상태</strong>
+      {{ '초기 백필' if basis.progress.kind == 'initial' else '후보 재계산' }}
+      · {{ '이력 열거 중' if basis.progress.status == 'enumerating' else '재계산 및 전환 대기' }}
+    </p>
+    {% if basis.progress.counts %}
+      <p>
+        {% for item in basis.progress.counts %}<span class="chip">{{ item.label }} {{ item.count }}</span>{% endfor %}
+      </p>
+    {% endif %}
+    {% if basis.progress.failure_counts %}
+      <p>
+        <strong>표준 실패 범주</strong>
+        {% for item in basis.progress.failure_counts %}
+          <span class="chip">{{ item.label }} <code>{{ item.code }}</code> · {{ item.count }}건</span>
+        {% endfor %}
+      </p>
+    {% else %}
+      <p class="muted">표준 실패 범주에 해당하는 항목 없음</p>
+    {% endif %}
+    <p class="notice">재계산 중에도 새 분석 업로드가 가능하며 완료 후 다음 요청부터 새 확정 판본을 사용합니다.</p>
+  {% endif %}
+  {% if basis.confirmed_failure_counts and not basis.initializing %}
+    <p>
+      <strong>활성 확정 판본 처리 불가</strong>
+      {% for item in basis.confirmed_failure_counts %}
+        <span class="chip">{{ item.label }} <code>{{ item.code }}</code> · {{ item.count }}건</span>
+      {% endfor %}
+    </p>
+    <p class="muted">현재 조회 권한 범위의 종결 사유 집계이며 개별 오류 상세는 공개하지 않습니다.</p>
+  {% endif %}
+</section>
 
 {% if writable %}
   <details class="panel upload-panel" id="upload-panel" {% if not batch %}open{% endif %}>
     <summary class="panel-head">LOG 입력 · 분석 대기열</summary>
     <form id="upload-form"
           method="post"
-          action="{{ url_for('web.create_batch', company_id=company.id) }}"
+          action="{{ url_for('web.batch_manifests', company_id=company.id) }}"
           enctype="multipart/form-data"
-          data-create-url="{{ url_for('web.create_batch', company_id=company.id) }}"
+          data-accept-url="{{ url_for('web.batch_manifests', company_id=company.id) }}"
+          data-lookup-url="{{ url_for('web.batch_manifests', company_id=company.id) }}"
+          data-company-id="{{ company.id }}"
           data-batch-id="{{ batch.id if batch is defined and batch else '' }}"
-          data-items-url-template="{{ url_for('web.batch_items', batch_id=0) }}">
+          data-manifest-url-template="{{ url_for('web.batch_manifest', batch_id=0) }}"
+          data-fill-url-template="{{ url_for('web.fill_manifest_slot', batch_id=0) }}"
+          data-retry-url-template="{{ url_for('web.retry_manifest_slot', batch_id=0) }}">
       <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-      {{ notebook.upload_panel(company) }}
-      <div class="panel-body upload-controls">
-        <div id="drop-zone" class="drop-zone">
-          <div>
-            <strong>LOG 파일 추가</strong>
-            <span class="muted">드래그하거나 파일을 선택하세요. 여러 CSV를 한 배치로 분석합니다.</span>
+      <div class="analysis-intake-grid">
+        <div class="analysis-notebook-pane">
+          {{ notebook.upload_panel(company) }}
+        </div>
+        <section class="analysis-concentration-pane" aria-labelledby="analysis-concentration-heading">
+          <div class="panel-head">
+            <h3 id="analysis-concentration-heading">파일별 농도와 단위</h3>
+            <span class="muted">0을 포함한 각 시료의 실제 농도를 입력하세요.</span>
           </div>
-          <label class="button secondary file-picker" for="log-files">파일 선택</label>
-          <input class="visually-hidden" type="file" name="files" id="log-files"
-                 accept=".csv,text/csv" multiple>
-        </div>
-        <div class="bulk-options">
-          <label for="bulk-concentration">일괄 농도 (pg/mL)</label>
-          <input id="bulk-concentration" type="number" min="0" step="any" inputmode="decimal">
-          <button type="button" id="apply-concentration" class="secondary">편집 가능한 파일 전체에 적용</button>
-        </div>
-      </div>
-      <div class="panel-head queue-head">
-        <strong>업로드 대기열</strong>
-        <span id="upload-count" class="muted">0개 파일</span>
-        <span class="muted">추가 묶음별 자동 정렬</span>
-        <span class="spacer"></span>
-        <button type="button" id="sort-queue" class="secondary" disabled title="기기 번호, 채널, 파일 시각 순으로 전체 대기열 정렬">전체 정렬</button>
-        <button type="button" id="retry-failed" class="secondary" disabled>실패 항목 재시도</button>
-        <button type="submit" id="analysis-submit">분석 실행</button>
-      </div>
-      <div class="table-wrap queue-table">
-        <table>
-          <thead>
-            <tr>
-              <th>파일</th>
-              <th>기기 · 채널</th>
-              <th class="num">크기</th>
-              <th class="num">농도</th>
-              <th>보정 방식</th>
-              <th>보정 이력</th>
-              <th class="num">수동 α</th>
-              <th>상태</th>
-              <th><span class="visually-hidden">제거</span></th>
-            </tr>
-          </thead>
-          <tbody id="file-options"></tbody>
-        </table>
-      </div>
-      <div class="upload-state">
-        <progress id="upload-progress" max="100" value="0">0%</progress>
-        <span id="upload-status" class="muted" role="status" aria-live="polite">파일을 추가하세요.</span>
+          <p class="panel-body muted">분석 대상·단위·전체 파일 메타데이터는 최초 접수에 고정됩니다. 연구노트는 선택입니다.</p>
+          <div class="panel-body upload-controls">
+            <div id="drop-zone" class="drop-zone">
+              <div>
+                <strong>LOG 파일 추가</strong>
+                <span class="muted">드래그하거나 파일을 선택하세요. 접수 후 예약 슬롯만 채웁니다.</span>
+              </div>
+              <label class="button secondary file-picker" for="log-files">파일 선택</label>
+              <input class="visually-hidden" type="file" name="files" id="log-files"
+                     accept=".csv,text/csv" multiple>
+            </div>
+            <div class="bulk-options">
+              <label for="bulk-concentration">일괄 농도</label>
+              <input id="bulk-concentration" type="number" min="0" step="any" inputmode="decimal">
+              <button type="button" id="apply-concentration" class="secondary">편집 가능한 파일 전체에 적용</button>
+              <label for="concentration-unit">필수 농도 단위</label>
+              <input id="concentration-unit" type="text" value="pg/mL" maxlength="120" required>
+            </div>
+          </div>
+          <div class="panel-head queue-head">
+            <strong>업로드 대기열</strong>
+            <span id="upload-count" class="muted">0개 파일</span>
+            <span class="muted">추가 묶음별 자동 정렬</span>
+            <span class="spacer"></span>
+            <button type="button" id="sort-queue" class="secondary" disabled title="기기 번호, 채널, 파일 시각 순으로 전체 대기열 정렬">전체 정렬</button>
+            <button type="button" id="retry-failed" class="secondary" disabled>실패 항목 재시도</button>
+            <button type="submit" id="analysis-submit">분석 실행</button>
+          </div>
+          <div class="table-wrap queue-table">
+            <table>
+              <thead>
+                <tr>
+                  <th>파일</th>
+                  <th>기기 · 채널</th>
+                  <th class="num">크기</th>
+                  <th class="num">농도</th>
+                  <th>상태</th>
+                  <th><span class="visually-hidden">제거</span></th>
+                </tr>
+              </thead>
+              <tbody id="file-options"></tbody>
+            </table>
+          </div>
+          <div class="upload-state">
+            <progress id="upload-progress" max="100" value="0">0%</progress>
+            <span id="upload-status" class="muted" role="status" aria-live="polite">파일을 추가하세요.</span>
+          </div>
+        </section>
       </div>
     </form>
   </details>
@@ -93,34 +180,74 @@
       <td class="num" data-size>—</td>
       <td>
         <input type="number" min="0" step="any" inputmode="decimal"
-               aria-label="농도" data-option="concentration">
-      </td>
-      <td>
-        <select aria-label="보정 방식" data-option="alpha_mode">
-          <option value="off" selected>보정 OFF (α=1)</option>
-          <option value="latest">최신 보정치 적용</option>
-          <option value="history">이력 선택</option>
-          <option value="manual">일회성 수동값</option>
-        </select>
-      </td>
-      <td data-history>
-        <select aria-label="보정 이력" data-option="revision_id">
-          <option value="">선택</option>
-          {% for revision in revisions %}
-            <option value="{{ revision.id }}" data-channel="{{ revision.serial }}_{{ revision.channel }}">
-              {{ revision.serial }}_{{ revision.channel }} · v{{ revision.revision }} · α {{ revision.alpha }}
-            </option>
-          {% endfor %}
-        </select>
-      </td>
-      <td data-manual>
-        <input type="number" min="0.000001" step="any" inputmode="decimal"
-               aria-label="수동 알파" data-option="alpha">
+               aria-label="농도" data-option="concentration" required>
       </td>
       <td data-status>대기</td>
       <td><button type="button" class="icon-button" data-remove aria-label="파일 제거">제거</button></td>
     </tr>
   </template>
+
+  {% if manifest %}
+    <section class="panel" id="manifest-slots"
+             data-manifest-url="{{ url_for('web.batch_manifest', batch_id=manifest.batch_id) }}"
+             data-fill-url="{{ url_for('web.fill_manifest_slot', batch_id=manifest.batch_id) }}"
+             data-retry-url="{{ url_for('web.retry_manifest_slot', batch_id=manifest.batch_id) }}">
+      <div class="panel-head">
+        <h2>이번 배치 예약 슬롯</h2>
+        <span class="muted">{{ manifest.analyte }} · 당시 기준 #{{ manifest.basis_id }}</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>순서</th><th>파일</th><th>슬롯 키</th><th>농도</th><th>상태</th><th>원 파일 또는 교체 파일</th></tr>
+          </thead>
+          <tbody>
+            {% for slot in manifest.slots %}
+              <tr data-manifest-slot
+                  data-slot-key="{{ slot.slot_key }}"
+                  data-attempt-id="{{ slot.current_attempt_id }}"
+                  data-attempt-generation="{{ slot.attempt_generation }}"
+                  data-attempt-request-key="{{ slot.attempt_request_key or '' }}"
+                  data-previous-attempt-id="{{ slot.previous_attempt_id or '' }}"
+                  data-slot-status="{{ slot.attempt_status }}"
+                  data-fill-permitted="{{ 'true' if slot.fill_permitted else 'false' }}"
+                  data-retry-permitted="{{ 'true' if slot.retry_permitted else 'false' }}">
+                <td>{{ slot.ordinal + 1 }}</td>
+                <td>{{ slot.filename }}<br><span class="muted">{{ slot.expected_size }} bytes · {{ slot.expected_sha256 }}</span></td>
+                <td><code>{{ slot.slot_key }}</code></td>
+                <td>{{ slot.concentration }} {{ slot.concentration_unit }}</td>
+                <td data-manifest-status>
+                  {{ slot.attempt_status }}
+                  {% if slot.deadline_expired %}
+                    · {{ '수신' if slot.deadline_kind == 'receive' else '처리 임대' }} 만료
+                  {% endif %}
+                  {% if manifest_errors.get(slot.batch_item_id) %}
+                    <br><span class="warn">{{ manifest_errors[slot.batch_item_id] }}</span>
+                  {% endif %}
+                </td>
+                <td>
+                  {% if slot.fill_permitted or slot.retry_permitted %}
+                    <input type="file" accept=".csv,text/csv" data-slot-file aria-label="{{ slot.filename }} 재시도 파일">
+                    {% if slot.fill_permitted and slot.attempt_generation == 1 %}
+                      <button type="button" class="secondary mini" data-fill-reserved>예약 파일 채우기</button>
+                    {% elif slot.fill_permitted %}
+                      <button type="button" class="secondary mini" data-fill-retry disabled>확인된 재시도 파일 채우기</button>
+                    {% endif %}
+                    {% if slot.retry_permitted %}
+                      <button type="button" class="secondary mini" data-retry-slot>현재 시도 재시도</button>
+                    {% endif %}
+                  {% else %}
+                    <span class="muted">파일 교체 불가</span>
+                  {% endif %}
+                  <span class="muted" role="status" aria-live="polite" data-slot-message></span>
+                </td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </section>
+  {% endif %}
 {% else %}
   <div class="notice readonly">
     읽기 전용 상태입니다. 새 분석을 실행하려면
@@ -131,6 +258,42 @@
 <input type="hidden" id="notebook-csrf" value="{{ csrf_token() }}">
 {{ notebook.current_panel(company, batch|default(none), writable) }}
 {% if writable %}{{ notebook.classify_panel(company, batches|default([])) }}{% endif %}
+
+{% if batch is defined and batch or writable %}
+  <section class="panel" id="batch-reflection" {% if not batch %}hidden{% endif %}>
+    <div class="panel-head">
+      <h2>배치 고찰</h2>
+      <span class="chip">{{ '편집 가능' if writable else '읽기 전용' }}</span>
+      <span class="muted">이 배치에만 저장되며 연구노트·배치 메모·공동 사본에는 반영되지 않습니다.</span>
+    </div>
+    {% if writable %}
+      <form method="post"
+            action="{{ url_for('web.batch_reflection', batch_id=batch.id if batch else 0) }}"
+            data-url-template="{{ url_for('web.batch_reflection', batch_id=0) }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <input type="hidden" name="version" value="{{ reflection.version if reflection else 0 }}">
+        <label for="batch-reflection-text">고찰 본문</label>
+        <textarea id="batch-reflection-text"
+                  name="text"
+                  rows="8"
+                  maxlength="20000"
+                  placeholder="이 배치의 해석, 한계, 후속 확인 사항을 기록하세요.">{{ reflection.text if reflection else '' }}</textarea>
+        <div class="row">
+          <button type="submit">고찰 저장</button>
+          <span class="muted">현재 판본 {{ reflection.version if reflection else 0 }} · 다른 편집이 먼저 저장되면 충돌을 알려드립니다.</span>
+        </div>
+      </form>
+    {% elif reflection and reflection.text %}
+      <label for="batch-reflection-readonly">고찰 본문</label>
+      <textarea id="batch-reflection-readonly"
+                rows="8"
+                readonly>{{ reflection.text }}</textarea>
+      <p class="muted">읽기 전용 · 판본 {{ reflection.version }}</p>
+    {% else %}
+      <p class="muted">아직 작성된 배치 고찰이 없습니다. 현재는 읽기 전용입니다.</p>
+    {% endif %}
+  </section>
+{% endif %}
 
 {% if writable %}
   <details id="batch-review-panel"
@@ -180,8 +343,34 @@
   </details>
 {% endif %}
 
-{% include 'dashboard.html' %}
+{% if basis.initializing %}
+  <section class="panel">
+    <h2>당시 분석 상세</h2>
+    <p class="notice">초기 백필 중에는 현재 결과와 내보내기를 제공하지 않습니다. 당시 상세와 원본은 계속 열람할 수 있습니다.</p>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>파일</th><th>상태</th><th>당시 상세</th><th>원본</th></tr></thead>
+        <tbody id="backfill-result-rows">
+          {% for row in dashboard_rows %}
+            <tr>
+              <td>{{ row.filename }}</td>
+              <td>{{ row.status }}</td>
+              <td>{% if row.detail_url %}<a href="{{ row.detail_url }}">상세</a>{% else %}—{% endif %}</td>
+              <td>{% if row.raw_url %}<a href="{{ row.raw_url }}">원본 CSV</a>{% else %}—{% endif %}</td>
+            </tr>
+          {% else %}
+            <tr><td colspan="4">표시할 당시 분석 이력이 없습니다.</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </section>
+{% else %}
+  {% include 'dashboard.html' %}
+{% endif %}
+</div>
 <script src="{{ url_for('static', filename='notebook.js') }}" defer></script>
-{% if writable %}<script src="{{ url_for('static', filename='upload.js') }}" defer></script>{% endif %}
+{% if writable %}<script src="{{ url_for('static', filename='sha256.js') }}" defer></script>{% endif %}
+<script src="{{ url_for('static', filename='upload.js') }}" defer></script>
 {% if writable %}<script src="{{ url_for('static', filename='shared-records.js') }}" defer></script>{% endif %}
 {% endblock %}

@@ -3,6 +3,8 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+from datetime import datetime
+from math import isfinite
 from typing import Any
 
 from flask import current_app
@@ -10,13 +12,16 @@ from sqlalchemy import exists, func, select, type_coerce
 from sqlalchemy.orm import Session
 
 from .auth import require_write
-from .calc.experimental import METHOD_VERSION
 from .db import write_session
 from .models import (
     AnalysisRun,
     Batch,
     BatchItem,
+    BatchManifest,
+    BatchManifestSlot,
+    BatchSlotAttempt,
     BatchReview,
+    BasisRevision,
     Company,
     ExperimentalIndex,
     NotebookRevision,
@@ -30,6 +35,7 @@ from .notebook import serialize_revision
 _ACTIVE_STATUSES = {"pending", "running"}
 _MAX_REASON_LENGTH = 4000
 _MAX_ANALYTE_LENGTH = 120
+_SHARED_SNAPSHOT_VERSION = 2
 
 
 def shared_visible_predicate():
@@ -155,7 +161,7 @@ def _manifest_item(
         approved = False
         reason = item.error or (run.error if run is not None else None) or "analysis failed"
 
-    return {
+    manifest_item = {
         "item_id": item.id,
         "source_id": item.source_id,
         "run_id": item.run_id,
@@ -169,6 +175,11 @@ def _manifest_item(
         "approved": approved,
         "reason": reason,
     }
+    if approved:
+        manifest_item["shared_snapshot"] = _approved_result_snapshot(
+            db, batch, item, source, run
+        )
+    return manifest_item
 
 
 def _manifest(
@@ -399,6 +410,141 @@ def _experimental_snapshot(record: ExperimentalIndex | None) -> dict[str, Any]:
     }
 
 
+def _measurement_snapshot(value: object) -> dict[str, str | None]:
+    if not isinstance(value, str) or not value.strip():
+        return {
+            "measurement_time": None,
+            "measurement_timezone": None,
+            "measurement_time_status": "time_unknown",
+        }
+    measurement_time = value.strip()
+    try:
+        parsed = datetime.fromisoformat(measurement_time)
+    except ValueError:
+        parsed = None
+    if (
+        parsed is None
+        or parsed.utcoffset() is None
+        or measurement_time.endswith("-00:00")
+    ):
+        return {
+            "measurement_time": measurement_time,
+            "measurement_timezone": None,
+            "measurement_time_status": "timezone_unknown",
+        }
+    offset = parsed.utcoffset()
+    if offset is None:
+        raise RuntimeError("measurement timezone classification is inconsistent")
+    total_seconds = int(offset.total_seconds())
+    sign = "+" if total_seconds >= 0 else "-"
+    absolute_seconds = abs(total_seconds)
+    hours, remainder = divmod(absolute_seconds, 3600)
+    minutes, seconds = divmod(remainder, 60)
+    timezone_value = f"{sign}{hours:02d}:{minutes:02d}"
+    if seconds:
+        timezone_value += f":{seconds:02d}"
+    return {
+        "measurement_time": measurement_time,
+        "measurement_timezone": timezone_value,
+        "measurement_time_status": "known",
+    }
+
+
+def _approved_measurement(
+    db: Session,
+    batch: Batch,
+    item: BatchItem,
+    source: SourceLog,
+    run: AnalysisRun,
+) -> tuple[float | None, str | None, BasisRevision | None]:
+    manifest = db.get(BatchManifest, batch.id)
+    slot = db.scalar(
+        select(BatchManifestSlot).where(
+            BatchManifestSlot.batch_id == batch.id,
+            BatchManifestSlot.batch_item_id == item.id,
+        )
+    )
+    if manifest is not None:
+        if (
+            manifest.company_id != batch.company_id
+            or slot is None
+            or slot.current_attempt_id is None
+        ):
+            raise ValueError("approved item measurement provenance is unavailable")
+        attempt = db.get(BatchSlotAttempt, slot.current_attempt_id)
+        if (
+            attempt is None
+            or attempt.slot_id != slot.id
+            or attempt.status != "succeeded"
+            or attempt.source_id != source.id
+            or attempt.run_id != run.id
+            or slot.filename != source.filename
+            or item.filename != source.filename
+            or source.concentration != slot.concentration
+            or run.concentration != slot.concentration
+        ):
+            raise ValueError("approved item measurement provenance is invalid")
+        basis = db.get(BasisRevision, manifest.basis_id)
+        if basis is None or basis.company_id != batch.company_id:
+            raise ValueError("approved item calculation provenance is unavailable")
+        return slot.concentration, slot.concentration_unit, basis
+    if slot is not None:
+        raise ValueError("approved item measurement provenance is invalid")
+    # Before manifest-backed batches, the concentration contract was fixed to pg/mL.
+    return run.concentration, "pg/mL", None
+
+
+def _approved_result_snapshot(
+    db: Session,
+    batch: Batch,
+    item: BatchItem,
+    source: SourceLog,
+    run: AnalysisRun,
+) -> dict[str, Any]:
+    concentration, unit, basis = _approved_measurement(
+        db, batch, item, source, run
+    )
+    if basis is not None:
+        experimental = db.get(
+            ExperimentalIndex, (run.id, basis.method_version)
+        )
+    else:
+        experimental_rows = list(
+            db.scalars(
+                select(ExperimentalIndex).where(ExperimentalIndex.run_id == run.id)
+            ).all()
+        )
+        experimental = experimental_rows[0] if len(experimental_rows) == 1 else None
+    if basis is not None and experimental is None:
+        raise ValueError("approved result calculation provenance is unavailable")
+    if basis is not None and experimental is not None and (
+        experimental.method_version != basis.method_version
+        or experimental.gamma != basis.gamma
+        or experimental.soft_lambda != basis.soft_lambda
+    ):
+        raise ValueError("approved result calculation provenance is invalid")
+    return {
+        "shared_snapshot_version": _SHARED_SNAPSHOT_VERSION,
+        "filename": source.filename,
+        "serial": source.serial,
+        "channel": source.channel,
+        "concentration": concentration,
+        "unit": unit,
+        "result": copy.deepcopy(run.result),
+        "repairs": copy.deepcopy(run.repairs),
+        "alpha": run.alpha,
+        "alpha_mode": run.alpha_mode,
+        "revision_id": run.revision_id,
+        "version": run.version,
+        "experimental": _experimental_snapshot(experimental),
+        "gamma": experimental.gamma if experimental is not None else None,
+        "soft_lambda": experimental.soft_lambda if experimental is not None else None,
+        "method_version": experimental.method_version if experimental is not None else None,
+        "basis_id": basis.id if basis is not None else None,
+        **_measurement_snapshot(source.observed_start),
+    }
+
+
 def register_shared_copies(batch_id: int, payload_value: object) -> list[int]:
     batch_id = _positive_id(batch_id, "batch_id")
     review_id, item_ids = _parse_share(payload_value)
@@ -454,20 +600,25 @@ def register_shared_copies(batch_id: int, payload_value: object) -> list[int]:
 
         company = db.get(Company, batch.company_id)
         notebook = db.get(NotebookRevision, review.notebook_revision_id)
-        if company is None or notebook is None:
+        frozen_notebook = review.manifest.get("notebook")
+        if company is None or notebook is None or not isinstance(frozen_notebook, dict):
             raise ValueError("review provenance is unavailable")
         registered_at = utc_now()
         copies: list[SharedCopy] = []
         for frozen in selected:
             source = db.get(SourceLog, frozen["source_id"])
             run = db.get(AnalysisRun, frozen["run_id"])
-            if source is None or run is None or run.result is None:
+            approved_snapshot = frozen.get("shared_snapshot")
+            if (
+                source is None
+                or run is None
+                or not isinstance(approved_snapshot, dict)
+            ):
                 raise ValueError("approved item provenance is unavailable")
             raw_bytes = bytes(source.raw_bytes)
             if hashlib.sha256(raw_bytes).hexdigest() != source.sha256:
                 raise ValueError("source data integrity check failed")
-            experimental = db.get(ExperimentalIndex, (run.id, METHOD_VERSION))
-            notebook_snapshot = copy.deepcopy(serialize_revision(notebook))
+            notebook_snapshot = copy.deepcopy(frozen_notebook)
             notebook_record = notebook_snapshot.get("record")
             if isinstance(notebook_record, dict):
                 notebook_record.pop("notes", None)
@@ -476,18 +627,7 @@ def register_shared_copies(batch_id: int, payload_value: object) -> list[int]:
                 "batch_id": batch.id,
                 "source_id": source.id,
                 "run_id": run.id,
-                "filename": source.filename,
-                "serial": source.serial,
-                "channel": source.channel,
-                "concentration": run.concentration,
-                "unit": "pg/mL",
-                "result": copy.deepcopy(run.result),
-                "repairs": copy.deepcopy(run.repairs),
-                "alpha": run.alpha,
-                "alpha_mode": run.alpha_mode,
-                "revision_id": run.revision_id,
-                "version": run.version,
-                "experimental": _experimental_snapshot(experimental),
+                **copy.deepcopy(approved_snapshot),
                 "notebook": notebook_snapshot,
                 "batch_memo": batch.memo,
                 "registered_at": registered_at,
@@ -560,8 +700,65 @@ def _analyte_filter(value: object) -> str | None:
     return result
 
 
-def list_shared_records(db: Session, analyte_value: object) -> dict[str, Any]:
+def _concentration_filter(value: object) -> float | None:
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool):
+        raise ValueError("concentration must be a finite number")
+    try:
+        result = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("concentration must be a finite number") from exc
+    if not isfinite(result):
+        raise ValueError("concentration must be a finite number")
+    return result
+
+
+def _unit_filter(value: object) -> str | None:
+    if value is None or value == "":
+        return None
+    if not isinstance(value, str):
+        raise ValueError("unit must be text")
+    result = value.strip()
+    if not result or len(result) > 120:
+        raise ValueError("unit is invalid")
+    if any(ord(character) < 32 or ord(character) == 127 for character in result):
+        raise ValueError("unit is invalid")
+    return result
+
+
+def _company_filter(value: object) -> int | None:
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool):
+        raise ValueError("company_id must be a positive integer")
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("company_id must be a positive integer") from exc
+    if str(parsed) != str(value).strip():
+        raise ValueError("company_id must be a positive integer")
+    return _positive_id(parsed, "company_id")
+
+
+def _snapshot_value(record: dict[str, Any], key: str) -> Any:
+    snapshot = record.get("snapshot")
+    return snapshot.get(key) if isinstance(snapshot, dict) else None
+
+
+def list_shared_records(
+    db: Session,
+    analyte_value: object,
+    concentration_value: object = None,
+    unit_value: object = None,
+    company_id_value: object = None,
+) -> dict[str, Any]:
     analyte = _analyte_filter(analyte_value)
+    concentration = _concentration_filter(concentration_value)
+    unit = _unit_filter(unit_value)
+    company_id = _company_filter(company_id_value)
+    if unit is not None and concentration is None:
+        raise ValueError("unit requires concentration")
     visible = shared_visible_predicate()
     analytes = list(
         db.scalars(
@@ -588,12 +785,79 @@ def list_shared_records(db: Session, analyte_value: object) -> dict[str, Any]:
     ).where(visible)
     if analyte is not None:
         statement = statement.where(SharedCopy.analyte == analyte)
-    rows = []
-    for row in db.execute(statement.order_by(SharedCopy.id)).mappings():
-        record = dict(row)
-        record["snapshot"] = copy.deepcopy(record["snapshot"])
-        rows.append(record)
-    return {"analytes": analytes, "rows": rows}
+    analyte_records = [dict(row) for row in db.execute(statement.order_by(SharedCopy.id)).mappings()]
+    concentration_options: dict[tuple[float | None, str | None], dict[str, Any]] = {}
+    for record in analyte_records:
+        value = _snapshot_value(record, "concentration")
+        numeric = (
+            float(value)
+            if not isinstance(value, bool)
+            and isinstance(value, (int, float))
+            and isfinite(float(value))
+            else None
+        )
+        measurement_unit = _snapshot_value(record, "unit")
+        if not isinstance(measurement_unit, str) or not measurement_unit:
+            measurement_unit = None
+        concentration_options.setdefault(
+            (numeric, measurement_unit),
+            {"value": numeric, "unit": measurement_unit},
+        )
+
+    concentration_records = []
+    for record in analyte_records:
+        value = _snapshot_value(record, "concentration")
+        if concentration is not None and (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not isfinite(float(value))
+            or float(value) != concentration
+        ):
+            continue
+        if unit is not None and _snapshot_value(record, "unit") != unit:
+            continue
+        concentration_records.append(record)
+
+    laboratories: dict[int, str | None] = {}
+    for record in concentration_records:
+        name = _snapshot_value(record, "company_name")
+        laboratories.setdefault(
+            record["company_id"],
+            name if isinstance(name, str) and name else None,
+        )
+
+    rows = [
+        record for record in concentration_records
+        if company_id is None or record["company_id"] == company_id
+    ]
+    return {
+        "analytes": analytes,
+        "concentrations": sorted(
+            concentration_options.values(),
+            key=lambda option: (
+                option["value"] is None,
+                option["value"] if option["value"] is not None else 0.0,
+                option["unit"] or "",
+            ),
+        ),
+        "laboratories": [
+            {"company_id": selected_id, "name": laboratories[selected_id]}
+            for selected_id in sorted(
+                laboratories,
+                key=lambda selected_id: (
+                    laboratories[selected_id] or "",
+                    selected_id,
+                ),
+            )
+        ],
+        "filters": {
+            "analyte": analyte,
+            "concentration": concentration,
+            "unit": unit,
+            "company_id": company_id,
+        },
+        "rows": rows,
+    }
 
 
 def get_shared_snapshot(db: Session, copy_id: int) -> dict[str, Any] | None:

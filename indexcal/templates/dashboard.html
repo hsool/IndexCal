@@ -1,8 +1,9 @@
 <section id="dashboard"
          class="dashboard"
          data-company-id="{{ company.id }}"
+         {% if active_tab|default('') == 'analysis' %}data-analysis-batch-id="{{ batch.id if batch else '' }}"{% endif %}
          {% if active_tab == 'comparison' %}data-notebook-url="{{ url_for('web.batch_notebook', batch_id=0, view='summary') }}"{% endif %}
-         data-export-url="{{ url_for('web.export_results') }}">
+         data-export-url="{{ url_for('web.export_results', analysis_batch_id=batch.id) if active_tab|default('') == 'analysis' and batch else url_for('web.export_results') }}">
   <input type="hidden" id="dashboard-csrf" value="{{ csrf_token() }}">
   <script type="application/json" id="dashboard-data">{{ dashboard_rows|default([])|tojson }}</script>
 
@@ -13,9 +14,18 @@
       <select id="result-view"><option value="raw">보정 OFF (α=1)</option><option value="stored">기존 저장값</option></select>
     </label>
     <span class="spacer"></span>
-    <button type="button" id="export-selected-csv" class="secondary">선택 CSV</button>
-    <button type="button" id="export-selected-xlsx" class="secondary">선택 Excel</button>
-    {% if batch is defined and batch %}
+    <button type="button" id="export-selected-csv" class="secondary"
+            {% if active_tab|default('') == 'analysis' %}data-analysis-export{% if not batch %} hidden{% endif %}{% endif %}>선택 CSV</button>
+    <button type="button" id="export-selected-xlsx" class="secondary"
+            {% if active_tab|default('') == 'analysis' %}data-analysis-export{% if not batch %} hidden{% endif %}{% endif %}>선택 Excel</button>
+    {% if active_tab|default('') == 'analysis' %}
+      <a class="button secondary" data-batch-export data-analysis-export
+         href="{{ url_for('web.export_results', analysis_batch_id=batch.id if batch else 0, format='csv', view='raw') }}"
+         hidden>전체 CSV</a>
+      <a class="button secondary" data-batch-export data-analysis-export
+         href="{{ url_for('web.export_results', analysis_batch_id=batch.id if batch else 0, format='xlsx', view='raw') }}"
+         hidden>전체 Excel</a>
+    {% elif batch is defined and batch %}
       <a class="button secondary" data-batch-export href="{{ url_for('web.export_results', batch_id=batch.id, format='csv', view='raw') }}">전체 CSV</a>
       <a class="button secondary" data-batch-export href="{{ url_for('web.export_results', batch_id=batch.id, format='xlsx', view='raw') }}">전체 Excel</a>
     {% else %}
@@ -157,7 +167,7 @@
             <colgroup class="metric-group" span="3"></colgroup>
             <thead>
               <tr>
-                <th rowspan="2">농도 (pg/mL)</th>
+                <th rowspan="2" id="statistics-concentration-heading">농도{% if active_tab|default('') != 'analysis' %} (pg/mL){% endif %}</th>
                 <th rowspan="2" class="num">n</th>
                 <th colspan="3" scope="colgroup" class="metric-heading rsf-heading">NormRSF</th>
                 <th colspan="3" scope="colgroup" class="metric-heading k-adjusted-heading">K-adj RSF</th>
@@ -184,11 +194,6 @@
       <h2>파일별 결과</h2>
       <span class="muted">배치별 묶음</span>
       <div class="result-selection-controls">
-        <form id="validation-handoff" method="post" action="{{ url_for('validation_web.page', company_id=company.id) }}">
-          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-          <input type="hidden" name="run_ids">
-          <button type="submit" class="mini secondary" disabled>선택 파일로 Index 검증</button>
-        </form>
         <label class="result-sort-control" for="result-sort">배치 내 정렬
           <select id="result-sort">
             <option value="original">기존 순서</option>
@@ -217,7 +222,7 @@
             <th><span class="visually-hidden">선택</span></th>
             <th>파일</th>
             <th>기기 · 채널</th>
-            <th class="num">농도</th>
+            <th class="num" id="result-concentration-heading">농도</th>
             <th class="num">α</th>
             <th class="num">NormRSF</th>
             <th class="num">K-adj RSF</th>

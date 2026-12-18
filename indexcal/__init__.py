@@ -27,6 +27,8 @@ def create_app(config=None):
         MAX_FILE_BYTES=2 * 1024 * 1024,
         MAX_BATCH_BYTES=20 * 1024 * 1024,
         MAX_ROWS=20000,
+        MANIFEST_SLOT_RECEIVE_SECONDS=300,
+        MANIFEST_SLOT_LEASE_SECONDS=300,
     )
     if config:
         app.config.update(config)
@@ -39,18 +41,19 @@ def create_app(config=None):
     from .auth import configure_operator_password
     from .models import Company
     from .notebook import BATCH_MEMO_LIMIT
-    from .services import backfill_experimental_indices, recover_interrupted
+    from .services import (
+        backfill_experimental_indices,
+        recover_expired_manifest_attempts,
+    )
     from .routes import bp
     from .validation_routes import bp as validation_bp
-    from .recalculation import recover_recalculations
     init_db(app)
     app.jinja_env.globals['batch_memo_limit'] = BATCH_MEMO_LIMIT
     app.register_blueprint(bp)
     app.register_blueprint(validation_bp)
     with app.app_context():
         configure_operator_password(os.environ.get('OPERATOR_PASSWORD'))
-        recover_interrupted()
-        recover_recalculations()
+        recover_expired_manifest_attempts()
         backfill_experimental_indices()
 
     @app.get('/healthz')

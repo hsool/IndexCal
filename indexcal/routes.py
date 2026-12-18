@@ -1,19 +1,37 @@
+import hashlib
 import json
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from io import BytesIO
 
 from flask import Blueprint, Response, abort, current_app, flash, jsonify, redirect, render_template, request, send_file, url_for, session
-from sqlalchemy import case, func, select
+from sqlalchemy import case, func, select, update
 
-from .db import db_session
-from .models import Company, SourceLog, Batch, BatchItem, CalibrationRevision, CalibrationMember, AnalysisRun, ExperimentalIndex, SharedCopy, DerivedResult, RecalculationJob, SettingRevision
+from .db import db_session, write_session
+from .models import Company, SourceLog, Batch, BatchItem, BatchManifest, BatchManifestSlot, BatchSlotAttempt, BatchReflection, CalibrationRevision, CalibrationMember, AnalysisRun, ExperimentalIndex, SharedCopy, DerivedResult, RecalculationJob, SettingRevision, BasisRevision, BasisWorkItem, CompanyBasisState, utc_now
 from .auth import create_company, unlock, lock, rotate_password, can_write
-from .services import create_analysis_batch, set_batch_memo, set_batch_visibility, upload_analysis, reanalyze, publish_manual, publish_blank, set_concentration, get_default_experimental
-from .exports import export, project, record
-from .scenarios import build_scenario, save_scenario, list_scenarios, load_scenario, uncorrected_view, review_warnings
-from .index_comparison import build_index_comparison
+from .services import fill_batch_slot, set_batch_visibility, publish_manual, publish_blank, publish_basis_parameters, get_default_experimental
+from .basis_rollout import BasisRolloutConflict, get_rollout_progress
+from .comparison import (
+    COMPARISON_REFRESH_MESSAGE,
+    ComparisonSelectionChanged,
+    build_comparison_workspace,
+    comparison_detail as build_comparison_detail,
+    select_comparison_rows,
+)
+from .batch_manifest import (
+    ManifestConflict,
+    ManifestRequestNotFound,
+    SlotAttemptConflict,
+    accept_batch_manifest,
+    get_batch_manifest,
+    get_batch_slot_attempt,
+    retry_batch_slot,
+)
+from .exports import ANALYSIS_BASE_COLUMNS, ANALYSIS_COLUMNS, export, export_comparison, project, record
+from .scenarios import load_scenario, uncorrected_view, review_warnings
 from .notebook import (
+    NotebookEditConflict,
     classify_notebook_batches,
     get_batch_notebook,
     get_company_notebook,
@@ -71,6 +89,193 @@ def _company_context(db, company_id):
     if session.get('navigation_company_id') != company.id:
         session['navigation_company_id'] = company.id
     return dict(company=company, companies=companies, writable=can_write(db, company_id))
+
+
+_WORK_STATUS_LABELS = {
+    'waiting': '업로드 대기',
+    'pending': '계산 대기',
+    'leased': '계산 중',
+    'succeeded': '산출 완료',
+    'terminal': '처리 불가',
+    'superseded': '대체됨',
+}
+_FAILURE_CATEGORY_LABELS = {
+    'analysis_failed': '원 분석 실패',
+    'calculation_failed': '계산 실패',
+    'infrastructure': '인프라 재시도',
+    'invalid_input': '입력 처리 불가',
+    'legacy_failure': '레거시 실패',
+    'source_only_failure': '원본만 남은 실패',
+    'source_missing': '원본 없음',
+    'superseded': '대표 시도 대체',
+    'upload_expired': '업로드 기한 만료',
+    'upload_failed': '업로드 실패',
+    'upload_interrupted': '업로드 중단',
+}
+
+
+def _basis_context(db, company_id):
+    state = db.get(CompanyBasisState, company_id)
+    if state is None:
+        raise RuntimeError('연구실 계산 기준 상태가 없습니다.')
+    confirmed = db.get(BasisRevision, state.confirmed_basis_id)
+    candidate = (
+        db.get(BasisRevision, state.candidate_basis_id)
+        if state.candidate_basis_id is not None
+        else None
+    )
+    if confirmed is None or (
+        state.candidate_basis_id is not None and candidate is None
+    ):
+        raise RuntimeError('연구실 계산 기준 판본이 없습니다.')
+
+    initializing = state.comparison_ready != 1
+    progress_record = None
+    if candidate is not None or initializing:
+        progress_record = get_rollout_progress(
+            db,
+            company_id=company_id,
+            target_basis_id=(
+                candidate.id if candidate is not None else confirmed.id
+            ),
+        )
+
+    progress = None
+    if progress_record is not None:
+        visible_counts, visible_failure_counts = _visible_basis_work_counts(
+            db,
+            company_id=company_id,
+            basis_id=progress_record.target_basis_id,
+        )
+        count_order = tuple(_WORK_STATUS_LABELS)
+        failure_order = tuple(_FAILURE_CATEGORY_LABELS)
+        count_codes = count_order + tuple(
+            sorted(set(visible_counts) - set(count_order))
+        )
+        failure_codes = failure_order + tuple(
+            sorted(set(visible_failure_counts) - set(failure_order))
+        )
+        progress = {
+            'kind': progress_record.kind,
+            'status': progress_record.status,
+            'counts': [
+                {
+                    'code': code,
+                    'label': _WORK_STATUS_LABELS.get(code, code),
+                    'count': visible_counts[code],
+                }
+                for code in count_codes
+                if visible_counts.get(code)
+            ],
+            'failure_counts': [
+                {
+                    'code': code,
+                    'label': _FAILURE_CATEGORY_LABELS.get(code, code),
+                    'count': visible_failure_counts[code],
+                }
+                for code in failure_codes
+                if visible_failure_counts.get(code)
+            ],
+        }
+
+    _, confirmed_failures = _visible_basis_work_counts(
+        db,
+        company_id=company_id,
+        basis_id=confirmed.id,
+        terminal_failures_only=True,
+    )
+    confirmed_failure_counts = [
+        {
+            'code': code,
+            'label': _FAILURE_CATEGORY_LABELS.get(code, code),
+            'count': confirmed_failures[code],
+        }
+        for code in tuple(_FAILURE_CATEGORY_LABELS) + tuple(
+            sorted(set(confirmed_failures) - set(_FAILURE_CATEGORY_LABELS))
+        )
+        if confirmed_failures.get(code)
+    ]
+
+    confirmed_calibration_ids = {
+        item['revision_id'] for item in confirmed.calibrations
+    }
+    candidate_calibration_ids = (
+        {item['revision_id'] for item in candidate.calibrations}
+        if candidate is not None
+        else set()
+    )
+    if initializing:
+        lock_reason = (
+            '초기 비교 백필이 진행 중이므로 γ·λ 및 α 등록이 잠겨 있습니다.'
+        )
+    elif candidate is not None:
+        lock_reason = (
+            '후보 판본 재계산과 원자 전환이 진행 중이므로 '
+            '추가 설정 등록이 잠겨 있습니다.'
+        )
+    else:
+        lock_reason = None
+    return {
+        'confirmed': confirmed,
+        'candidate': candidate,
+        'initializing': initializing,
+        'comparison_ready': not initializing,
+        'settings_change_allowed': not initializing and candidate is None,
+        'lock_reason': lock_reason,
+        'progress': progress,
+        'confirmed_failure_counts': confirmed_failure_counts,
+        'confirmed_calibration_ids': confirmed_calibration_ids,
+        'candidate_calibration_ids': candidate_calibration_ids,
+        'candidate_calibration_changes': (
+            candidate_calibration_ids - confirmed_calibration_ids
+        ),
+    }
+
+
+def _visible_basis_work_counts(
+    db,
+    *,
+    company_id,
+    basis_id,
+    terminal_failures_only=False,
+):
+    scope = (
+        BasisWorkItem.company_id == company_id,
+        BasisWorkItem.basis_id == basis_id,
+        BasisWorkItem.status != 'superseded',
+        BasisWorkItem.failure_category.is_distinct_from('superseded'),
+        *_visible_batches(db, company_id),
+    )
+    status_statement = (
+        select(BasisWorkItem.status, func.count(BasisWorkItem.id))
+        .join(Batch, Batch.id == BasisWorkItem.batch_id)
+        .where(*scope)
+        .group_by(BasisWorkItem.status)
+    )
+    if terminal_failures_only:
+        status_statement = status_statement.where(
+            BasisWorkItem.status == 'terminal'
+        )
+    counts = {status: count for status, count in db.execute(status_statement)}
+    failure_statement = (
+        select(BasisWorkItem.failure_category, func.count(BasisWorkItem.id))
+        .join(Batch, Batch.id == BasisWorkItem.batch_id)
+        .where(
+            *scope,
+            BasisWorkItem.failure_category.is_not(None),
+        )
+        .group_by(BasisWorkItem.failure_category)
+    )
+    if terminal_failures_only:
+        failure_statement = failure_statement.where(
+            BasisWorkItem.status == 'terminal'
+        )
+    failures = {
+        category: count
+        for category, count in db.execute(failure_statement)
+        if category is not None
+    }
+    return counts, failures
 
 
 def _shared_navigation_context(db):
@@ -148,6 +353,78 @@ def invalid_request(error):
     return render_template('error.html', message=str(error)), 400
 
 
+def _manifest_payload(receipt):
+    with db_session() as db:
+        batch = get_or_404(db, Batch, receipt.batch_id)
+        rows = _batch_rows(db, receipt.batch_id)
+    row_by_item = {row['item_id']: row for row in rows}
+    return {
+        'batch_id': receipt.batch_id,
+        'company_id': receipt.company_id,
+        'request_key': receipt.request_key,
+        'fingerprint': receipt.fingerprint,
+        'basis_id': receipt.basis_id,
+        'analyte': receipt.analyte,
+        'initial_memo': receipt.initial_memo,
+        'initial_notebook': receipt.initial_notebook,
+        'created': receipt.created,
+        'url': url_for('web.batch', batch_id=receipt.batch_id),
+        'manifest_url': url_for(
+            'web.batch_manifest', batch_id=receipt.batch_id
+        ),
+        'fill_url': url_for(
+            'web.fill_manifest_slot', batch_id=receipt.batch_id
+        ),
+        'retry_url': url_for(
+            'web.retry_manifest_slot', batch_id=receipt.batch_id
+        ),
+        'display_time': batch_time(batch.created_at),
+        'slots': [
+            {
+                'slot_id': slot.slot_id,
+                'batch_item_id': slot.batch_item_id,
+                'ordinal': slot.ordinal,
+                'slot_key': slot.slot_key,
+                'filename': slot.filename,
+                'size': slot.expected_size,
+                'sha256': slot.expected_sha256,
+                'concentration': slot.concentration,
+                'unit': slot.concentration_unit,
+                'current_attempt_id': slot.current_attempt_id,
+                'attempt_generation': slot.attempt_generation,
+                'status': slot.attempt_status,
+                'attempt_request_key': slot.attempt_request_key,
+                'previous_attempt_id': slot.previous_attempt_id,
+                'receive_expires_at': slot.receive_expires_at,
+                'lease_expires_at': slot.lease_expires_at,
+                'deadline_kind': slot.deadline_kind,
+                'deadline_expires_at': slot.deadline_expires_at,
+                'deadline_expired': slot.deadline_expired,
+                'fill_permitted': slot.fill_permitted,
+                'retry_permitted': slot.retry_permitted,
+                'error': row_by_item.get(slot.batch_item_id, {}).get('error'),
+            }
+            for slot in receipt.slots
+        ],
+        'rows': rows,
+    }
+
+
+def _manifest_company(batch_id):
+    with db_session() as db:
+        batch = _read_batch(db, batch_id)
+        if not can_write(db, batch.company_id):
+            abort(403)
+        return batch.company_id
+
+
+def _manifest_not_found(error):
+    return str(error) in {
+        'batch manifest not found',
+        'batch manifest slot not found',
+    }
+
+
 @bp.get('/')
 def home():
     with db_session() as db:
@@ -165,7 +442,13 @@ def shared():
 def shared_records():
     try:
         with db_session() as db:
-            return jsonify(list_shared_records(db, request.args.get('analyte')))
+            return jsonify(list_shared_records(
+                db,
+                request.args.get('analyte'),
+                request.args.get('concentration'),
+                request.args.get('unit'),
+                request.args.get('company_id'),
+            ))
     except ValueError as exc:
         return jsonify(error=str(exc)), 400
 
@@ -222,7 +505,13 @@ def company_create():
 @bp.get('/companies/<int:company_id>')
 def company(company_id):
     with db_session() as db:
-        return render_template('company.html', **_company_context(db, company_id), active_tab='settings')
+        return render_template(
+            'company.html',
+            **_company_context(db, company_id),
+            active_tab='settings',
+            basis=_basis_context(db, company_id),
+            calibration_rows=_calibration_rows(db, company_id),
+        )
 
 
 @bp.post('/companies/<int:company_id>/unlock')
@@ -246,15 +535,40 @@ def company_password(company_id):
     return redirect(url_for('web.company', company_id=company_id))
 
 
+@bp.post('/companies/<int:company_id>/basis-parameters')
+def basis_parameters(company_id):
+    _check_write(company_id)
+    try:
+        gamma = float(request.form.get('gamma', ''))
+        soft_lambda = float(request.form.get('soft_lambda', ''))
+    except (TypeError, ValueError) as exc:
+        raise ValueError('γ와 λ 값을 확인하세요.') from exc
+    try:
+        publish_basis_parameters(
+            company_id,
+            gamma=gamma,
+            soft_lambda=soft_lambda,
+        )
+    except BasisRolloutConflict as exc:
+        return render_template('error.html', message=str(exc)), 409
+    flash('γ·λ 후보 판본을 등록했습니다. 재계산 진행을 확인하세요.')
+    return redirect(
+        url_for('web.company', company_id=company_id, _anchor='basis-rollout')
+    )
+
+
 def _recent_batches(db, company_id):
     return db.scalars(select(Batch).where(*_visible_batches(db, company_id)).order_by(Batch.id.desc())).all()
 
 
-def _summary_columns():
+def _summary_columns(*, concentration=None):
     r, s = AnalysisRun, SourceLog
     e = ExperimentalIndex
+    if concentration is None:
+        concentration = case((r.id.is_(None), s.concentration), else_=r.concentration)
     return (r.id.label('run_id'), s.id.label('source_id'), s.serial.label('serial'), s.channel.label('channel'), s.observed_start.label('observed_start'),
-            case((r.id.is_(None), s.concentration), else_=r.concentration).label('concentration'), r.alpha.label('alpha'), r.created_at.label('created_at'),
+            concentration.label('concentration'),
+            r.alpha.label('alpha'), r.created_at.label('created_at'),
             r.alpha_mode.label('alpha_mode'), r.revision_id.label('revision_id'), r.version.label('version'),
             r.result['index_original'].as_float().label('index_original'),
             r.result['index_t50'].as_float().label('index_t50'), r.result['index_auc'].as_float().label('index_auc'),
@@ -496,55 +810,318 @@ def _serialize_rows(db, query):
 
 def _batch_rows(db, batch_id):
     item, r, s = BatchItem, AnalysisRun, SourceLog
-    stmt = (select(item.id.label('item_id'), item.batch_id, Batch.visibility.label('batch_visibility'), item.filename, item.status, item.error, *_summary_columns())
+    manifest, slot = BatchManifest, BatchManifestSlot
+    concentration = case((manifest.batch_id.is_not(None), slot.concentration),
+                         (r.id.is_(None), s.concentration), else_=r.concentration)
+    unit = case((manifest.batch_id.is_not(None), slot.concentration_unit), else_='pg/mL')
+    stmt = (select(item.id.label('item_id'), item.batch_id, Batch.visibility.label('batch_visibility'), item.filename, item.status, item.error,
+                   manifest.analyte, manifest.basis_id, unit.label('concentration_unit'),
+                   *_summary_columns(concentration=concentration))
             .select_from(item).join(Batch, Batch.id == item.batch_id).outerjoin(r, r.id == item.run_id).outerjoin(s, s.id == item.source_id)
+            .outerjoin(manifest, manifest.batch_id == item.batch_id)
+            .outerjoin(slot, (slot.batch_id == item.batch_id) & (slot.batch_item_id == item.id))
             .outerjoin(ExperimentalIndex, (ExperimentalIndex.run_id == r.id) & (ExperimentalIndex.method_version == METHOD_VERSION))
             .where(item.batch_id == batch_id).order_by(item.id))
     return _serialize_rows(db, stmt)
 
 
+_MAX_REFLECTION_LENGTH = 20_000
+
+
+def _reflection_payload(db, batch_id):
+    reflection = db.get(BatchReflection, batch_id)
+    if reflection is None:
+        return {'text': '', 'version': 0}
+    return {'text': reflection.text, 'version': reflection.version}
+
+
+def _reflection_submission():
+    if request.is_json:
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            raise ValueError('고찰 요청은 JSON 객체여야 합니다.')
+        if set(data) != {'text', 'version'}:
+            raise ValueError('고찰 요청에는 text와 version만 필요합니다.')
+    else:
+        if set(request.form) - {'csrf_token', 'text', 'version'}:
+            raise ValueError('고찰 요청에 지원하지 않는 필드가 있습니다.')
+        if 'text' not in request.form or 'version' not in request.form:
+            raise ValueError('고찰 요청에는 text와 version이 필요합니다.')
+        data = {
+            'text': request.form['text'],
+            'version': request.form['version'],
+        }
+
+    text = data['text']
+    if not isinstance(text, str):
+        raise ValueError('고찰은 텍스트여야 합니다.')
+    if len(text) > _MAX_REFLECTION_LENGTH:
+        raise ValueError(
+            f'고찰은 {_MAX_REFLECTION_LENGTH:,}자 이하여야 합니다.'
+        )
+    if any(
+        character == '\x00'
+        or ord(character) in {0xFFFE, 0xFFFF}
+        or 0xD800 <= ord(character) <= 0xDFFF
+        for character in text
+    ):
+        raise ValueError('고찰에 지원하지 않는 문자가 있습니다.')
+
+    raw_version = data['version']
+    if request.is_json:
+        if isinstance(raw_version, bool) or not isinstance(raw_version, int):
+            raise ValueError('고찰 판본이 올바르지 않습니다.')
+        version = raw_version
+    else:
+        try:
+            version = int(raw_version)
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError('고찰 판본이 올바르지 않습니다.') from None
+    if not 0 <= version <= (1 << 63) - 2:
+        raise ValueError('고찰 판본이 올바르지 않습니다.')
+    return text, version
+
+
 def _analysis_view(db, company_id, current_batch=None):
     ctx = _company_context(db, company_id)
-    revisions = db.scalars(select(CalibrationRevision).where(CalibrationRevision.company_id == company_id).order_by(CalibrationRevision.id.desc())).all()
+    dashboard_rows = _batch_rows(db, current_batch.id) if current_batch else []
+    reflection = (
+        _reflection_payload(db, current_batch.id)
+        if current_batch is not None
+        else None
+    )
+    manifest = None
+    if current_batch is not None and ctx['writable']:
+        try:
+            manifest = get_batch_manifest(
+                company_id, batch_id=current_batch.id
+            )
+        except ValueError as exc:
+            if not _manifest_not_found(exc):
+                raise
     return render_template('analysis.html', **ctx, active_tab='analysis', batch=current_batch, batches=_recent_batches(db, company_id),
-                           revisions=revisions, dashboard_rows=_batch_rows(db, current_batch.id) if current_batch else [])
+                           manifest=manifest,
+                           manifest_errors={
+                               row['item_id']: row['error']
+                               for row in dashboard_rows if row['error']
+                           },
+                           basis=_basis_context(db, company_id),
+                           reflection=reflection,
+                           dashboard_rows=dashboard_rows)
 
 
 @bp.route('/companies/<int:company_id>/analysis', methods=['GET', 'POST'])
 def analysis(company_id):
     if request.method == 'POST':
         _check_write(company_id)
-        bid = upload_analysis(company_id, None, _uploads())
-        return redirect(url_for('web.batch', batch_id=bid))
+        abort(405)
     with db_session() as db:
         get_or_404(db, Company, company_id)
-        latest = db.scalar(select(Batch).where(*_visible_batches(db, company_id)).order_by(Batch.id.desc()).limit(1))
-        return _analysis_view(db, company_id, latest)
+        return _analysis_view(db, company_id)
 
 
 @bp.post('/companies/<int:company_id>/batches')
 def create_batch(company_id):
+    _check_write(company_id)
+    abort(405)
+
+
+@bp.route('/companies/<int:company_id>/batch-manifests',
+          methods=['GET', 'POST'])
+def batch_manifests(company_id):
+    _int(company_id)
+    _check_write(company_id)
+    if request.method != 'POST':
+        request_key = request.args.get('request_key')
+        if not request_key:
+            return jsonify(error='request_key is required'), 400
+        try:
+            receipt = get_batch_manifest(
+                company_id, request_key=request_key
+            )
+        except ManifestRequestNotFound as exc:
+            return jsonify(error=str(exc), code='request_key_not_found'), 404
+        except ValueError as exc:
+            status = 404 if _manifest_not_found(exc) else 400
+            return jsonify(error=str(exc)), status
+        return jsonify(_manifest_payload(receipt))
+
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify(error='batch manifest must be an object'), 400
+    allowed = {'request_key', 'analyte', 'memo', 'notebook', 'slots'}
+    if set(payload) - allowed:
+        return jsonify(error='batch manifest contains unsupported fields'), 400
+    if allowed - set(payload):
+        return jsonify(error='batch manifest metadata is incomplete'), 400
     try:
-        _int(company_id)
-        _check_write(company_id)
-        notebook_text = request.form.get('notebook')
-        notebook = json.loads(notebook_text) if notebook_text is not None else None
-        if notebook_text is not None and notebook is None:
-            raise ValueError('notebook must be an object')
-        encoded_memos = request.form.getlist('memo_json')
-        if 'memo' in request.form or len(encoded_memos) > 1:
-            raise ValueError('submit at most one memo_json field')
-        memo = json.loads(encoded_memos[0]) if encoded_memos else ''
-        if not isinstance(memo, str):
-            raise ValueError('memo must be text')
-        bid = create_analysis_batch(company_id, memo, notebook=notebook)
+        receipt = accept_batch_manifest(
+            company_id,
+            payload['request_key'],
+            analyte=payload['analyte'],
+            memo=payload['memo'],
+            slots=payload['slots'],
+            notebook=payload['notebook'],
+        )
     except RecursionError:
         return jsonify(error='JSON nesting is too deep'), 400
+    except ManifestConflict as exc:
+        return jsonify(error=str(exc)), 409
     except ValueError as exc:
         return jsonify(error=str(exc)), 400
-    with db_session() as db:
-        batch = get_or_404(db, Batch, bid)
-        return jsonify(batch_id=bid, url=url_for('web.batch', batch_id=bid), memo=batch.memo, display_time=batch_time(batch.created_at)), 201
+    return jsonify(_manifest_payload(receipt)), 201 if receipt.created else 200
+
+
+@bp.get('/batches/<int:batch_id>/manifest')
+def batch_manifest(batch_id):
+    company_id = _manifest_company(batch_id)
+    try:
+        receipt = get_batch_manifest(company_id, batch_id=batch_id)
+    except ValueError as exc:
+        status = 404 if _manifest_not_found(exc) else 400
+        return jsonify(error=str(exc)), status
+    return jsonify(_manifest_payload(receipt))
+
+
+@bp.post('/batches/<int:batch_id>/manifest/slots/fill')
+def fill_manifest_slot(batch_id):
+    company_id = _manifest_company(batch_id)
+    try:
+        if set(request.form) - {'csrf_token', 'slot_key', 'attempt_id'}:
+            raise ValueError('slot fill contains unsupported fields')
+        if set(request.files) != {'file'}:
+            raise ValueError('slot fill requires exactly one file field')
+        slot_key = request.form.get('slot_key')
+        attempt_id = _int(request.form.get('attempt_id'))
+        if not slot_key or attempt_id is None:
+            raise ValueError('slot_key and attempt_id are required')
+        uploads = request.files.getlist('file')
+        if len(uploads) != 1 or not uploads[0].filename:
+            raise ValueError('exactly one slot file is required')
+        raw = uploads[0].stream.read(
+            min(
+                current_app.config['MAX_FILE_BYTES'],
+                current_app.config['MAX_BATCH_BYTES'],
+            ) + 1
+        )
+        limit = min(
+            current_app.config['MAX_FILE_BYTES'],
+            current_app.config['MAX_BATCH_BYTES'],
+        )
+        if len(raw) > limit:
+            raise ValueError('업로드 파일 용량 제한을 초과했습니다.')
+        manifest = get_batch_manifest(company_id, batch_id=batch_id)
+        slot = next(
+            (value for value in manifest.slots if value.slot_key == slot_key),
+            None,
+        )
+        if slot is None:
+            raise ValueError('batch manifest slot not found')
+        result = fill_batch_slot(
+            company_id,
+            batch_id,
+            slot.slot_key,
+            attempt_id,
+            filename=(
+                uploads[0].filename
+                if slot.attempt_generation == 1
+                else slot.filename
+            ),
+            sha256=hashlib.sha256(raw).hexdigest(),
+            raw=raw,
+            worker_id='web',
+        )
+    except SlotAttemptConflict as exc:
+        return jsonify(error=str(exc)), 409
+    except ValueError as exc:
+        response = {'error': str(exc)}
+        try:
+            response['manifest'] = _manifest_payload(
+                get_batch_manifest(company_id, batch_id=batch_id)
+            )
+        except ValueError:
+            pass
+        return jsonify(response), 404 if _manifest_not_found(exc) else 400
+    receipt = get_batch_manifest(company_id, batch_id=batch_id)
+    response = _manifest_payload(receipt)
+    response['result'] = {
+        'batch_id': result.batch_id,
+        'slot_id': result.slot_id,
+        'slot_key': result.slot_key,
+        'attempt_id': result.attempt_id,
+        'source_id': result.source_id,
+        'run_id': result.run_id,
+        'status': result.status,
+        'created': result.created,
+    }
+    return jsonify(response), 201 if result.created else 200
+
+
+def _slot_attempt_payload(result):
+    return {
+        'batch_id': result.batch_id,
+        'slot_id': result.slot_id,
+        'slot_key': result.slot_key,
+        'batch_item_id': result.batch_item_id,
+        'attempt_id': result.attempt_id,
+        'previous_attempt_id': result.previous_attempt_id,
+        'generation': result.generation,
+        'status': result.status,
+        'request_key': result.request_key,
+        'receive_expires_at': result.receive_expires_at,
+        'lease_expires_at': result.lease_expires_at,
+        'deadline_kind': result.deadline_kind,
+        'deadline_expires_at': result.deadline_expires_at,
+        'deadline_expired': result.deadline_expired,
+        'is_current': result.is_current,
+        'fill_permitted': result.fill_permitted,
+        'retry_permitted': result.retry_permitted,
+        'created': result.created,
+    }
+
+
+@bp.route('/batches/<int:batch_id>/manifest/slots/retry',
+          methods=['GET', 'POST'])
+def retry_manifest_slot(batch_id):
+    company_id = _manifest_company(batch_id)
+    if request.method != 'POST':
+        slot_key = request.args.get('slot_key')
+        request_key = request.args.get('request_key')
+        if not slot_key or not request_key:
+            return jsonify(
+                error='slot_key and request_key are required'
+            ), 400
+        try:
+            result = get_batch_slot_attempt(
+                company_id,
+                batch_id,
+                slot_key,
+                request_key=request_key,
+            )
+        except ManifestRequestNotFound as exc:
+            return jsonify(error=str(exc), code='request_key_not_found'), 404
+        except ValueError as exc:
+            missing = _manifest_not_found(exc)
+            return jsonify(error=str(exc)), 404 if missing else 400
+        return jsonify(_slot_attempt_payload(result))
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict) or set(payload) != {
+        'slot_key', 'request_key', 'expected_attempt_id'
+    }:
+        return jsonify(error='slot retry metadata is incomplete'), 400
+    try:
+        result = retry_batch_slot(
+            company_id,
+            batch_id,
+            payload['slot_key'],
+            request_key=payload['request_key'],
+            expected_attempt_id=payload['expected_attempt_id'],
+        )
+    except SlotAttemptConflict as exc:
+        return jsonify(error=str(exc)), 409
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 404 if _manifest_not_found(exc) else 400
+    return jsonify(_slot_attempt_payload(result)), 201 if result.created else 200
 
 
 @bp.get('/companies/<int:company_id>/notebook')
@@ -599,6 +1176,10 @@ def batch_notebook(batch_id):
             )
         except RecursionError:
             return jsonify(error='JSON nesting is too deep'), 400
+        except NotebookEditConflict as exc:
+            return jsonify(
+                error=str(exc), code='notebook_edit_conflict'
+            ), 409
         except ValueError as exc:
             return jsonify(error=str(exc)), 400
     with db_session() as db:
@@ -607,6 +1188,84 @@ def batch_notebook(batch_id):
         if request.args.get('view') == 'summary':
             return render_template('notebook_read.html', notebook=data, sample_label=sample_label)
         return jsonify(data)
+
+
+@bp.route('/batches/<int:batch_id>/reflection', methods=['GET', 'POST'])
+def batch_reflection(batch_id):
+    _int(batch_id)
+    if request.method != 'POST':
+        with db_session() as db:
+            batch = _read_batch(db, batch_id)
+            return jsonify(_reflection_payload(db, batch.id))
+
+    with db_session() as db:
+        batch = _read_batch(db, batch_id)
+        if not can_write(db, batch.company_id):
+            abort(403)
+
+    try:
+        text, expected_version = _reflection_submission()
+    except RecursionError:
+        error = 'JSON nesting is too deep'
+        if request.is_json:
+            return jsonify(error=error), 400
+        return render_template('error.html', message=error), 400
+    except ValueError as exc:
+        if request.is_json:
+            return jsonify(error=str(exc)), 400
+        return render_template('error.html', message=str(exc)), 400
+
+    conflict = None
+    with write_session() as db:
+        batch = _read_batch(db, batch_id)
+        if not can_write(db, batch.company_id):
+            abort(403)
+        current = db.get(BatchReflection, batch.id)
+        current_version = current.version if current is not None else 0
+        if current_version != expected_version:
+            conflict = _reflection_payload(db, batch.id)
+        elif current is None:
+            current = BatchReflection(
+                batch_id=batch.id,
+                text=text,
+                version=1,
+                created_at=utc_now(),
+                updated_at=utc_now(),
+            )
+            db.add(current)
+        else:
+            updated = db.execute(
+                update(BatchReflection)
+                .where(
+                    BatchReflection.batch_id == batch.id,
+                    BatchReflection.version == expected_version,
+                )
+                .values(
+                    text=text,
+                    version=expected_version + 1,
+                    updated_at=utc_now(),
+                )
+            )
+            if updated.rowcount != 1:
+                conflict = _reflection_payload(db, batch.id)
+
+    if conflict is not None:
+        message = (
+            '다른 사용자가 먼저 고찰을 저장했습니다. '
+            '현재 내용을 확인한 뒤 다시 편집하세요.'
+        )
+        if request.is_json:
+            return jsonify(error=message, **conflict), 409
+        flash(message, 'error')
+        with db_session() as db:
+            batch = _read_batch(db, batch_id)
+            return _analysis_view(db, batch.company_id, batch), 409
+
+    result = {'text': text, 'version': expected_version + 1}
+    if request.is_json:
+        return jsonify(result)
+    flash('배치 고찰을 저장했습니다.')
+    return redirect(url_for('web.batch', batch_id=batch_id), code=303)
 
 
 @bp.route('/batches/<int:batch_id>/review', methods=['GET', 'POST'])
@@ -649,13 +1308,34 @@ def batch_share(batch_id):
 @bp.post('/batches/<int:batch_id>/memo')
 def batch_memo(batch_id):
     with db_session() as db:
-        _read_batch(db, batch_id)
+        batch = _read_batch(db, batch_id)
+        if not can_write(db, batch.company_id):
+            abort(403)
     try:
-        memo = request.form.get('memo', '')
-        set_batch_memo(batch_id, memo)
+        if request.is_json:
+            payload = request.get_json(silent=True)
+        else:
+            required = ('memo', 'notebook_version', 'memo_version')
+            if any(len(request.form.getlist(key)) != 1 for key in required):
+                raise ValueError(
+                    'memo requires memo, notebook_version, and memo_version'
+                )
+            notebook_version = request.form['notebook_version']
+            payload = {
+                'memo': request.form['memo'],
+                'notebook_version': (
+                    None if notebook_version == '' else _int(notebook_version)
+                ),
+                'memo_version': request.form['memo_version'],
+            }
+        result = save_batch_notebook(batch_id, payload)
+    except RecursionError:
+        return jsonify(error='JSON nesting is too deep'), 400
+    except NotebookEditConflict as exc:
+        return jsonify(error=str(exc), code='notebook_edit_conflict'), 409
     except ValueError as exc:
         return jsonify(error=str(exc)), 400
-    return jsonify(batch_id=batch_id, memo=memo)
+    return jsonify(result)
 
 
 @bp.post('/batches/<int:batch_id>/visibility')
@@ -675,18 +1355,14 @@ def batch_visibility(batch_id):
 @bp.route('/batches/<int:batch_id>/items', methods=['GET', 'POST'])
 def batch_items(batch_id):
     with db_session() as db:
-        cid = _read_batch(db, batch_id).company_id
-    item_ids = []
+        company_id = _read_batch(db, batch_id).company_id
     if request.method == 'POST':
-        _check_write(cid)
-        try:
-            _, item_ids = upload_analysis(cid, None, _uploads(), batch_id=batch_id, return_items=True)
-        except ValueError as exc:
-            return jsonify(error=str(exc)), 400
+        _check_write(company_id)
+        abort(405)
     with db_session() as db:
         _read_batch(db, batch_id)
         rows = _batch_rows(db, batch_id)
-    return jsonify(batch_id=batch_id, item_ids=item_ids, rows=rows)
+    return jsonify(batch_id=batch_id, item_ids=[], rows=rows)
 
 
 @bp.get('/batches/<int:batch_id>')
@@ -696,12 +1372,32 @@ def batch(batch_id):
         return _analysis_view(db, b.company_id, b)
 
 
+def _run_measurement(db, run, source, batch):
+    slot = db.scalar(
+        select(BatchManifestSlot)
+        .join(BatchSlotAttempt, BatchSlotAttempt.slot_id == BatchManifestSlot.id)
+        .where(
+            BatchSlotAttempt.run_id == run.id,
+            BatchSlotAttempt.source_id == source.id,
+            BatchManifestSlot.batch_id == batch.id,
+        )
+    )
+    if slot is not None:
+        return slot.concentration, slot.concentration_unit
+    if db.get(BatchManifest, batch.id) is not None:
+        return None, None
+    return run.concentration, 'pg/mL'
+
+
 @bp.get('/runs/<int:run_id>')
 def run(run_id):
     with db_session() as db:
         item = get_or_404(db, AnalysisRun, run_id)
         source = get_or_404(db, SourceLog, item.source_id)
-        _read_source_batch(db, source)
+        source_batch = _read_source_batch(db, source)
+        analysis_concentration, analysis_concentration_unit = _run_measurement(
+            db, item, source, source_batch
+        )
         ctx = _company_context(db, item.company_id)
         revisions = db.scalars(select(CalibrationRevision).where(CalibrationRevision.company_id == item.company_id, CalibrationRevision.serial == source.serial, CalibrationRevision.channel == source.channel).order_by(CalibrationRevision.id.desc())).all()
         history = db.scalars(select(AnalysisRun).where(AnalysisRun.source_id == source.id).order_by(AnalysisRun.id.desc())).all()
@@ -710,13 +1406,23 @@ def run(run_id):
         selected_derived = _derived_selection(db, item, setting_id, derived_versions) if setting_id else None
         projection = project(item, get_default_experimental(db, item.id), view, selected_derived)
         result = projection['result']
-        raw_unavailable = bool(projection['error'] and 'Raw view is unavailable:' in projection['error'])
+        raw_unavailable = projection['error'] is not None and view == 'raw'
+        basis_state = db.get(CompanyBasisState, item.company_id)
+        result_export_ready = (
+            basis_state is not None and basis_state.comparison_ready == 1
+        )
+        stored_result = item.result if isinstance(item.result, dict) else {}
         return render_template('run.html', **ctx, active_tab='analysis', run=item, source=source, revisions=revisions, history=history,
                                result=result, result_view=view, raw_unavailable=raw_unavailable, display_warnings=projection['display_warnings'],
                                experimental=projection['experimental'], base_experimental=projection['base_experimental'], derived_versions=derived_versions,
                                selected_derived=selected_derived, display_alpha=projection['alpha'],
                                display_alpha_mode=projection['alpha_mode'], display_revision_id=projection['revision_id'],
-                               projection_error=projection['error'])
+                               projection_error=projection['error'],
+                               result_export_ready=result_export_ready,
+                               analysis_concentration=analysis_concentration,
+                               analysis_concentration_unit=analysis_concentration_unit,
+                               stored_alpha=item.alpha,
+                               stored_curves=stored_result.get('curves'))
 
 
 @bp.get('/runs/<int:run_id>/focus')
@@ -728,10 +1434,13 @@ def run_focus(run_id):
         view, setting_id = _view(request.args.get('view', 'raw'))
         selected_derived = _derived_selection(db, item, setting_id) if setting_id else None
         projection = project(item, get_default_experimental(db, item.id), view, selected_derived)
+        stored_result = item.result if isinstance(item.result, dict) else {}
         return jsonify(
             run_id=item.id,
             filename=source.filename,
             result=projection['result'],
+            stored_alpha=item.alpha,
+            stored_curves=stored_result.get('curves'),
             repairs=item.repairs or [],
             experimental=projection['experimental'],
             base_experimental=projection['base_experimental'],
@@ -750,18 +1459,19 @@ def run_reanalyze(run_id):
     with db_session() as db:
         previous = get_or_404(db, AnalysisRun, run_id)
         _read_source_batch(db, get_or_404(db, SourceLog, previous.source_id))
-    rid = reanalyze(run_id, None, alpha_mode=request.form.get('alpha_mode', 'off'),
-                    revision_id=_int(request.form.get('revision_id')), alpha=request.form.get('alpha') or None)
-    return redirect(url_for('web.run', run_id=rid))
+        company_id = previous.company_id
+    _check_write(company_id)
+    abort(405)
 
 
 @bp.post('/logs/<int:source_id>/concentration')
 def concentration(source_id):
     with db_session() as db:
-        _read_source_batch(db, get_or_404(db, SourceLog, source_id))
-    set_concentration(source_id, request.form.get('concentration') or None)
-    rid = _int(request.form.get('run_id'))
-    return redirect(url_for('web.run', run_id=rid) if rid else url_for('web.home'))
+        source = get_or_404(db, SourceLog, source_id)
+        _read_source_batch(db, source)
+        company_id = source.company_id
+    _check_write(company_id)
+    abort(405)
 
 
 def _calibration_rows(db, company_id):
@@ -772,87 +1482,125 @@ def _calibration_rows(db, company_id):
 
 @bp.route('/companies/<int:company_id>/calibrations', methods=['GET', 'POST'])
 def calibrations(company_id):
-    if request.method == 'POST':
-        _check_write(company_id)
-        if request.form.get('kind') == 'manual':
+    if request.method != 'POST':
+        return redirect(
+            url_for(
+                'web.company',
+                company_id=company_id,
+                _anchor='channel-calibrations',
+            )
+        )
+    _check_write(company_id)
+    try:
+        kind = request.form.get('kind')
+        if kind == 'manual':
             publish_manual(company_id, None, request.form.get('serial', ''), request.form.get('channel', ''), request.form.get('alpha'), request.form.get('reason', ''))
-        else:
+        elif kind == 'blank':
             publish_blank(company_id, None, _uploads(False))
-    return redirect(url_for('validation_web.page', company_id=company_id, _anchor='channel-calibrations'))
+        else:
+            raise ValueError('지원하지 않는 보정 등록 방식입니다.')
+    except BasisRolloutConflict as exc:
+        return render_template('error.html', message=str(exc)), 409
+    flash('α 후보 변경을 등록했습니다. 재계산 진행을 확인하세요.')
+    return redirect(
+        url_for('web.company', company_id=company_id, _anchor='basis-rollout')
+    )
 
 
 @bp.get('/companies/<int:company_id>/comparison')
 def comparison(company_id):
     with db_session() as db:
         ctx = _company_context(db, company_id)
-        r, s = AnalysisRun, SourceLog
-        batch_key = s.batch_id
-        filters = {k:request.args.get(k, '') for k in ('batch_id','serial','channel','period','version')}
-        filters['version'] = filters['version'] or 'latest'
-        if filters['version'] not in ('latest','all') or filters['period'] not in ('','all','7','30','90'):
+        filters = {
+            key: request.args.get(key, '')
+            for key in ('batch_id', 'serial', 'channel', 'period')
+        }
+        if filters['period'] not in ('', 'all', '7', '30', '90'):
             abort(400)
-        stmt = (select(batch_key.label('batch_id'), Batch.visibility.label('batch_visibility'), s.filename, r.status, r.error, *_summary_columns())
-                .select_from(r).join(s, s.id == r.source_id).join(Batch, Batch.id == s.batch_id)
-                .outerjoin(ExperimentalIndex, (ExperimentalIndex.run_id == r.id) & (ExperimentalIndex.method_version == METHOD_VERSION))
-                .where(r.company_id == company_id, s.company_id == company_id, *_visible_batches(db, company_id)))
-        if filters['version'] == 'latest':
-            latest = select(func.max(r.id)).where(r.company_id == company_id).group_by(r.source_id)
-            stmt = stmt.where(r.id.in_(latest), r.status == 'succeeded')
         if filters['batch_id']:
-            stmt = stmt.where(batch_key == _int(filters['batch_id']))
-        if filters['serial']:
-            stmt = stmt.where(s.serial == filters['serial'])
-        if filters['channel']:
-            stmt = stmt.where(s.channel == filters['channel'])
-        if filters['period'] not in ('','all'):
-            since = datetime.now(timezone.utc) - timedelta(days=int(filters['period']))
-            stmt = stmt.where(r.created_at >= since.isoformat())
-        rows = _serialize_rows(db, stmt.order_by(r.id.desc()))
-        for row in rows:
-            row['item_id'] = None
-        serials = db.scalars(select(s.serial).join(Batch, Batch.id == s.batch_id).where(s.company_id == company_id, *_visible_batches(db, company_id)).distinct().order_by(s.serial)).all()
-        channels = db.scalars(select(s.channel).join(Batch, Batch.id == s.batch_id).where(s.company_id == company_id, *_visible_batches(db, company_id)).distinct().order_by(s.channel)).all()
-        return render_template('comparison.html', **ctx, active_tab='comparison', dashboard_rows=rows, filter_values=filters,
-                               batches=_recent_batches(db, company_id), serials=serials, channels=channels)
+            filters['batch_id'] = _int(filters['batch_id'])
+        workspace = build_comparison_workspace(
+            db,
+            company_id=company_id,
+            include_hidden=ctx['writable'],
+            filters=filters,
+        )
+        options = workspace['filter_options']
+        return render_template(
+            'comparison.html',
+            **ctx,
+            active_tab='comparison',
+            comparison_workspace=workspace,
+            comparison_export_url=url_for(
+                'web.comparison_export', company_id=company_id
+            ),
+            dashboard_rows=workspace['rows'],
+            filter_values=filters,
+            batches=_recent_batches(db, company_id),
+            serials=options['serials'],
+            channels=options['channels'],
+            basis=_basis_context(db, company_id),
+        )
 
 
-@bp.route('/companies/<int:company_id>/scenarios', methods=['GET', 'POST'])
-def scenarios(company_id):
-    if request.method == 'POST':
-        payload = request.get_json(silent=True)
-        if not isinstance(payload, dict) or type(payload.get('save', False)) is not bool:
-            return jsonify(error='비교 조건을 확인하세요.'), 400
-        try:
-            if payload.get('save', False):
-                result = save_scenario(company_id, payload)
-            else:
-                with db_session() as db:
-                    get_or_404(db, Company, company_id)
-                    result = build_scenario(db, company_id, payload)
-        except ValueError as exc:
-            return jsonify(error=str(exc)), 400
-        return jsonify(result), 201 if payload.get('save', False) else 200
-    with db_session() as db:
-        get_or_404(db, Company, company_id)
-        revisions = db.scalars(select(CalibrationRevision).where(CalibrationRevision.company_id == company_id)
-                               .order_by(CalibrationRevision.serial, CalibrationRevision.channel, CalibrationRevision.revision.desc())).all()
-        saved = [{key: scenario[key] for key in ('id', 'name', 'mode', 'created_at')}
-                 for scenario in list_scenarios(db, company_id)]
-        return jsonify(scenarios=saved, revisions=[{key: getattr(revision, key) for key in ('id', 'serial', 'channel', 'revision', 'alpha')} for revision in revisions])
-
-
-@bp.post('/companies/<int:company_id>/index-comparison')
-def index_comparison(company_id):
-    payload = request.get_json(silent=True)
-    if not isinstance(payload, dict):
-        return jsonify(error='비교 조건을 확인하세요.'), 400
+@bp.get('/companies/<int:company_id>/comparison/detail')
+def comparison_detail(company_id):
+    try:
+        selection = json.loads(request.args.get('selection', ''))
+    except (TypeError, ValueError, RecursionError):
+        abort(400)
     try:
         with db_session() as db:
             get_or_404(db, Company, company_id)
-            result = build_index_comparison(db, company_id, payload)
+            detail = build_comparison_detail(
+                db,
+                company_id=company_id,
+                include_hidden=can_write(db, company_id),
+                selection=selection,
+            )
+    except ComparisonSelectionChanged:
+        return jsonify(error=COMPARISON_REFRESH_MESSAGE), 409
     except ValueError as exc:
         return jsonify(error=str(exc)), 400
-    return jsonify(result)
+    return jsonify(detail)
+
+
+@bp.post('/companies/<int:company_id>/comparison/export')
+def comparison_export(company_id):
+    payload = request.get_json(silent=True) if request.is_json else None
+    if payload is not None:
+        if not isinstance(payload, dict):
+            abort(400)
+        fmt = payload.get('format')
+        selections = payload.get('selections')
+    else:
+        fmt = request.form.get('format')
+        try:
+            selections = json.loads(request.form.get('selections', ''))
+        except (TypeError, ValueError, RecursionError):
+            selections = None
+    if fmt not in ('csv', 'xlsx'):
+        abort(400)
+    try:
+        with db_session() as db:
+            get_or_404(db, Company, company_id)
+            rows = select_comparison_rows(
+                db,
+                company_id=company_id,
+                include_hidden=can_write(db, company_id),
+                selections=selections,
+            )
+            exported, mime = export_comparison(rows, fmt)
+    except ComparisonSelectionChanged:
+        return jsonify(error=COMPARISON_REFRESH_MESSAGE), 409
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+    return send_file(
+        BytesIO(exported),
+        mimetype=mime,
+        as_attachment=True,
+        download_name=f'indexcal-comparison-{company_id}.{fmt}',
+    )
 
 
 @bp.get('/companies/<int:company_id>/scenarios/<int:scenario_id>')
@@ -928,15 +1676,197 @@ def _selected_export_pairs(db, args):
     return cid, pairs, f'selected-{cid}'
 
 
+def _analysis_batch_selector():
+    values = (
+        request.args.getlist('analysis_batch_id')
+        + request.form.getlist('analysis_batch_id')
+    )
+    if not values:
+        return None
+    identifiers = {_int(value) for value in values}
+    if len(identifiers) != 1:
+        abort(400)
+    return identifiers.pop()
+
+
+def _analysis_run_selector():
+    values = (
+        request.args.getlist('analysis_run_id')
+        + request.form.getlist('analysis_run_id')
+    )
+    if not values:
+        return None
+    identifiers = {_int(value) for value in values}
+    if len(identifiers) != 1:
+        abort(400)
+    return identifiers.pop()
+
+
+def _analysis_export_pairs(db, args, batch_id):
+    batch = _read_batch(db, batch_id)
+    company_id = _int(args.get('company_id'))
+    if company_id is not None and company_id != batch.company_id:
+        abort(400)
+    if any(args.getlist(key) for key in ('batch_id', 'run_id', 'run_ids')):
+        abort(400)
+    if request.method in ('GET', 'HEAD'):
+        if set(args) - {'analysis_batch_id', 'format', 'view'}:
+            abort(400)
+        items = db.scalars(
+            select(BatchItem)
+            .where(BatchItem.batch_id == batch.id)
+            .order_by(BatchItem.id)
+        ).all()
+        return (
+            batch.company_id,
+            [
+                (
+                    db.get(AnalysisRun, item.run_id)
+                    if item.run_id is not None
+                    else None,
+                    item,
+                )
+                for item in items
+            ],
+            f'analysis-batch-{batch.id}',
+        )
+    item_ids = list(dict.fromkeys(_int(value) for value in args.getlist('item_ids')))
+    if not item_ids or len(item_ids) > 2000:
+        abort(400)
+    pairs = []
+    for item_id in item_ids:
+        item = get_or_404(db, BatchItem, item_id)
+        if item.batch_id != batch.id:
+            abort(400)
+        run = db.get(AnalysisRun, item.run_id) if item.run_id else None
+        if run is not None and (
+            run.company_id != batch.company_id
+            or item.source_id != run.source_id
+        ):
+            abort(404)
+        pairs.append((run, item))
+    return batch.company_id, pairs, f'analysis-batch-{batch.id}'
+
+
+def _analysis_run_export_pair(db, args, run_id):
+    if request.method not in ('GET', 'HEAD'):
+        abort(400)
+    if set(args) - {'analysis_run_id', 'format', 'view'}:
+        abort(400)
+    run = get_or_404(db, AnalysisRun, run_id)
+    source = get_or_404(db, SourceLog, run.source_id)
+    batch = _read_source_batch(db, source)
+    if run.company_id != batch.company_id:
+        abort(404)
+    return run.company_id, [(run, None)], f'analysis-run-{run.id}'
+
+
+def _export_measurement(db, batch, item, run, source):
+    if db.get(BatchManifest, batch.id) is None:
+        concentration = run.concentration if run is not None else (
+            source.concentration if source is not None else None
+        )
+        return concentration, 'pg/mL', False
+
+    item_slot = None
+    if item is not None:
+        item_slot = db.scalar(
+            select(BatchManifestSlot).where(
+                BatchManifestSlot.batch_id == batch.id,
+                BatchManifestSlot.batch_item_id == item.id,
+            )
+        )
+
+    attempt_slot = None
+    if run is not None and source is not None:
+        attempt_slot = db.scalar(
+            select(BatchManifestSlot)
+            .join(
+                BatchSlotAttempt,
+                BatchSlotAttempt.slot_id == BatchManifestSlot.id,
+            )
+            .where(
+                BatchManifestSlot.batch_id == batch.id,
+                BatchSlotAttempt.run_id == run.id,
+                BatchSlotAttempt.source_id == source.id,
+            )
+        )
+    elif source is not None:
+        attempt_slot = db.scalar(
+            select(BatchManifestSlot)
+            .join(
+                BatchSlotAttempt,
+                BatchSlotAttempt.slot_id == BatchManifestSlot.id,
+            )
+            .where(
+                BatchManifestSlot.batch_id == batch.id,
+                BatchSlotAttempt.source_id == source.id,
+            )
+        )
+
+    slot = item_slot if item is not None else attempt_slot
+    if (
+        slot is None
+        or (source is not None and attempt_slot is None)
+        or (
+            item_slot is not None
+            and attempt_slot is not None
+            and item_slot.id != attempt_slot.id
+        )
+    ):
+        abort(409, description='분석 배치 슬롯 정보를 사용할 수 없습니다.')
+    return slot.concentration, slot.concentration_unit, True
+
+
+def _require_result_export_ready(db, company_id):
+    state = db.get(CompanyBasisState, company_id)
+    if state is None:
+        abort(404)
+    if state.comparison_ready != 1:
+        abort(
+            409,
+            description=(
+                '초기 비교 백필 중에는 현재 결과를 내보낼 수 없습니다. '
+                '당시 상세와 원본을 이용하세요.'
+            ),
+        )
+
+
 @bp.route('/exports', methods=['GET', 'POST'])
 def export_results():
     args = request.form if request.method == 'POST' else request.args
+    analysis_batch_id = _analysis_batch_selector()
+    analysis_run_id = _analysis_run_selector()
+    if analysis_batch_id is not None and analysis_run_id is not None:
+        abort(400)
+    analysis_export = (
+        analysis_batch_id is not None or analysis_run_id is not None
+    )
     fmt = args.get('format', 'csv')
     view, setting_id = _view(args.get('view', 'stored'))
     if fmt not in ('csv', 'xlsx'):
         abort(400)
     with db_session() as db:
-        cid, pairs, label = _selected_export_pairs(db, args) if request.method == 'POST' else _export_pairs(db, args)
+        if analysis_batch_id is not None:
+            cid, pairs, label = _analysis_export_pairs(
+                db, args, analysis_batch_id
+            )
+            _require_result_export_ready(db, cid)
+        elif analysis_run_id is not None:
+            cid, pairs, label = _analysis_run_export_pair(
+                db, args, analysis_run_id
+            )
+            _require_result_export_ready(db, cid)
+        elif request.method == 'POST':
+            requested_company_id = _int(args.get('company_id'))
+            if requested_company_id is None:
+                abort(400)
+            get_or_404(db, Company, requested_company_id)
+            _require_result_export_ready(db, requested_company_id)
+            cid, pairs, label = _selected_export_pairs(db, args)
+        else:
+            cid, pairs, label = _export_pairs(db, args)
+            _require_result_export_ready(db, cid)
         company = get_or_404(db, Company, cid)
         setting = None
         derived = {}
@@ -955,14 +1885,52 @@ def export_results():
                 setting_id,
             )
         rows = []
+        unit_aware = analysis_export
         for run, item in pairs:
+            if item is not None and run is not None and (
+                item.run_id != run.id
+                or item.source_id != run.source_id
+                or run.company_id != cid
+            ):
+                abort(404)
             source_id = run.source_id if run else item.source_id
             source = db.get(SourceLog, source_id) if source_id else None
+            if run is not None and (
+                source is None or run.company_id != cid
+            ):
+                abort(404)
             batch = _read_batch(db, item.batch_id) if item else _read_source_batch(db, source)
+            if source is not None and (
+                source.company_id != cid
+                or source.batch_id != batch.id
+            ):
+                abort(404)
+            concentration, concentration_unit, manifest_measurement = (
+                _export_measurement(db, batch, item, run, source)
+            )
+            unit_aware = unit_aware or manifest_measurement
             experimental = get_default_experimental(db, run.id) if run else None
             selected_derived = None
             if setting is not None:
                 selected_derived = next(iter(derived.get(run.id, [])), _missing_derived(setting)) if run else _missing_derived(setting)
-            rows.append(record(run, source, company, item, batch=batch, view=view, experimental=experimental, derived=selected_derived))
-        payload, mime = export(rows, fmt, include_derived=setting_id is not None)
+            rows.append(record(
+                run, source, company, item, batch=batch, view=view,
+                experimental=experimental, derived=selected_derived,
+                concentration=concentration,
+                concentration_unit=concentration_unit,
+            ))
+        columns = None
+        if unit_aware:
+            columns = (
+                ANALYSIS_COLUMNS
+                if setting_id is not None
+                else ANALYSIS_BASE_COLUMNS
+            )
+        payload, mime = export(
+            rows,
+            fmt,
+            include_derived=setting_id is not None,
+            columns=columns,
+            xml_safe_text=unit_aware,
+        )
         return send_file(BytesIO(payload), mimetype=mime, as_attachment=True, download_name=f'indexcal-{label}.{fmt}')

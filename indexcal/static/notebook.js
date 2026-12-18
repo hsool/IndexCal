@@ -17,7 +17,7 @@
         pendingLoad: null,
         loadFailed: false,
         loadDisabled: null,
-        recordId: null,
+        notebookVersion: null,
         batchLoadSequence: 0,
         pendingBatchLoad: null,
         batchLoadFailed: false,
@@ -31,6 +31,7 @@
         baseRecord: null,
         memoBaseline: '',
         memoBaselineBatchId: null,
+        memoVersion: null,
         notebookBaseline: '',
         defaultMemoLimit: 8002,
         memoLimit: 8002,
@@ -356,7 +357,12 @@
     if (text) {
       try { data = JSON.parse(text); } catch { data = null; }
     }
-    if (!response.ok) throw new Error(data?.error || `요청 실패 (${response.status})`);
+    if (!response.ok) {
+      const error = new Error(data?.error || `요청 실패 (${response.status})`);
+      error.status = response.status;
+      error.payload = data;
+      throw error;
+    }
     return data;
   }
 
@@ -460,7 +466,14 @@
       setStatus(editor, '연구노트 기록을 바꾸려면 분석 대상을 선택하거나 직접 입력하세요.', true);
       return;
     }
-    const payload = {};
+    if (state.memoVersion === null) {
+      setStatus(editor, '현재 배치 판본을 다시 불러온 후 저장하세요.', true);
+      return;
+    }
+    const payload = {
+      notebook_version: state.notebookVersion,
+      memo_version: state.memoVersion,
+    };
     if (notebookChanged) Object.assign(payload, notebook);
     if (memoChanged) payload.memo = memo;
     if (!notebookChanged && !memoChanged) {
@@ -486,7 +499,13 @@
       }
     } catch (error) {
       if (sequence === state.saveSequence && editor.dataset.batchId === batchId) {
-        setStatus(editor, error.message, true);
+        setStatus(
+          editor,
+          error.status === 409
+            ? `${error.message} 현재 입력한 초안은 유지되었습니다. 최신 판본을 확인한 뒤 다시 반영하세요.`
+            : error.message,
+          true
+        );
       }
     } finally {
       reviewChange(batchId, false);
@@ -570,11 +589,14 @@
       const response = await requestJSON(requestedUrl);
       if (sequence !== state.batchLoadSequence || editor.dataset.batchId !== requestedBatchId) return false;
       const data = response || {};
-      state.recordId = data.id ?? null;
+      state.notebookVersion = data.notebook_version ?? null;
       setAnalyte(editor, data.analyte || '');
       applyRecord(editor, data.id == null ? emptyRecord() : data.record);
       const refreshMemo = !preserveMemo || state.memoBaselineBatchId !== requestedBatchId;
-      if (refreshMemo) assignMemo(editor, data.memo, data.memo_limit);
+      if (refreshMemo) {
+        assignMemo(editor, data.memo, data.memo_limit);
+        state.memoVersion = typeof data.memo_version === 'string' ? data.memo_version : null;
+      }
       if (!await loadCompanyNotebook(editor, readAnalyte(editor), false, data.profile_id)) return false;
       if (sequence !== state.batchLoadSequence || editor.dataset.batchId !== requestedBatchId) return false;
       if (data.profile_id != null) {
@@ -791,7 +813,7 @@
       const editor = document.querySelector('[data-notebook-editor="upload"]');
       if (!editor) return;
       const state = editorState(editor);
-      state.recordId = null;
+      state.notebookVersion = null;
       state.loadSequence += 1;
       state.profileSaveSequence += 1;
       state.pendingLoad = null;
@@ -808,6 +830,7 @@
       assignMemo(editor, '', state.defaultMemoLimit);
       state.memoBaseline = '';
       state.memoBaselineBatchId = null;
+      state.memoVersion = null;
       state.notebookBaseline = '';
       const name = editor.querySelector('[data-notebook-profile-name]');
       if (name) name.value = '';

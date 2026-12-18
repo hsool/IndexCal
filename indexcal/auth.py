@@ -12,6 +12,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from werkzeug.security import check_password_hash, generate_password_hash
 
+from .basis import create_initial_basis
 from .db import db_session, write_session
 from .models import Company, OperatorCredential, Profile
 
@@ -164,15 +165,17 @@ def create_company(name: str, password: str) -> int:
     new_password = _validate_new_password(password)
     password_hash = generate_password_hash(new_password)
 
-    try:
-        with write_session() as db:
-            company = Company(name=company_name, password_hash=password_hash)
-            db.add(company)
+    with write_session() as db:
+        company = Company(name=company_name, password_hash=password_hash)
+        db.add(company)
+        try:
             db.flush()
-            company_id = company.id
-    except IntegrityError as exc:
-        raise ValueError("company name already exists") from exc
-    return company_id
+        except IntegrityError as exc:
+            if str(exc.orig) == "UNIQUE constraint failed: companies.name":
+                raise ValueError("company name already exists") from exc
+            raise
+        create_initial_basis(db, company_id=company.id, comparison_ready=True)
+        return company.id
 
 
 def unlock(company_id: int, password: str) -> bool:

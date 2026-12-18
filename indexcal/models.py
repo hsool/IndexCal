@@ -9,6 +9,7 @@ from sqlalchemy import (
     CheckConstraint,
     Float,
     ForeignKey,
+    ForeignKeyConstraint,
     Index,
     Integer,
     LargeBinary,
@@ -82,6 +83,12 @@ class SourceLog(Base):
 class Batch(Base):
     __tablename__ = "batches"
     __table_args__ = (
+        Index(
+            "ux_batches_company_id_id",
+            "company_id",
+            "id",
+            unique=True,
+        ),
         CheckConstraint(
             "visibility IN ('public', 'hidden', 'deleted')",
             name="ck_batches_visibility",
@@ -99,8 +106,31 @@ class Batch(Base):
     )
 
 
+class BatchReflection(Base):
+    __tablename__ = "batch_reflections"
+    __table_args__ = (
+        CheckConstraint("version >= 1", name="ck_batch_reflections_version"),
+    )
+
+    batch_id: Mapped[int] = mapped_column(
+        ForeignKey("batches.id"), primary_key=True
+    )
+    text: Mapped[str] = mapped_column(Text, nullable=False)
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    created_at: Mapped[str] = mapped_column(String(40), nullable=False, default=utc_now)
+    updated_at: Mapped[str] = mapped_column(String(40), nullable=False, default=utc_now)
+
+
 class BatchItem(Base):
     __tablename__ = "batch_items"
+    __table_args__ = (
+        Index(
+            "ux_batch_items_batch_id_id",
+            "batch_id",
+            "id",
+            unique=True,
+        ),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     batch_id: Mapped[int] = mapped_column(
@@ -115,6 +145,199 @@ class BatchItem(Base):
     )
     status: Mapped[str] = mapped_column(String(32), nullable=False)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class BatchManifest(Base):
+    __tablename__ = "batch_manifests"
+    __table_args__ = (
+        UniqueConstraint(
+            "company_id",
+            "request_key",
+            name="uq_batch_manifests_company_request",
+        ),
+        ForeignKeyConstraint(
+            ["company_id", "basis_id"],
+            ["basis_revisions.company_id", "basis_revisions.id"],
+            name="fk_batch_manifests_company_basis",
+        ),
+        ForeignKeyConstraint(
+            ["company_id", "batch_id"],
+            ["batches.company_id", "batches.id"],
+            name="fk_batch_manifests_company_batch",
+        ),
+        CheckConstraint(
+            "length(fingerprint) = 64",
+            name="ck_batch_manifests_fingerprint",
+        ),
+    )
+
+    batch_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    company_id: Mapped[int] = mapped_column(
+        ForeignKey("companies.id"), nullable=False, index=True
+    )
+    request_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    basis_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    analyte: Mapped[str] = mapped_column(String(120), nullable=False)
+    initial_memo: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    created_at: Mapped[str] = mapped_column(String(40), nullable=False, default=utc_now)
+
+
+class BatchManifestSlot(Base):
+    __tablename__ = "batch_manifest_slots"
+    __table_args__ = (
+        UniqueConstraint(
+            "batch_id",
+            "ordinal",
+            name="uq_batch_manifest_slots_ordinal",
+        ),
+        UniqueConstraint(
+            "batch_id",
+            "slot_key",
+            name="uq_batch_manifest_slots_key",
+        ),
+        ForeignKeyConstraint(
+            ["batch_id", "batch_item_id"],
+            ["batch_items.batch_id", "batch_items.id"],
+            name="fk_batch_manifest_slots_batch_item",
+        ),
+        ForeignKeyConstraint(
+            ["id", "current_attempt_id"],
+            ["batch_slot_attempts.slot_id", "batch_slot_attempts.id"],
+            name="fk_batch_manifest_slots_current_attempt",
+        ),
+        CheckConstraint(
+            "typeof(ordinal) = 'integer' AND ordinal >= 0",
+            name="ck_batch_manifest_slots_ordinal",
+        ),
+        CheckConstraint(
+            "typeof(expected_size) = 'integer' AND expected_size >= 0",
+            name="ck_batch_manifest_slots_expected_size",
+        ),
+        CheckConstraint(
+            "length(expected_sha256) = 64",
+            name="ck_batch_manifest_slots_expected_sha256",
+        ),
+        CheckConstraint(
+            "concentration >= 0",
+            name="ck_batch_manifest_slots_concentration",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(
+        Integer, primary_key=True, autoincrement="ignore_fk"
+    )
+    batch_id: Mapped[int] = mapped_column(
+        ForeignKey("batch_manifests.batch_id"), nullable=False, index=True
+    )
+    batch_item_id: Mapped[int] = mapped_column(Integer, nullable=False, unique=True)
+    ordinal: Mapped[int] = mapped_column(Integer, nullable=False)
+    slot_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    filename: Mapped[str] = mapped_column(String(255), nullable=False)
+    expected_size: Mapped[int] = mapped_column(Integer, nullable=False)
+    expected_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    concentration: Mapped[float] = mapped_column(Float, nullable=False)
+    concentration_unit: Mapped[str] = mapped_column(String(120), nullable=False)
+    current_attempt_id: Mapped[int | None] = mapped_column(
+        Integer, nullable=True, index=True
+    )
+
+
+class BatchSlotAttempt(Base):
+    __tablename__ = "batch_slot_attempts"
+    __table_args__ = (
+        Index(
+            "uq_batch_slot_attempts_source_owner",
+            "source_id",
+            unique=True,
+            sqlite_where=text("source_id IS NOT NULL"),
+        ),
+        Index(
+            "uq_batch_slot_attempts_run_owner",
+            "run_id",
+            unique=True,
+            sqlite_where=text("run_id IS NOT NULL"),
+        ),
+        UniqueConstraint(
+            "slot_id",
+            "id",
+            name="uq_batch_slot_attempts_slot_id",
+        ),
+        UniqueConstraint(
+            "slot_id",
+            "generation",
+            name="uq_batch_slot_attempts_generation",
+        ),
+        UniqueConstraint(
+            "slot_id",
+            "request_key",
+            name="uq_batch_slot_attempts_request",
+        ),
+        ForeignKeyConstraint(
+            ["slot_id", "previous_attempt_id"],
+            ["batch_slot_attempts.slot_id", "batch_slot_attempts.id"],
+            name="fk_batch_slot_attempts_previous",
+        ),
+        CheckConstraint(
+            "typeof(generation) = 'integer' AND generation >= 1",
+            name="ck_batch_slot_attempts_generation",
+        ),
+        CheckConstraint(
+            "(generation = 1 AND previous_attempt_id IS NULL "
+            "AND request_key IS NULL) OR "
+            "(generation > 1 AND previous_attempt_id IS NOT NULL "
+            "AND request_key IS NOT NULL)",
+            name="ck_batch_slot_attempts_retry_identity",
+        ),
+        CheckConstraint(
+            "status IN "
+            "('reserved', 'pending', 'running', 'succeeded', 'failed', 'interrupted')",
+            name="ck_batch_slot_attempts_status",
+        ),
+        CheckConstraint(
+            "typeof(credential_epoch) = 'integer' AND credential_epoch >= 1",
+            name="ck_batch_slot_attempts_credential_epoch",
+        ),
+        CheckConstraint(
+            "grant_expires_at > 0 AND grant_expires_at < 1.0e308",
+            name="ck_batch_slot_attempts_grant_expires_at",
+        ),
+        CheckConstraint(
+            "receive_expires_at > 0 AND receive_expires_at < 1.0e308",
+            name="ck_batch_slot_attempts_receive_expires_at",
+        ),
+        CheckConstraint(
+            "(lease_owner IS NULL AND lease_token IS NULL "
+            "AND lease_expires_at IS NULL) OR "
+            "(lease_owner IS NOT NULL AND lease_token IS NOT NULL "
+            "AND lease_expires_at IS NOT NULL "
+            "AND lease_expires_at > 0 AND lease_expires_at < 1.0e308)",
+            name="ck_batch_slot_attempts_lease",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    slot_id: Mapped[int] = mapped_column(
+        ForeignKey("batch_manifest_slots.id"), nullable=False, index=True
+    )
+    previous_attempt_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    generation: Mapped[int] = mapped_column(Integer, nullable=False)
+    request_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    status: Mapped[str] = mapped_column(String(32), nullable=False)
+    credential_epoch: Mapped[int] = mapped_column(Integer, nullable=False)
+    grant_expires_at: Mapped[float] = mapped_column(Float, nullable=False)
+    receive_expires_at: Mapped[float] = mapped_column(Float, nullable=False)
+    lease_owner: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    lease_token: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    lease_expires_at: Mapped[float | None] = mapped_column(Float, nullable=True)
+    source_id: Mapped[int | None] = mapped_column(
+        ForeignKey("source_logs.id"), nullable=True, index=True
+    )
+    run_id: Mapped[int | None] = mapped_column(
+        ForeignKey("analysis_runs.id"), nullable=True, index=True
+    )
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[str] = mapped_column(String(40), nullable=False, default=utc_now)
 
 
 class CalibrationRevision(Base):
@@ -168,6 +391,293 @@ class CalibrationMember(Base):
         ForeignKey("source_logs.id"), nullable=False, index=True
     )
     result: Mapped[Any] = mapped_column(JSON(none_as_null=True), nullable=False)
+
+
+class BasisRevision(Base):
+    __tablename__ = "basis_revisions"
+    __table_args__ = (
+        UniqueConstraint(
+            "company_id", "revision", name="uq_basis_revisions_company_revision"
+        ),
+        UniqueConstraint(
+            "company_id", "id", name="uq_basis_revisions_company_id"
+        ),
+        CheckConstraint(
+            "typeof(revision) = 'integer' AND revision >= 1",
+            name="ck_basis_revisions_revision",
+        ),
+        CheckConstraint(
+            "gamma >= 0 AND gamma <= 1", name="ck_basis_revisions_gamma"
+        ),
+        CheckConstraint(
+            "soft_lambda >= 0 AND soft_lambda <= 10",
+            name="ck_basis_revisions_soft_lambda",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    company_id: Mapped[int] = mapped_column(
+        ForeignKey("companies.id"), nullable=False, index=True
+    )
+    revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    calibrations: Mapped[Any] = mapped_column(JSON(none_as_null=True), nullable=False)
+    gamma: Mapped[float] = mapped_column(Float, nullable=False)
+    soft_lambda: Mapped[float] = mapped_column(Float, nullable=False)
+    method_version: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[str] = mapped_column(String(40), nullable=False, default=utc_now)
+
+
+class CompanyBasisState(Base):
+    __tablename__ = "company_basis_states"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["company_id", "confirmed_basis_id"],
+            ["basis_revisions.company_id", "basis_revisions.id"],
+            name="fk_company_basis_states_confirmed_basis",
+        ),
+        ForeignKeyConstraint(
+            ["company_id", "candidate_basis_id"],
+            ["basis_revisions.company_id", "basis_revisions.id"],
+            name="fk_company_basis_states_candidate_basis",
+        ),
+        CheckConstraint(
+            "candidate_basis_id IS NULL OR candidate_basis_id != confirmed_basis_id",
+            name="ck_company_basis_states_distinct_pointers",
+        ),
+        CheckConstraint(
+            "comparison_ready IN (0, 1)", name="ck_company_basis_states_ready"
+        ),
+    )
+
+    company_id: Mapped[int] = mapped_column(
+        ForeignKey("companies.id"), primary_key=True
+    )
+    confirmed_basis_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    candidate_basis_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    comparison_ready: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    created_at: Mapped[str] = mapped_column(String(40), nullable=False, default=utc_now)
+
+
+class BasisRollout(Base):
+    __tablename__ = "basis_rollouts"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["company_id", "target_basis_id"],
+            ["basis_revisions.company_id", "basis_revisions.id"],
+            name="fk_basis_rollouts_target_basis",
+        ),
+        ForeignKeyConstraint(
+            ["company_id", "previous_basis_id"],
+            ["basis_revisions.company_id", "basis_revisions.id"],
+            name="fk_basis_rollouts_previous_basis",
+        ),
+        Index(
+            "uq_basis_rollouts_active_company",
+            "company_id",
+            unique=True,
+            sqlite_where=text("status != 'cutover'"),
+        ),
+        CheckConstraint(
+            "kind IN ('initial', 'candidate')",
+            name="ck_basis_rollouts_kind",
+        ),
+        CheckConstraint(
+            "status IN ('enumerating', 'active', 'cutover')",
+            name="ck_basis_rollouts_status",
+        ),
+        CheckConstraint(
+            "slot_scan_max >= 0 AND run_scan_max >= 0 "
+            "AND legacy_scan_max >= 0",
+            name="ck_basis_rollouts_scan_max",
+        ),
+        CheckConstraint(
+            "slot_cursor >= 0 AND slot_cursor <= slot_scan_max "
+            "AND run_cursor >= 0 AND run_cursor <= run_scan_max "
+            "AND legacy_cursor >= 0 AND legacy_cursor <= legacy_scan_max",
+            name="ck_basis_rollouts_cursor",
+        ),
+        CheckConstraint(
+            "(kind = 'initial' AND target_basis_id = previous_basis_id) OR "
+            "(kind = 'candidate' AND target_basis_id != previous_basis_id)",
+            name="ck_basis_rollouts_pointer_relation",
+        ),
+    )
+
+    target_basis_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    company_id: Mapped[int] = mapped_column(
+        ForeignKey("companies.id"), nullable=False, index=True
+    )
+    previous_basis_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    actor: Mapped[str] = mapped_column(String(120), nullable=False)
+    slot_scan_max: Mapped[int] = mapped_column(Integer, nullable=False)
+    run_scan_max: Mapped[int] = mapped_column(Integer, nullable=False)
+    legacy_scan_max: Mapped[int] = mapped_column(Integer, nullable=False)
+    slot_cursor: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    run_cursor: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    legacy_cursor: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    created_at: Mapped[str] = mapped_column(String(40), nullable=False, default=utc_now)
+    cutover_at: Mapped[str | None] = mapped_column(String(40), nullable=True)
+
+
+class BasisWorkItem(Base):
+    __tablename__ = "basis_work_items"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["company_id", "batch_id"],
+            ["batches.company_id", "batches.id"],
+            name="fk_basis_work_items_company_batch",
+        ),
+        ForeignKeyConstraint(
+            ["company_id", "basis_id"],
+            ["basis_revisions.company_id", "basis_revisions.id"],
+            name="fk_basis_work_items_basis",
+        ),
+        ForeignKeyConstraint(
+            ["slot_id", "attempt_id"],
+            ["batch_slot_attempts.slot_id", "batch_slot_attempts.id"],
+            name="fk_basis_work_items_slot_attempt",
+        ),
+        UniqueConstraint(
+            "basis_id",
+            "evidence_kind",
+            "evidence_id",
+            "representative_generation",
+            name="uq_basis_work_items_evidence",
+        ),
+        Index(
+            "ix_basis_work_items_claim",
+            "status",
+            "next_eligible_at",
+            "lease_expires_at",
+            "id",
+        ),
+        CheckConstraint(
+            "evidence_kind IN ('slot', 'run', 'legacy_failure')",
+            name="ck_basis_work_items_evidence_kind",
+        ),
+        CheckConstraint(
+            "status IN "
+            "('waiting', 'pending', 'leased', 'succeeded', 'terminal', 'superseded')",
+            name="ck_basis_work_items_status",
+        ),
+        CheckConstraint(
+            "typeof(representative_generation) = 'integer' "
+            "AND representative_generation >= 0",
+            name="ck_basis_work_items_generation",
+        ),
+        CheckConstraint(
+            "(evidence_kind = 'slot' AND slot_id IS NOT NULL "
+            "AND attempt_id IS NOT NULL AND batch_id IS NOT NULL "
+            "AND batch_item_id IS NOT NULL "
+            "AND representative_generation >= 1) OR "
+            "(evidence_kind = 'run' AND slot_id IS NULL "
+            "AND attempt_id IS NULL AND batch_item_id IS NULL "
+            "AND source_id IS NOT NULL AND run_id IS NOT NULL "
+            "AND representative_generation = 0) OR "
+            "(evidence_kind = 'legacy_failure' AND slot_id IS NULL "
+            "AND attempt_id IS NULL AND batch_id IS NOT NULL "
+            "AND batch_item_id IS NOT NULL AND run_id IS NULL "
+            "AND representative_generation = 0)",
+            name="ck_basis_work_items_evidence_refs",
+        ),
+        CheckConstraint(
+            "(status = 'leased' AND lease_owner IS NOT NULL "
+            "AND lease_token IS NOT NULL AND lease_expires_at IS NOT NULL "
+            "AND lease_expires_at > 0 AND lease_expires_at < 1.0e308) OR "
+            "(status != 'leased' AND lease_owner IS NULL "
+            "AND lease_token IS NULL AND lease_expires_at IS NULL)",
+            name="ck_basis_work_items_lease",
+        ),
+        CheckConstraint(
+            "typeof(lease_generation) = 'integer' AND lease_generation >= 0",
+            name="ck_basis_work_items_lease_generation",
+        ),
+        CheckConstraint(
+            "next_eligible_at >= 0 AND next_eligible_at < 1.0e308",
+            name="ck_basis_work_items_next_eligible",
+        ),
+        CheckConstraint(
+            "typeof(failure_count) = 'integer' AND failure_count >= 0",
+            name="ck_basis_work_items_failure_count",
+        ),
+        CheckConstraint(
+            "(status IN ('terminal', 'superseded') "
+            "AND failure_category IS NOT NULL) OR "
+            "(status NOT IN ('terminal', 'superseded'))",
+            name="ck_basis_work_items_terminal_failure",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    company_id: Mapped[int] = mapped_column(
+        ForeignKey("companies.id"), nullable=False, index=True
+    )
+    basis_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    evidence_kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    evidence_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    representative_generation: Mapped[int] = mapped_column(Integer, nullable=False)
+    batch_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    slot_id: Mapped[int | None] = mapped_column(
+        ForeignKey("batch_manifest_slots.id"), nullable=True, index=True
+    )
+    attempt_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    batch_item_id: Mapped[int | None] = mapped_column(
+        ForeignKey("batch_items.id"), nullable=True, index=True
+    )
+    source_id: Mapped[int | None] = mapped_column(
+        ForeignKey("source_logs.id"), nullable=True, index=True
+    )
+    run_id: Mapped[int | None] = mapped_column(
+        ForeignKey("analysis_runs.id"), nullable=True, index=True
+    )
+    analyte: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    status: Mapped[str] = mapped_column(String(32), nullable=False)
+    failure_category: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    failure_detail: Mapped[str | None] = mapped_column(Text, nullable=True)
+    failure_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    lease_owner: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    lease_token: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    lease_expires_at: Mapped[float | None] = mapped_column(Float, nullable=True)
+    lease_generation: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    next_eligible_at: Mapped[float] = mapped_column(
+        Float, nullable=False, default=0.0, server_default="0"
+    )
+    created_at: Mapped[str] = mapped_column(String(40), nullable=False, default=utc_now)
+    updated_at: Mapped[str] = mapped_column(String(40), nullable=False, default=utc_now)
+
+
+class BasisWorkResult(Base):
+    __tablename__ = "basis_work_results"
+    __table_args__ = (
+        CheckConstraint(
+            "length(result_key) = 64",
+            name="ck_basis_work_results_key",
+        ),
+    )
+
+    work_item_id: Mapped[int] = mapped_column(
+        ForeignKey("basis_work_items.id"), primary_key=True
+    )
+    result_key: Mapped[str] = mapped_column(
+        String(64), nullable=False, unique=True
+    )
+    input_version: Mapped[str] = mapped_column(String(128), nullable=False)
+    payload: Mapped[Any] = mapped_column(JSON(none_as_null=True), nullable=False)
+    created_at: Mapped[str] = mapped_column(String(40), nullable=False, default=utc_now)
 
 
 class AnalysisRun(Base):
