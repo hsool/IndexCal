@@ -1,59 +1,67 @@
 {% set record = notebook.record %}
 {% set well_labels = {'tip': '팁 보관웰', '7': 'TEST', '8': 'REF'} %}
 {% if notebook.id is none and not notebook.memo %}
-  <p class="muted">저장된 배치 연구노트가 없습니다.</p>
+  <p class="muted batch-notebook-read__empty" data-notebook-empty>저장된 배치 연구노트가 없습니다.</p>
 {% else %}
-<div class="batch-notebook-read">
-  <p class="muted">현재 저장된 배치 기록</p>
+<div class="batch-notebook-read" data-notebook-state="{{ 'saved' if notebook.id is not none else 'memo-only' }}">
   {% if notebook.id is not none %}
-    <dl class="batch-notebook-facts">
-      <div><dt>분석 대상</dt><dd>{{ notebook.analyte or '미지정' }}</dd></div>
-      <div><dt>프로파일 참조</dt><dd>{{ '#' ~ notebook.profile_id if notebook.profile_id else '없음' }}</dd></div>
-      <div><dt>시료 종류 · ID · 로트</dt><dd>{{ sample_label(record) }}</dd></div>
-      {% if record.sample and (record.sample_type or record.sample_id or record.sample_lot) %}
-        <div><dt>이전 시료 기록</dt><dd>{{ record.sample }}</dd></div>
-      {% endif %}
-      <div><dt>검출용 항체</dt><dd>{{ record.detector or '—' }}</dd></div>
-      <div><dt>항체 농도</dt><dd>{% if record.detector_concentration is defined and record.detector_concentration is not none %}{{ record.detector_concentration }} {{ record.detector_unit }}{% else %}—{% endif %}</dd></div>
-      {% if record.program %}<div><dt>이전 프로그램 기록</dt><dd>{{ record.program }}</dd></div>{% endif %}
-    </dl>
+    <section class="batch-notebook-read__section batch-notebook-read__record" data-notebook-section="record">
+      <h4>배치 기록 · 시료/조건</h4>
+      <dl class="batch-notebook-facts">
+        <div><dt>분석 대상</dt><dd>{{ notebook.analyte or '미지정' }}</dd></div>
+        <div><dt>프로파일 참조</dt><dd>{{ '#' ~ notebook.profile_id if notebook.profile_id else '없음' }}</dd></div>
+        <div><dt>시료 종류 · ID · 로트</dt><dd>{{ sample_label(record) }}</dd></div>
+        {% if record.sample and (record.sample_type or record.sample_id or record.sample_lot) %}
+          <div><dt>이전 시료 기록</dt><dd>{{ record.sample }}</dd></div>
+        {% endif %}
+        <div><dt>검출용 항체</dt><dd>{{ record.detector or '—' }}</dd></div>
+        <div><dt>항체 농도</dt><dd>{% if record.detector_concentration is defined and record.detector_concentration is not none %}{{ record.detector_concentration }} {{ record.detector_unit }}{% else %}—{% endif %}</dd></div>
+        {% if record.program %}<div><dt>이전 프로그램 기록</dt><dd>{{ record.program }}</dd></div>{% endif %}
+      </dl>
+    </section>
   {% endif %}
-  <strong>자유 메모</strong>
-  <p class="memo-text">{{ notebook.memo or '등록된 메모 없음' }}</p>
-  <section class="batch-notebook-read__section">
-    <h4>실제 수행 순서</h4>
-    {% if record.steps %}
-      <p class="muted">총 {{ record.steps|length }}회 · 반복을 포함해 기록된 순서입니다.</p>
-      <ol class="batch-notebook-read__steps">
-        {% for step in record.steps %}
-          <li class="batch-notebook-read__step">
-            <span class="batch-notebook-read__step-order">{{ loop.index }}</span>
-            <strong>{{ well_labels.get(step.well, step.well) }}</strong>
-            {% if step.notes %}<span class="batch-notebook-read__step-note">{{ step.notes }}</span>{% endif %}
-          </li>
-        {% endfor %}
-      </ol>
-    {% else %}
-      <p class="muted">기록된 수행 순서가 없습니다.</p>
-    {% endif %}
+  <section class="batch-notebook-read__section batch-notebook-read__memo" data-notebook-section="memo">
+    <h4>자유 메모</h4>
+    <p class="memo-text">{{ notebook.memo or '등록된 메모 없음' }}</p>
   </section>
-  {% if record.wells %}
-    <section class="batch-notebook-read__section">
-      <h4>웰별 기록</h4>
-      <div class="table-wrap">
-        <table class="batch-notebook-wells">
-          <thead><tr><th>웰</th>{% for key in ['tip', '1', '2', '3', '4', '5', '6', '7', '8'] %}<th>{{ well_labels.get(key, key) }}</th>{% endfor %}</tr></thead>
-          <tbody>
-          {% for field, label in [('content', '내용'), ('volume', '볼륨'), ('mix_speed', 'Mix Speed (%)'), ('mix_count', 'Mix Count'), ('notes', '이전 웰 메모')] %}
-            <tr><th scope="row">{{ label }}</th>
-            {% for key in ['tip', '1', '2', '3', '4', '5', '6', '7', '8'] %}
-              {% set well = record.wells|selectattr('well', 'equalto', key)|first|default({}) %}
-              <td>{{ well[field] if well[field] is defined and well[field] is not none and well[field] != '' else '—' }}{% if field == 'volume' and well.unit %} {{ well.unit }}{% endif %}</td>
-            {% endfor %}</tr>
+  {% if notebook.id is not none %}
+    <section class="batch-notebook-read__section" data-notebook-section="steps">
+      <h4>실제 수행 순서</h4>
+      {% if record.steps %}
+        <p class="muted">총 {{ record.steps|length }}회 · 반복을 포함해 기록된 순서입니다.</p>
+        <ol class="batch-notebook-read__steps">
+          {% for step in record.steps %}
+            <li class="batch-notebook-read__step">
+              <span class="batch-notebook-read__step-order">{{ loop.index }}</span>
+              <strong>{{ well_labels.get(step.well, step.well) }}</strong>
+              {% if step.notes %}<span class="batch-notebook-read__step-note">{{ step.notes }}</span>{% endif %}
+            </li>
           {% endfor %}
-          </tbody>
-        </table>
-      </div>
+        </ol>
+      {% else %}
+        <p class="muted">기록된 수행 순서가 없습니다.</p>
+      {% endif %}
+    </section>
+    <section class="batch-notebook-read__section" data-notebook-section="wells">
+      <h4>웰별 기록</h4>
+      {% if record.wells %}
+        <div class="table-wrap">
+          <table class="batch-notebook-wells">
+            <thead><tr><th>웰</th>{% for key in ['tip', '1', '2', '3', '4', '5', '6', '7', '8'] %}<th>{{ well_labels.get(key, key) }}</th>{% endfor %}</tr></thead>
+            <tbody>
+            {% for field, label in [('content', '내용'), ('volume', '볼륨'), ('mix_speed', 'Mix Speed (%)'), ('mix_count', 'Mix Count'), ('notes', '이전 웰 메모')] %}
+              <tr><th scope="row">{{ label }}</th>
+              {% for key in ['tip', '1', '2', '3', '4', '5', '6', '7', '8'] %}
+                {% set well = record.wells|selectattr('well', 'equalto', key)|first|default({}) %}
+                <td>{{ well[field] if well[field] is defined and well[field] is not none and well[field] != '' else '—' }}{% if field == 'volume' and well.unit %} {{ well.unit }}{% endif %}</td>
+              {% endfor %}</tr>
+            {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      {% else %}
+        <p class="muted">기록된 웰별 정보가 없습니다.</p>
+      {% endif %}
     </section>
   {% endif %}
 </div>

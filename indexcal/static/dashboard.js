@@ -492,37 +492,88 @@
     return cell;
   }
 
-  function projectedCoefficient(row, name) {
-    const derivedMetricName = {
+  function projectedCoefficientTrace(row, name) {
+    const metric = {
       gamma: 'index_k_adjusted',
       lambda: 'index_soft_k',
     }[name];
-    if (derivedMetricName && row.derived_metric === derivedMetricName) {
+    if (row.derived_metric === metric) {
       const details = row.derived_view?.details;
-      if (!details || typeof details !== 'object') return null;
+      if (!details || typeof details !== 'object' || row.derived_view?.error
+          || !stats.finiteNumber(row.derived_view?.value)) {
+        return {value: null, source: '선택 설정 미산출', applied: false};
+      }
       const value = name === 'gamma' ? details.gamma : details.soft_lambda;
-      return stats.finiteNumber(value) ? value : null;
+      return {
+        value: stats.finiteNumber(value) ? value : null,
+        source: stats.finiteNumber(value) ? '선택 설정 실제값' : '선택 설정 실제값 없음',
+        applied: true,
+      };
     }
     const value = name === 'gamma' ? row.experimental_gamma : row.experimental_soft_lambda;
-    return stats.finiteNumber(value) ? value : null;
+    if (!stats.finiteNumber(row[metric])) {
+      return {value: null, source: `${metricLabels[metric]} 미산출`, applied: false};
+    }
+    return {
+      value: stats.finiteNumber(value) ? value : null,
+      source: stats.finiteNumber(value) ? '기본 저장 계산값' : '기본 저장 계산값 없음',
+      applied: true,
+    };
   }
 
-  function actualCoefficientsCell(row) {
-    const cell = makeCell('', 'num result-coefficients');
-    const applied = isSucceeded(row);
-    cell.dataset.applied = String(applied);
-    const values = [
-      ['α', applied && stats.finiteNumber(row.alpha) ? row.alpha : null],
-      ['γ', applied ? projectedCoefficient(row, 'gamma') : null],
-      ['λ', applied ? projectedCoefficient(row, 'lambda') : null],
-    ];
-    for (const [symbol, value] of values) {
-      const line = document.createElement('span');
-      line.dataset.coefficient = symbol;
-      line.textContent = `${symbol} ${!applied ? '미적용' : value === null ? '미상' : formatNumber(value, 6)}`;
-      cell.appendChild(line);
+  function coefficientProjection(row) {
+    if (!isSucceeded(row)) {
+      return ['α', 'γ', 'λ'].map(symbol => ({
+        symbol, value: null, source: '분석 미완료', applied: false,
+      }));
     }
-    return cell;
+    let alphaSource = '보정 OFF 표시';
+    if (state.resultView === 'stored') {
+      alphaSource = '기존 저장값';
+    } else if (state.resultView.startsWith('derived:') && row.derived_metric === 'index_t50') {
+      alphaSource = stats.finiteNumber(row.alpha) ? '선택 설정 실제값' : '선택 설정 미산출';
+    }
+    const gamma = projectedCoefficientTrace(row, 'gamma');
+    const lambda = projectedCoefficientTrace(row, 'lambda');
+    const alphaApplied = stats.finiteNumber(row.index_t50)
+      || (row.derived_metric !== 'index_t50' && stats.finiteNumber(row.index_auc));
+    const alphaKnown = stats.finiteNumber(row.alpha);
+    return [
+      {
+        symbol: 'α',
+        value: alphaApplied && alphaKnown ? row.alpha : null,
+        source: !alphaApplied ? 'ΔT50·AUC 적용값 없음' : alphaKnown
+          ? alphaSource
+          : alphaSource === '선택 설정 미산출' ? alphaSource : `${alphaSource} 없음`,
+        applied: alphaApplied,
+      },
+      {symbol: 'γ', ...gamma},
+      {symbol: 'λ', ...lambda},
+    ];
+  }
+
+  function coefficientProjectionText(row) {
+    return coefficientProjection(row).map(entry => (
+      `${entry.symbol} ${entry.applied ? entry.value === null ? '미상' : formatNumber(entry.value, 6) : '미적용'} (${entry.source})`
+    )).join(' · ');
+  }
+
+  function batchCoefficientSummary(entries) {
+    const projected = entries
+      .map(entry => displayedRow(entry.row))
+      .filter(isSucceeded)
+      .map(coefficientProjection);
+    const incomplete = entries.length - projected.length;
+    if (!projected.length) return '완료 표시 투영 계수 미적용';
+    const reference = projected[0];
+    const allKnown = projected.every(values => values.every(entry => entry.value !== null));
+    const allEqual = allKnown && projected.every(values => values.every((entry, index) => (
+      entry.value === reference[index].value
+    )));
+    const summary = allEqual
+      ? `완료 표시 투영 ${reference.map(entry => `${entry.symbol} ${formatNumber(entry.value, 6)}`).join(' · ')}`
+      : '완료 표시 투영 계수 혼재/미상';
+    return incomplete ? `${summary} · 미완료 ${incomplete}개 미적용` : summary;
   }
 
   function resultStatusLabel(row) {
@@ -586,18 +637,16 @@
     const details = document.createElement('details');
     details.className = 'result-row-details';
     const summary = document.createElement('summary');
-    const filename = document.createElement('span');
-    filename.className = 'result-summary-filename';
-    filename.textContent = String(row.filename || '파일명 기록 없음');
     const status = document.createElement('span');
     status.className = `result-summary-status ${isSucceeded(row) ? 'ok' : 'warn'}`;
-    status.textContent = `${resultStatusLabel(row)} · 상세`;
-    summary.append(filename, status);
+    status.textContent = `상세 보기 · ${resultStatusLabel(row)}`;
+    summary.append(status);
     const facts = document.createElement('dl');
     appendResultFact(facts, '파일', String(row.filename || '파일명 기록 없음'), 'result-detail-filename');
     appendResultFact(facts, '상태', resultStatusLabel(row));
     appendResultFact(facts, '오류', row.error ? String(row.error) : '없음', row.error ? 'qc-error' : '');
     appendResultFact(facts, '측정 시작', row.measurement_time || '미상');
+    appendResultFact(facts, '실제 적용 계수', coefficientProjectionText(row), 'result-coefficient-trace');
     appendResultFact(facts, '표시 투영', projectionDiagnostics(row), 'result-projection-diagnostics');
 
     const qc = appendResultFact(facts, '품질 확인', '');
@@ -708,8 +757,17 @@
       : observed
         ? ` · 대표 원본 시작 ${observed.label}`
         : ' · 대표 원본 시작 미상';
-    title.textContent = `${batchId === null ? '배치 정보 없음' : `배치 #${batchId}`}${observedLabel} · ${entries.length}개 결과${entries.some(entry => entry.row.batch_visibility === 'hidden') ? ' · 숨김' : ''}`;
+    title.textContent = batchId === null ? '배치 정보 없음' : `배치 #${batchId}`;
+    title.appendChild(document.createTextNode(
+      `${observedLabel} · ${entries.length}개 결과${entries.some(entry => entry.row.batch_visibility === 'hidden') ? ' · 숨김' : ''}`,
+    ));
     label.append(title);
+    if (includeObserved) {
+      const coefficient = document.createElement('span');
+      coefficient.className = 'batch-coefficient-summary';
+      coefficient.textContent = ` · ${batchCoefficientSummary(entries)}`;
+      label.append(coefficient);
+    }
     header.appendChild(label);
     return header;
   }
@@ -796,7 +854,7 @@
     const batches = new Map(groups);
     const analysis = isAnalysisDashboard();
     const commonUnit = analysis ? analysisConcentrationUnit() : null;
-    const columns = resultColumnCount() || (analysis ? 9 : 11);
+    const columns = resultColumnCount() || (analysis ? 7 : 11);
     let previousBatch = undefined;
     for (const {row: storedRow, index} of groups.flatMap(([, entries]) => entries)) {
       const row = displayedRow(storedRow);
@@ -837,12 +895,7 @@
       const detail = safeHref(row.detail_url);
       const detailUrl = detail ? new URL(detail) : null;
       if (detailUrl) detailUrl.searchParams.set('view', state.resultView);
-      if (analysis) {
-        const actionCell = document.createElement('td');
-        actionCell.className = 'result-actions';
-        actionCell.appendChild(analysisResultDetails(row, detailUrl));
-        tableRow.appendChild(actionCell);
-      } else {
+      if (!analysis) {
         const filenameCell = document.createElement('td');
         filenameCell.className = 'result-filename';
         filenameCell.title = String(row.filename || '이름 없음');
@@ -857,11 +910,19 @@
         tableRow.appendChild(filenameCell);
       }
 
-      const [serial, channel] = [row.serial, row.channel]
-        .map(value => value === undefined || value === null || value === '' ? '—' : String(value));
+      const serialKnown = row.serial !== undefined && row.serial !== null && row.serial !== '';
+      const channelKnown = row.channel !== undefined && row.channel !== null && row.channel !== '';
+      const resultIdentifier = row.run_id ?? row.item_id ?? index + 1;
+      const serial = serialKnown
+        ? String(row.serial)
+        : result
+          ? '기기 불명'
+          : `기기 불명 · ${resultStatusLabel(row)} #${resultIdentifier}`;
+      const channel = channelKnown ? String(row.channel) : '채널 미상';
       const deviceCell = makeCell(serial, 'result-device');
+      if (!serialKnown) deviceCell.classList.add('device-unknown');
       const channelLabel = document.createElement('small');
-      channelLabel.className = 'result-subtext';
+      channelLabel.className = analysis ? 'result-subtext result-channel' : 'result-subtext';
       channelLabel.textContent = channel;
       deviceCell.appendChild(channelLabel);
       if (analysis) {
@@ -870,6 +931,7 @@
         time.textContent = row.measurement_time || '측정 시각 미상';
         time.title = '현재 대표 원본의 측정 시작 시각 (기기 기록 현지 시각)';
         deviceCell.appendChild(time);
+        deviceCell.appendChild(analysisResultDetails(row, detailUrl));
       }
       deviceCell.title = `${serial} / ${channel}`;
       tableRow.appendChild(deviceCell);
@@ -883,9 +945,7 @@
       }
       tableRow.appendChild(concentrationCell);
 
-      if (analysis) {
-        tableRow.appendChild(actualCoefficientsCell(row));
-      } else {
+      if (!analysis) {
         const alphaCell = makeCell(formatNumber(row.alpha, 6), 'num');
         if (result) {
           const mode = document.createElement('small'); mode.className = 'result-subtext';
@@ -1195,8 +1255,8 @@
       groups.get(key).rows.push(row);
     }
     const values = [...groups.values()].sort((left, right) => (
-      left.concentration - right.concentration
-      || naturalOrder.compare(left.unit || '', right.unit || '')
+      naturalOrder.compare(left.unit || '', right.unit || '')
+      || left.concentration - right.concentration
     ));
     for (const group of values) {
       group.metrics = Object.fromEntries(DASHBOARD_METRICS.map(metric => [
@@ -1207,85 +1267,110 @@
     return {groups: values, missingConcentration, missingUnit};
   }
 
-  function metricHeadingIds(metric, statistic) {
-    const stem = metric.replaceAll('_', '-');
-    return `statistics-${stem}-heading statistics-${stem}-${statistic}-heading`;
+  function renderStatisticsMetricHeading() {
+    if (!elements.statisticsMetricHeading) return;
+    elements.statisticsMetricHeading.textContent = metricLabels[state.metric];
+    elements.statisticsMetricHeading.classList.remove(
+      'rsf-heading', 'k-adjusted-heading', 'soft-k-heading', 't50-heading',
+    );
+    elements.statisticsMetricHeading.classList.add({
+      index_original: 'rsf-heading',
+      index_k_adjusted: 'k-adjusted-heading',
+      index_soft_k: 'soft-k-heading',
+      index_t50: 't50-heading',
+    }[state.metric]);
+  }
+
+  function appendStatisticsGroups(fragment, groups) {
+    let currentUnit = null;
+    let unitIndex = 0;
+    let unitHeading = '';
+    for (const group of groups) {
+      if (group.unit !== currentUnit) {
+        currentUnit = group.unit;
+        const unitRow = document.createElement('tr');
+        unitRow.className = 'statistics-unit-row';
+        const unit = document.createElement('th');
+        unit.colSpan = 5;
+        unitHeading = `statistics-unit-group-${++unitIndex}`;
+        unit.id = unitHeading;
+        unit.textContent = `농도 단위 · ${currentUnit}`;
+        unitRow.appendChild(unit);
+        fragment.appendChild(unitRow);
+      }
+
+      const row = document.createElement('tr');
+      const concentration = makeCell(formatConcentration(group.concentration), 'num');
+      concentration.setAttribute('headers', `${unitHeading} statistics-concentration-heading`);
+      row.appendChild(concentration);
+      const resultCount = makeCell(String(group.rows.length), 'num');
+      resultCount.setAttribute('headers', `${unitHeading} statistics-result-count-heading`);
+      row.appendChild(resultCount);
+
+      const summary = group.metrics[state.metric];
+      const missing = group.rows.filter(candidate => !stats.finiteNumber(candidate[state.metric]));
+      const reasons = [...new Set(missing.map(candidate => metricUnavailableReason(candidate, state.metric)))];
+      const validNote = missing.length
+        ? `유효 n ${summary.n} / 전체 n ${group.rows.length} · 누락: ${reasons.join(' / ')}`
+        : '';
+      appendStatisticCell(
+        row, summary.mean, 4, validNote, summary.n === 0,
+        `${unitHeading} statistics-metric-heading statistics-metric-mean-heading`,
+      );
+      appendStatisticCell(
+        row, summary.sd, 4, summary.n < 2 ? '유효 n < 2' : '', false,
+        `${unitHeading} statistics-metric-heading statistics-metric-sd-heading`,
+      );
+      const cvReason = summary.n < 2
+        ? '유효 n < 2'
+        : summary.mean <= 0
+          ? '평균 ≤ 0'
+          : '';
+      appendStatisticCell(
+        row, summary.cv, 2, cvReason, false,
+        `${unitHeading} statistics-metric-heading statistics-metric-cv-heading`,
+      );
+      fragment.appendChild(row);
+    }
   }
 
   function renderBatchStatistics(rows) {
     if (!elements.statsRows) return;
     const fragment = document.createDocumentFragment();
     const {groups, missingConcentration, missingUnit} = batchStatisticsGroups(rows);
+    renderStatisticsMetricHeading();
     if (elements.statisticsDetails) {
       elements.statisticsDetails.dataset.autoMode = 'batch';
       elements.statisticsDetails.classList.remove('statistics-singletons');
     }
     if (elements.statisticsSummary) {
-      elements.statisticsSummary.textContent = `전체 완료 ${rows.length}개 · 농도·단위 ${groups.length}개 그룹`;
+      elements.statisticsSummary.textContent = `전체 완료 ${rows.length}개 · ${metricLabels[state.metric]} · 농도·단위 ${groups.length}개 그룹`;
     }
-    if (elements.batchStatisticsNote) {
+    if (elements.statisticsNote) {
       const excluded = [];
       if (missingConcentration) excluded.push(`농도 미입력 ${missingConcentration}개`);
       if (missingUnit) excluded.push(`단위 미상 ${missingUnit}개`);
       const exclusion = excluded.length ? ` 집계 제외: ${excluded.join(' · ')}.` : '';
-      elements.batchStatisticsNote.textContent = `현재 표시 투영의 전체 완료 결과를 집계합니다. 선택 체크와 회귀 범위는 적용하지 않습니다. 0은 유효값입니다. CV = 표본 SD / 평균 × 100이며 유효 n ≥ 2, 평균 > 0일 때만 표시합니다.${exclusion}`;
+      elements.statisticsNote.textContent = `현재 표시 투영의 전체 완료 결과에서 선형성 선택 지표 ${metricLabels[state.metric]}를 집계합니다. 선택 체크와 회귀 범위는 적용하지 않습니다. 0은 유효값입니다. CV = 표본 SD / 평균 × 100이며 유효 n ≥ 2, 평균 > 0일 때만 표시합니다.${exclusion}`;
     }
     if (groups.length === 0) {
       const row = document.createElement('tr');
       const cell = makeCell('농도와 단위가 기록된 완료 결과가 없습니다.');
-      cell.colSpan = 19;
+      cell.colSpan = 5;
       row.appendChild(cell);
       fragment.appendChild(row);
     } else {
-      for (const group of groups) {
-        const row = document.createElement('tr');
-        const concentration = makeCell(formatConcentration(group.concentration), 'num');
-        concentration.setAttribute('headers', 'statistics-concentration-heading');
-        row.appendChild(concentration);
-        const unit = makeCell(group.unit || '단위 미상');
-        unit.setAttribute('headers', 'statistics-unit-heading');
-        row.appendChild(unit);
-        const resultCount = makeCell(String(group.rows.length), 'num');
-        resultCount.setAttribute('headers', 'statistics-result-count-heading');
-        row.appendChild(resultCount);
-
-        for (const metric of DASHBOARD_METRICS) {
-          const summary = group.metrics[metric];
-          const missing = group.rows.filter(candidate => !stats.finiteNumber(candidate[metric]));
-          const reasons = [...new Set(missing.map(candidate => metricUnavailableReason(candidate, metric)))];
-          const validNote = missing.length
-            ? `누락 ${missing.length}: ${reasons.join(' / ')}`
-            : '';
-          appendStatisticCell(
-            row, summary.n, 0, validNote, false, metricHeadingIds(metric, 'n'),
-          );
-          appendStatisticCell(
-            row, summary.mean, 4, '', summary.n === 0, metricHeadingIds(metric, 'mean'),
-          );
-          appendStatisticCell(
-            row, summary.sd, 4, summary.n < 2 ? '유효 n < 2' : '', false,
-            metricHeadingIds(metric, 'sd'),
-          );
-          const cvReason = summary.n < 2
-            ? '유효 n < 2'
-            : summary.mean <= 0
-              ? '평균 ≤ 0'
-              : '';
-          appendStatisticCell(
-            row, summary.cv, 2, cvReason, false, metricHeadingIds(metric, 'cv'),
-          );
-        }
-        fragment.appendChild(row);
-      }
+      appendStatisticsGroups(fragment, groups);
     }
     elements.statsRows.replaceChildren(fragment);
   }
 
-  function renderStatistics(grouped) {
+  function renderStatistics(rows) {
     if (!elements.statsRows) return;
     const fragment = document.createDocumentFragment();
-    const known = grouped.filter(groupedRow => groupedRow.concentration !== null);
-    const singletonOnly = known.length > 0 && known.every(groupedRow => groupedRow.n === 1);
+    const {groups, missingConcentration, missingUnit} = batchStatisticsGroups(rows);
+    const singletonOnly = groups.length > 0 && groups.every(group => group.rows.length === 1);
+    renderStatisticsMetricHeading();
     if (elements.statisticsDetails) {
       const mode = singletonOnly ? 'singletons' : 'repeats';
       if (elements.statisticsDetails.dataset.autoMode !== mode) {
@@ -1296,29 +1381,24 @@
     }
     if (elements.statisticsSummary) {
       elements.statisticsSummary.textContent = singletonOnly
-        ? `모든 농도가 n=1입니다 · 개별 통계 ${known.length}개 농도 펼쳐 보기`
-        : `반복 측정 통계 표 · ${known.length}개 농도`;
+        ? `${metricLabels[state.metric]} · 모든 농도·단위가 n=1입니다 · ${groups.length}개 펼쳐 보기`
+        : `${metricLabels[state.metric]} 반복 측정 통계 · 농도·단위 ${groups.length}개 그룹`;
     }
-    if (known.length === 0) {
+    if (elements.statisticsNote) {
+      const excluded = [];
+      if (missingConcentration) excluded.push(`농도 미입력 ${missingConcentration}개`);
+      if (missingUnit) excluded.push(`단위 미상 ${missingUnit}개`);
+      const exclusion = excluded.length ? ` 집계 제외: ${excluded.join(' · ')}.` : '';
+      elements.statisticsNote.textContent = `선택한 완료 결과에서 선형성 선택 지표 ${metricLabels[state.metric]}를 집계합니다. CV = 표본 SD / 평균 × 100이며 유효 n ≥ 2, 평균 > 0일 때만 표시합니다.${exclusion}`;
+    }
+    if (groups.length === 0) {
       const row = document.createElement('tr');
-      const cell = makeCell('통계를 계산할 농도 입력 결과가 없습니다.');
-      cell.colSpan = 14;
+      const cell = makeCell('통계를 계산할 농도와 단위가 기록된 선택 결과가 없습니다.');
+      cell.colSpan = 5;
       row.appendChild(cell);
       fragment.appendChild(row);
     } else {
-      for (const groupedRow of known) {
-        const row = document.createElement('tr');
-        row.appendChild(makeCell(formatConcentration(groupedRow.concentration), 'num'));
-        row.appendChild(makeCell(String(groupedRow.n), 'num'));
-        for (const metric of DASHBOARD_METRICS) {
-          const summary = groupedRow.metrics[metric];
-          const finiteSampleNote = summary.n === groupedRow.n ? '' : `유효 n=${summary.n}`;
-          appendStatisticCell(row, summary.mean, 4, finiteSampleNote, summary.n === 0);
-          appendStatisticCell(row, summary.sd, 4);
-          appendStatisticCell(row, summary.cv, 2);
-        }
-        fragment.appendChild(row);
-      }
+      appendStatisticsGroups(fragment, groups);
     }
     elements.statsRows.replaceChildren(fragment);
   }
@@ -1354,7 +1434,7 @@
     if (isAnalysisDashboard()) {
       renderBatchStatistics(state.rows.filter(isSucceeded).map(displayedRow));
     } else {
-      renderStatistics(grouped);
+      renderStatistics(selected);
     }
     renderMetricAvailability(selected);
 
@@ -1772,7 +1852,7 @@
   }
 
   function onResultClick(event) {
-    if (event.target.closest('input, button, a, .result-actions')) return;
+    if (event.target.closest('input, button, a, .result-actions, .result-row-details')) return;
     const tableRow = event.target.closest('tr[data-run-id]');
     if (!tableRow || !elements.resultRows.contains(tableRow) || !tableRow.dataset.runId) return;
     focusRun(tableRow.dataset.runId);
@@ -1911,7 +1991,9 @@
       metricAvailability: document.getElementById('metric-availability-note'),
       statisticsDetails: document.getElementById('statistics-details'),
       statisticsSummary: document.getElementById('statistics-summary'),
-      batchStatisticsNote: document.getElementById('batch-statistics-note'),
+      statisticsMetricHeading: document.getElementById('statistics-metric-heading'),
+      statisticsNote: document.getElementById('batch-statistics-note')
+        || document.getElementById('statistics-note'),
       focusRun: document.getElementById('focus-run'),
       focusView: document.getElementById('focus-view'),
       focusLinks: document.getElementById('focus-links'),

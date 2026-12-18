@@ -21,6 +21,7 @@ from indexcal.models import (
     BatchManifestSlot,
     BatchSlotAttempt,
     CompanyBasisState,
+    NotebookRevision,
     SourceLog,
 )
 
@@ -97,6 +98,12 @@ def _create_batch(app, company_id, label, analyte, unit, concentrations, minute)
         )
         db.add(batch)
         db.flush()
+        if label == 'A':
+            db.add(NotebookRevision(batch_id=batch.id, analyte=analyte, record={
+                'sample_id': '검증 시료 A',
+                'steps': [{'well': '7', 'notes': 'TEST 실행'}],
+                'wells': [{'well': '7', 'volume': 12, 'unit': 'µL'}],
+            }))
         db.add(
             BatchManifest(
                 batch_id=batch.id,
@@ -310,7 +317,7 @@ def test_comparison_toolbar_and_classification_filter(comparison_server, tmp_pat
 
 @pytest.mark.parametrize("width", [1280, 390])
 def test_comparison_selection_reflection_statistics_and_export_contract(
-    comparison_server, width
+    comparison_server, tmp_path, width
 ):
     server = comparison_server
     with sync_playwright() as playwright:
@@ -403,8 +410,12 @@ def test_comparison_selection_reflection_statistics_and_export_contract(
         _assert_parallel(
             second_group.locator(".comparison-notebook"),
             second_group.locator(".comparison-reflection"),
-            stacked=width <= 900,
+            stacked=True,
         )
+        assert first_group.locator('.comparison-notebook [data-notebook-section]').evaluate_all(
+            'sections => sections.map(section => section.dataset.notebookSection)'
+        ) == ['record', 'memo', 'steps', 'wells']
+        first_group.locator('[data-comparison-record-flow]').screenshot(path=tmp_path / f'comparison-record-{width}.png')
 
         workspace = _workspace(page)
         checked_keys = set(

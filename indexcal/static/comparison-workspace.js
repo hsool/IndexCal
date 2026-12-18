@@ -327,15 +327,11 @@
     }
     section.appendChild(header);
 
-    const memo = document.createElement('p');
-    memo.className = 'comparison-batch-memo';
-    memo.textContent = `노트 요약 · ${text(groupRows[0] && groupRows[0].batch_memo, '등록된 메모 없음')}`;
-    section.appendChild(memo);
-
     const reading = document.createElement('div');
-    reading.className = 'comparison-batch-reading';
-    reading.appendChild(renderDisclosure('notebook', batchId, '연구노트'));
-    reading.appendChild(renderDisclosure('reflection', batchId, '고찰 보기'));
+    reading.className = 'comparison-batch-reading comparison-batch-record-flow';
+    reading.dataset.comparisonRecordFlow = '';
+    reading.appendChild(renderDisclosure('notebook', batchId, '배치 기록'));
+    reading.appendChild(renderDisclosure('reflection', batchId, '고찰'));
     section.appendChild(reading);
 
     const wrap = document.createElement('div');

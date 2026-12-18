@@ -340,6 +340,11 @@ def test_upload_notebook_layout_and_explicit_defaults(analysis_server, tmp_path,
         expect(editor.locator('[data-step-row]')).to_have_count(0)
         page.screenshot(path=tmp_path / f'upload-notebook-{width}.png', full_page=True)
         editor.locator('[data-notebook-apply-suggestion]').click()
+        if width == 1280:
+            steps = editor.locator('[data-step-row]').all()
+            assert len({round(step.bounding_box()['y']) for step in steps}) == 1
+            left, right = (editor.locator(f'.notebook-archive__{pane}').bounding_box() for pane in ('entry', 'records'))
+            assert abs(left['height'] - right['height']) <= 2
         editor.locator('[data-notebook-append-step="7"]').click()
         editor.get_by_role('button', name='2번째 수행 기록 삭제').click()
         well = editor.locator('[data-well-row="1"]')
@@ -349,7 +354,7 @@ def test_upload_notebook_layout_and_explicit_defaults(analysis_server, tmp_path,
         assert [step['well'] for step in record['steps']] == ['1', '3', '4', '5', '6', '7', '7']
         assert next(well for well in record['wells'] if well['well'] == '1')['unit'] == 'µL'
         volume.clear()
-        expect(well.locator('[data-well-readonly="unit"]')).to_have_text('단위 기록 없음')
+        expect(well.locator('[data-well-readonly="unit"]')).to_contain_text('µL')
         cleared = page.evaluate('async () => (await IndexCalNotebook.serializeUpload()).notebook.record')
         assert not next(w for w in cleared['wells'] if w['well'] == '1')['unit']
         assert page.evaluate('document.documentElement.scrollWidth <= innerWidth + 1')
@@ -463,14 +468,18 @@ def test_batch_statistics_keep_exact_units_and_ignore_selection(analysis_server)
           item_id: index + 1, batch_id: 1, status: 'succeeded', filename: `result-${index}.csv`,
           concentration, concentration_unit, index_original, index_t50,
         })))''')
-        rows = page.locator('#stats-rows tr')
+        page.locator('#metric-picker [data-metric="index_original"]').click()
+        rows = page.locator('#stats-rows tr:not(.statistics-unit-row)')
         expect(rows).to_have_count(2)
-        expect(rows.locator('[headers="statistics-unit-heading"]')).to_have_text(['ng/mL', 'pg/mL'])
-        expect(rows.first.locator('[headers$="index-original-mean-heading"]')).to_have_text('3')
-        cv = rows.first.locator('[headers$="index-original-cv-heading"]')
+        expect(page.locator('#stats-rows .statistics-unit-row')).to_have_text([re.compile('ng/mL'), re.compile('pg/mL')])
+        expect(rows.first.locator('[headers$="statistics-metric-mean-heading"]')).to_have_text('3')
+        cv = rows.first.locator('[headers$="statistics-metric-cv-heading"]')
         assert float(cv.inner_text()) == pytest.approx(math.sqrt(2) * 100 / 3, abs=.01)
-        expect(rows.last.locator('[headers$="index-original-cv-heading"]')).to_contain_text('유효 n < 2')
-        expect(rows.first.locator('[headers$="index-t50-cv-heading"]')).to_contain_text('평균')
+        expect(rows.last.locator('[headers$="statistics-metric-cv-heading"]')).to_contain_text('유효 n < 2')
+        page.locator('#metric-picker [data-metric="index_t50"]').click()
+        expect(page.locator('#statistics-metric-heading')).to_have_text('ΔT50')
+        expect(rows.first.locator('[headers$="statistics-metric-cv-heading"]')).to_contain_text('평균')
+        expect(rows.last.locator('[headers$="statistics-metric-mean-heading"]')).to_contain_text('유효 n 0 / 전체 n 1')
         expect(page.locator('#batch-statistics-note')).to_contain_text('농도 미입력 1개 · 단위 미상 2개')
         expect(page.locator('#result-concentration-heading')).to_have_text('농도')
         expect(page.locator('#batch-label')).to_contain_text('농도 단위 혼재')
@@ -485,9 +494,32 @@ def test_batch_statistics_keep_exact_units_and_ignore_selection(analysis_server)
         browser.close()
 
 
+def test_analysis_coefficients_require_a_calculated_metric(analysis_server):
+    _, server = analysis_server
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        page = browser.new_page()
+        register(page, server, '미산출 계수 검증')
+        page.evaluate('''() => IndexCalDashboard.replaceRows([{
+          item_id: 1, batch_id: 1, status: 'succeeded', filename: 'partial.csv',
+          concentration: 1, concentration_unit: 'pg/mL', alpha: 1.2,
+          index_t50: 4, index_k_adjusted: 2, index_soft_k: null,
+          experimental_gamma: .5, experimental_soft_lambda: 7,
+        }])''')
+        summary = page.locator('.batch-coefficient-summary')
+        expect(summary).to_contain_text('혼재/미상')
+        details = page.locator('.result-row-details')
+        details.locator('summary').click()
+        expect(details.locator('.result-coefficient-trace')).to_contain_text('γ 0.5')
+        expect(details.locator('.result-coefficient-trace')).to_contain_text('λ 미적용')
+        page.locator('#result-view').select_option('raw')
+        expect(details.locator('.result-coefficient-trace')).to_contain_text('α 미적용')
+        browser.close()
+
+
 @pytest.mark.parametrize("width", [1280, 390])
 def test_analysis_workspace_current_batch_zero_and_applied_curve(
-    analysis_server, width
+    analysis_server, tmp_path, width
 ):
     app, server = analysis_server
     with sync_playwright() as playwright:
@@ -612,7 +644,7 @@ def test_analysis_workspace_current_batch_zero_and_applied_curve(
         expect(
             page.locator("#statistics-concentration-heading")
         ).to_have_text("농도")
-        expect(page.locator('#stats-rows td[headers="statistics-unit-heading"]')).to_have_text(['ng/mL', 'ng/mL'])
+        expect(page.locator('#stats-rows .statistics-unit-row')).to_contain_text('ng/mL')
         assert page.locator("#linearity-chart").evaluate(
             "element => element._fullLayout.xaxis.title.text"
         ) == "농도 (ng/mL)"
@@ -639,8 +671,9 @@ def test_analysis_workspace_current_batch_zero_and_applied_curve(
         zero_row = rows.filter(has_text="LOG_1_CH1_20261208_170000.csv")
         calibrated_row = rows.filter(has_text="LOG_2_CH1_20261208_170100.csv")
         failed_row = rows.filter(has_text="LOG_3_CH1_20261208_170200.csv")
-        expect(zero_row.locator("td").nth(3)).to_have_text("0")
-        expect(calibrated_row.locator('[data-coefficient="α"]')).to_contain_text("1.2")
+        expect(zero_row.locator("td").nth(2)).to_have_text("0")
+        expect(page.locator('.batch-coefficient-summary')).to_contain_text('혼재')
+        expect(calibrated_row.locator('.result-coefficient-trace')).to_contain_text('α 1.2')
         expect(calibrated_row.locator(".result-row-details")).to_contain_text(
             re.compile("상세.*원본")
         )
@@ -649,12 +682,12 @@ def test_analysis_workspace_current_batch_zero_and_applied_curve(
             "실패"
         )
         expect(page.locator("#batch-statistics-panel")).to_contain_text("전체 완료 2개")
-        expect(page.locator('#stats-rows tr')).to_have_count(2)
+        expect(page.locator('#stats-rows tr:not(.statistics-unit-row)')).to_have_count(2)
         expect(page.locator('#stats-rows td[headers$="-cv-heading"]').first).to_contain_text('유효 n < 2')
         expect(page.locator('#batch-label')).to_have_attribute('data-observed-start', '2026-12-08T17:00:00')
         failed_row.locator('.result-row-details summary').click()
         expect(failed_row.locator('.result-row-details dd.qc-error')).to_contain_text('invalid CSV header')
-        expect(failed_row.locator('[data-coefficient="α"]')).to_have_text('α 미적용')
+        expect(failed_row.locator('.result-coefficient-trace')).to_contain_text('α 미적용')
 
         def fail_projection(route):
             response = route.fetch()
@@ -703,6 +736,14 @@ def test_analysis_workspace_current_batch_zero_and_applied_curve(
             stacked=width <= 900,
         )
         assert_responsive_pair(page.locator('.focus-panel'), page.locator('.results-panel'), stacked=width <= 1100)
+        if width == 1280:
+            for left, right in (('.linearity-panel', '#batch-statistics-panel'), ('.focus-panel', '.results-panel')):
+                assert abs(page.locator(left).bounding_box()['height'] - page.locator(right).bounding_box()['height']) <= 2
+        expect(page.locator('.statistics-table-wrap')).to_be_visible()
+        assert page.locator('.statistics-table-wrap').evaluate('el => el.scrollWidth <= el.clientWidth + 1')
+        assert page.locator('.analysis-management').evaluate("el => el.getBoundingClientRect().top >= document.querySelector('#dashboard').getBoundingClientRect().bottom - 1")
+        assert reflection.evaluate("el => el.clientWidth >= el.form.clientWidth - 8 && el.clientHeight >= 180")
+        page.locator('#dashboard').screenshot(path=tmp_path / f'analysis-panels-{width}.png')
         expect(page.locator(".analysis-workspace #bar-chart")).to_be_hidden()
 
         expect(page.locator("#log-files")).to_be_disabled()

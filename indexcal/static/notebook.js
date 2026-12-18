@@ -154,6 +154,18 @@
     element.classList.toggle('is-empty', value === '' || value == null);
   }
 
+  function setVolumeUnitText(element, savedWell, volume, unit) {
+    if (!element) return;
+    if (unit) {
+      setReadableText(element, unit);
+      return;
+    }
+    const writable = element.closest('[data-notebook-editor]')?.dataset.writable === 'true';
+    const isNewEmptyInput = writable && savedWell?.volume == null && !savedWell?.unit && volume == null;
+    element.textContent = isNewEmptyInput ? '새 입력은 µL로 저장' : '단위 기록 없음';
+    element.classList.add('is-empty');
+  }
+
   function volumeUnit(state, well, volume) {
     if (well.unit || well.volume != null || volume == null || !state.editedVolumeWells.has(well.well)) {
       return well.unit;
@@ -198,6 +210,7 @@
     const order = document.createElement('span');
     order.className = 'notebook-archive__step-order';
     order.textContent = String(index + 1);
+    order.setAttribute('aria-label', `${index + 1}번째`);
     row.append(order);
 
     const well = document.createElement('strong');
@@ -205,12 +218,23 @@
     well.textContent = WELL_DEFINITIONS.find(([key]) => key === step?.well)?.[1] || step?.well || '웰 기록 없음';
     row.append(well);
 
-    const notes = document.createElement('span');
+    const noteText = step?.notes || '';
+    const notes = document.createElement(noteText ? 'div' : 'span');
     notes.dataset.stepNotes = '';
     notes.className = 'notebook-archive__step-note';
-    notes.textContent = step?.notes || '';
-    notes.setAttribute('aria-label', `${index + 1}번째 수행 기록 메모`);
-    row.append(notes);
+    notes.textContent = noteText;
+    if (noteText) {
+      const noteDetails = document.createElement('details');
+      noteDetails.className = 'notebook-archive__step-note-details';
+      const noteSummary = document.createElement('summary');
+      noteSummary.textContent = '메모';
+      noteSummary.setAttribute('aria-label', `${index + 1}번째 수행 기록 메모 펼쳐보기`);
+      noteDetails.append(noteSummary, notes);
+      row.append(noteDetails);
+    } else {
+      notes.hidden = true;
+      row.append(notes);
+    }
 
     if (writable) {
       const remove = document.createElement('button');
@@ -265,7 +289,7 @@
         const field = card.querySelector(`[data-well-field="${name}"]`);
         field.value = data[name] == null ? '' : String(data[name]);
       }
-      setReadableText(card.querySelector('[data-well-readonly="unit"]'), data.unit, '단위 기록 없음');
+      setVolumeUnitText(card.querySelector('[data-well-readonly="unit"]'), data, data.volume, data.unit);
       setReadableText(card.querySelector('[data-well-readonly="notes"]'), data.notes);
       const note = card.querySelector('[data-well-note]');
       if (note) note.hidden = !data.notes;
@@ -836,8 +860,9 @@
         if (!well) return;
         state.editedVolumeWells.add(well);
         const saved = state.baseRecord?.wells.find(item => item.well === well);
-        const unit = volumeUnit(state, saved, numericValue(input));
-        setReadableText(input.closest('[data-well-row]').querySelector('[data-well-readonly="unit"]'), unit, '단위 기록 없음');
+        const volume = numericValue(input);
+        const unit = volumeUnit(state, saved, volume);
+        setVolumeUnitText(input.closest('[data-well-row]').querySelector('[data-well-readonly="unit"]'), saved, volume, unit);
       });
     }
     editor.querySelector('[data-notebook-apply-suggestion]')?.addEventListener('click', () => {

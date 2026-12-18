@@ -493,7 +493,7 @@ def test_browser_bulk_64_retry_and_selected_stats(server):
         batch_url=page.url
         response=page.request.get(batch_url+'/items').json()
         assert len(response['rows'])==64 and all(r['status']=='succeeded' for r in response['rows'])
-        expect(page.locator('#stats-rows tr')).to_have_count(4)
+        expect(page.locator('#stats-rows tr:not(.statistics-unit-row)')).to_have_count(4)
         assert page.locator('#stats-rows').inner_text().count('16')>=4
         expect(page.locator('#regression-n')).to_have_text('64')
         expect(page.locator('#regression-replicates')).to_have_text('16')
@@ -503,7 +503,7 @@ def test_browser_bulk_64_retry_and_selected_stats(server):
         expect(page.locator('#lod-note')).to_contain_text('Negative n=15')
         page.locator('#clear-results').click()
         for index in (0,4,8):page.locator('#result-rows [data-select]').nth(index).check()
-        expect(page.locator('#stats-rows tr')).to_have_count(4)
+        expect(page.locator('#stats-rows tr:not(.statistics-unit-row)')).to_have_count(4)
         assert page.locator('#r2').inner_text()=='—'
         with page.expect_download() as dl:page.locator('#export-selected-csv').click()
         with open(dl.value.path(),encoding='utf-8-sig',newline='') as f:assert len(list(csv.DictReader(f)))==3
@@ -1347,12 +1347,11 @@ def test_browser_shared_navigation_and_compact_result_layout(server):
         )
         row = page.locator('#result-rows tr[data-item-id]')
         expect(row).to_have_count(1)
-        expect(row.locator('.result-coefficients span')).to_have_count(3)
-        expect(row.locator('[data-coefficient="γ"]')).to_contain_text('γ')
-        expect(row.locator('[data-coefficient="λ"]')).to_contain_text('λ')
-        expect(row.locator('td')).to_have_count(9)
+        expect(page.locator('.batch-coefficient-summary')).to_contain_text(re.compile('α.*γ.*λ'))
+        expect(row.locator('td')).to_have_count(7)
         assert row.evaluate('r => r.getBoundingClientRect().height <= 85 && document.documentElement.scrollWidth <= innerWidth + 1')
         row.locator('.result-row-details summary').click()
+        expect(row.locator('.result-coefficient-trace')).to_contain_text(re.compile('α.*γ.*λ'))
         expect(row.locator('.result-detail-links a')).to_have_count(2)
         expect(row.locator('.result-device .result-subtext')).to_have_text('CH1')
         csrf = page.locator('#notebook-csrf').input_value()

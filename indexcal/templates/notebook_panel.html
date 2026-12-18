@@ -123,7 +123,7 @@
             {% endfor %}
           </div>
         {% endif %}
-        <ol class="notebook-archive__steps" data-notebook-steps></ol>
+        <ol class="notebook-archive__steps" data-notebook-steps aria-label="수행 순서"></ol>
       </section>
 
       <section class="notebook-archive__well-section">
@@ -140,8 +140,8 @@
                 </label>
                 <label>볼륨
                   <span class="notebook-archive__compound">
-                    <input type="number" min="0" max="1000000000000" step="any" inputmode="decimal" aria-label="{{ label }} 볼륨" data-well-field="volume" {% if not writable %}disabled{% endif %}>
-                    <span class="notebook-archive__unit" data-well-readonly="unit">단위 기록 없음</span>
+                    <input type="number" min="0" max="1000000000000" step="any" inputmode="decimal" aria-label="{{ label }} 볼륨" aria-describedby="{{ scope }}-well-{{ key }}-volume-unit" data-well-field="volume" {% if not writable %}disabled{% endif %}>
+                    <span id="{{ scope }}-well-{{ key }}-volume-unit" class="notebook-archive__unit is-empty" data-well-readonly="unit">{{ '새 입력은 µL로 저장' if writable else '단위 기록 없음' }}</span>
                   </span>
                 </label>
                 <label>Mix Speed (%)
