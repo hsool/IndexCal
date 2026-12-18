@@ -19,6 +19,15 @@
     selectAll: document.getElementById('comparison-select-all'),
     exportCsv: document.getElementById('comparison-export-csv'),
     exportXlsx: document.getElementById('comparison-export-xlsx'),
+    shareReview: document.getElementById('comparison-share-review'),
+    shareDialog: document.getElementById('comparison-share-dialog'),
+    shareDialogClose: document.querySelector('[data-share-dialog-close]'),
+    shareDialogCancel: document.querySelector('[data-share-dialog-cancel]'),
+    shareFrozenNotice: document.getElementById('comparison-share-frozen-notice'),
+    shareStatus: document.getElementById('comparison-share-status'),
+    shareBatches: document.getElementById('comparison-share-batches'),
+    shareRefresh: document.getElementById('comparison-share-refresh'),
+    shareSubmit: document.getElementById('comparison-share-submit'),
     exportStatus: document.getElementById('comparison-export-status'),
     selectionStatus: document.getElementById('comparison-selection-status'),
     refresh: document.getElementById('comparison-refresh'),
@@ -61,16 +70,23 @@
     exportBusy: false,
     refreshRequired: false,
     selectionNotice: '',
+    shareBusy: false,
+    shareMutating: false,
+    sharePreview: null,
+    shareSelections: [],
+    shareScroll: null,
+    shareReturnFocus: null,
   };
   const disclosureLoads = new Map();
   let detailLoad = null;
+  let shareRequest = null;
 
   function validSelection(row) {
     const selection = row && row.selection;
     return (
-      row.comparison_contract_version === 2
+      row.comparison_contract_version === 3
       && selection && typeof selection === 'object'
-      && selection.contract_version === 2
+      && selection.contract_version === 3
       && typeof selection.projection_key === 'string'
       && /^[0-9a-f]{64}$/.test(selection.projection_key)
     );
@@ -91,6 +107,15 @@
     return value === null || value === undefined || value === '' ? fallback : String(value);
   }
 
+  function positiveId(value) {
+    const id = Number(value);
+    return Number.isSafeInteger(id) && id > 0 ? id : null;
+  }
+
+  function replacePathId(template, id) {
+    return template.replace(/\/0(?=\/|$|#)/, `/${id}`);
+  }
+
   function formatNumber(value, digits = 4) {
     if (!finiteNumber(value)) return '미산출';
     if (Object.is(value, -0)) return '0';
@@ -104,6 +129,19 @@
     const cell = document.createElement('td');
     if (className) cell.className = className;
     cell.textContent = value;
+    return cell;
+  }
+
+  function makeAnalyteCell(row) {
+    const cell = makeCell('', 'comparison-analyte-cell');
+    const current = document.createElement('span');
+    current.className = 'comparison-analyte-current';
+    current.textContent = `현재 분류 · ${text(row.analyte, '미분류')}`;
+    if (!row.analyte) current.classList.add('metric-unavailable');
+    const calculation = document.createElement('span');
+    calculation.className = 'comparison-analyte-calculation';
+    calculation.textContent = `당시 계산 대상 · ${text(row.calculation_analyte, '미기록')}`;
+    cell.append(current, calculation);
     return cell;
   }
 
@@ -221,7 +259,7 @@
     const measured = makeCell(text(row.measurement_time, '측정 시각 미상'), 'comparison-measurement-time');
     tr.appendChild(measured);
     tr.appendChild(makeCell(text(row.filename, '파일명 미상'), 'comparison-file'));
-    tr.appendChild(makeCell(text(row.analyte, '대상 미입력'), row.analyte ? '' : 'metric-unavailable'));
+    tr.appendChild(makeAnalyteCell(row));
 
     const concentration = finiteNumber(row.concentration)
       ? `${formatNumber(row.concentration, 8)} ${text(row.concentration_unit, '단위 미입력')}`
@@ -306,7 +344,7 @@
     const head = document.createElement('thead');
     const headerRow = document.createElement('tr');
     for (const [label, className] of [
-      ['선택', ''], ['측정 시간', ''], ['파일', ''], ['대상', ''], ['농도', 'num'],
+      ['선택', ''], ['측정 시간', ''], ['파일', ''], ['분석 대상 · 출처', ''], ['농도', 'num'],
       ['NormRSF', 'num'], ['K-adj RSF', 'num'], ['Soft-K RSF', 'num'], ['ΔT50', 'num'],
       ['상세 · 원본', ''],
     ]) {
@@ -483,6 +521,7 @@
     const summary = document.createElement('p');
     summary.className = 'note comparison-regression-summary';
     section.appendChild(summary);
+    elements.linearity.appendChild(section);
 
     const groups = stats.group(bucket.rows).filter(group => finiteNumber(group.concentration));
     const points = groups.filter(group => finiteNumber(group.metrics[state.metric].mean));
@@ -490,7 +529,7 @@
     if (!points.length) {
       plot.textContent = '선택한 지표의 유효한 농도별 값이 없습니다.';
       summary.textContent = '회귀 미산출 · 유효값 없음';
-      return section;
+      return;
     }
     if (!window.Plotly || typeof window.Plotly.react !== 'function') {
       plot.textContent = '차트 라이브러리를 불러오지 못했습니다.';
@@ -543,7 +582,6 @@
     summary.textContent = finiteNumber(regression.slope)
       ? `R² ${r2} · 농도 수준 ${regression.levels}개 · 유효 n ${regression.n}`
       : `회귀 미산출 · 농도 수준 ${regression.levels}개 · 유효 n ${regression.n} (최소 3개 농도 수준 필요)`;
-    return section;
   }
 
   function renderLinearity(candidates) {
@@ -561,9 +599,7 @@
       elements.linearity.appendChild(empty);
       return;
     }
-    const fragment = document.createDocumentFragment();
-    for (const bucket of buckets.values()) fragment.appendChild(linearitySeries(bucket));
-    elements.linearity.appendChild(fragment);
+    for (const bucket of buckets.values()) linearitySeries(bucket);
   }
 
   function countBy(candidates, value) {
@@ -665,7 +701,8 @@
     fragment.appendChild(heading);
     appendDetailFacts(fragment, [
       ['구분', '현재 확정 결과'],
-      ['분석 대상', detail.analyte],
+      ['현재 분류', detail.analyte],
+      ['당시 계산 대상', detail.calculation_analyte],
       ['농도', finiteNumber(detail.concentration)
         ? `${formatNumber(detail.concentration, 8)} ${text(detail.concentration_unit, '단위 미입력')}`
         : '농도 미입력'],
@@ -727,6 +764,480 @@
     elements.detailContent.replaceChildren(fragment);
   }
 
+  function shareReasonMessage(reason, fallback = '') {
+    if (reason && typeof reason === 'object' && typeof reason.message === 'string') {
+      return reason.message;
+    }
+    if (typeof reason === 'string' && reason) return reason;
+    return fallback;
+  }
+
+  function makeChip(label, tone = '') {
+    const chip = document.createElement('span');
+    chip.className = `chip${tone ? ` ${tone}` : ''}`;
+    chip.textContent = label;
+    return chip;
+  }
+
+  function shareApprovalLabel(item) {
+    const reason = text(item.review_reason, '');
+    if (item.approval_state === 'approved') return '전체 검토 승인';
+    if (item.approval_state === 'review_excluded') {
+      return reason ? `전체 검토 제외 · ${reason}` : '전체 검토 제외';
+    }
+    if (item.approval_state === 'not_approved') return '전체 검토 미승인';
+    if (item.approval_state === 'not_selected') return '비교 선택 아님';
+    return text(item.approval_state, '검토 상태 미상');
+  }
+
+  function shareRegistrationLabel(item) {
+    const activeCopyId = positiveId(item.active_copy_id);
+    if (activeCopyId) return `이미 등록 · 활성 공동 사본 #${activeCopyId}`;
+    const reason = shareReasonMessage(item.reason);
+    if (reason) return reason;
+    if (item.status !== 'succeeded') {
+      return item.status === 'failed' ? '분석 실패로 등록할 수 없음' : `분석 상태 ${text(item.status, '미상')}`;
+    }
+    if (!item.selected) return '비교 선택 아님';
+    return item.registration_allowed ? '등록 가능' : '등록할 수 없음';
+  }
+
+  function shareAnalysisLabel(item) {
+    if (item.status === 'succeeded') return '성공';
+    const stateLabel = item.status === 'failed' ? '분석 실패' : `분석 상태 ${text(item.status, '미상')}`;
+    return item.review_reason ? `${stateLabel} · ${item.review_reason}` : stateLabel;
+  }
+
+  function setShareStatus(message, failed = false, focus = false) {
+    elements.shareStatus.textContent = message;
+    elements.shareStatus.classList.toggle('warn', failed);
+    if (focus) elements.shareStatus.focus({preventScroll: true});
+  }
+
+  function updateWithdrawControls() {
+    for (const row of elements.shareBatches.querySelectorAll('[data-active-copy]')) {
+      const reason = row.querySelector('[data-withdraw-reason]');
+      const confirmation = row.querySelector('[data-withdraw-confirm]');
+      const button = row.querySelector('[data-withdraw-submit]');
+      if (!button) continue;
+      button.disabled = state.shareBusy || state.shareMutating ||
+        !reason || !reason.value.trim() || !confirmation?.checked;
+    }
+  }
+
+  function updateShareControls() {
+    const previewAllowsRegistration = state.sharePreview?.registration_allowed === true;
+    elements.shareSubmit.disabled = state.shareBusy || state.shareMutating ||
+      state.refreshRequired || !previewAllowsRegistration;
+    elements.shareRefresh.disabled = state.shareBusy || state.shareMutating || state.refreshRequired;
+    elements.shareDialogClose.disabled = state.shareMutating;
+    elements.shareDialogCancel.disabled = state.shareMutating;
+    elements.shareBatches.setAttribute('aria-busy', String(state.shareBusy));
+    updateWithdrawControls();
+  }
+
+  function renderActiveCopies(batch, parent) {
+    const section = document.createElement('section');
+    section.className = 'comparison-share-active';
+    const heading = document.createElement('h4');
+    heading.textContent = '활성 공동 사본 철회';
+    section.appendChild(heading);
+    const copies = Array.isArray(batch.active_copies)
+      ? batch.active_copies.filter(copy => positiveId(copy?.id))
+      : [];
+    if (!copies.length) {
+      const empty = document.createElement('p');
+      empty.className = 'muted';
+      empty.textContent = '이 배치에 활성 공동 사본이 없습니다.';
+      section.appendChild(empty);
+      parent.appendChild(section);
+      return;
+    }
+
+    const explanation = document.createElement('p');
+    explanation.className = 'muted';
+    explanation.textContent = '철회할 활성 사본을 확인하고 사유를 입력하세요. 비교 선택과 배치 전체 검토는 바뀌지 않습니다.';
+    section.appendChild(explanation);
+    for (const copy of copies) {
+      const copyId = positiveId(copy.id);
+      const row = document.createElement('div');
+      row.className = 'comparison-share-withdraw';
+      row.dataset.activeCopy = String(copyId);
+
+      const identity = document.createElement('div');
+      identity.className = 'comparison-share-copy-identity';
+      const target = document.createElement('strong');
+      target.textContent = `활성 공동 사본 #${copyId} · ${text(copy.filename, '파일명 미상')}`;
+      const source = document.createElement('small');
+      source.className = 'muted';
+      source.textContent = `source #${text(copy.source_id, '미상')} · run #${text(copy.run_id, '미상')}`;
+      identity.append(target, source);
+
+      const reasonLabel = document.createElement('label');
+      reasonLabel.textContent = '철회 사유';
+      const reason = document.createElement('input');
+      reason.type = 'text';
+      reason.maxLength = 4000;
+      reason.dataset.withdrawReason = '';
+      reason.autocomplete = 'off';
+      reasonLabel.appendChild(reason);
+
+      const confirmationLabel = document.createElement('label');
+      confirmationLabel.className = 'comparison-share-withdraw-confirm';
+      const confirmation = document.createElement('input');
+      confirmation.type = 'checkbox';
+      confirmation.dataset.withdrawConfirm = '';
+      confirmationLabel.append(confirmation, ` 활성 공동 사본 #${copyId} 철회 확인`);
+
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'danger-button';
+      button.dataset.withdrawSubmit = String(copyId);
+      button.textContent = `공동 사본 #${copyId} 철회`;
+      button.disabled = true;
+
+      row.append(identity, reasonLabel, confirmationLabel, button);
+      section.appendChild(row);
+    }
+    parent.appendChild(section);
+  }
+
+  function renderShareBatch(batch) {
+    const section = document.createElement('section');
+    section.className = 'comparison-share-batch';
+    section.dataset.batchId = text(batch.batch_id, '');
+
+    const header = document.createElement('div');
+    header.className = 'comparison-share-batch-head';
+    const title = document.createElement('h3');
+    title.textContent = `배치 #${text(batch.batch_id, '미상')}`;
+    header.append(title, makeChip(`${text(batch.selected_count, 0)}개 선택`));
+    if (batch.registration_allowed) header.append(makeChip('등록 가능', 'good'));
+    else header.append(makeChip('등록 불가', 'warn'));
+    section.appendChild(header);
+
+    const facts = document.createElement('p');
+    facts.className = 'comparison-share-batch-facts';
+    const review = positiveId(batch.review_id)
+      ? `전체 검토 #${batch.review_id} · ${batch.review_current ? '최신' : '재검토 필요'}`
+      : '전체 검토 전';
+    facts.textContent = `${review} · 분석 대상 ${text(batch.analyte, '분류 필요')} · ${batch.visibility === 'public' ? '공개 배치' : '숨김 배치'}`;
+    section.appendChild(facts);
+
+    const reasonMessages = [
+      shareReasonMessage(batch.reason),
+      ...(Array.isArray(batch.reasons) ? batch.reasons.map(reason => shareReasonMessage(reason)) : []),
+    ].filter((message, index, messages) => message && messages.indexOf(message) === index);
+    if (!batch.analyte && !reasonMessages.some(message => message.includes('분석 대상'))) {
+      reasonMessages.push('연구노트의 분석 대상 분류가 필요합니다.');
+    }
+    if (reasonMessages.length) {
+      const reasons = document.createElement('ul');
+      reasons.className = 'comparison-share-reasons';
+      for (const message of reasonMessages) {
+        const item = document.createElement('li');
+        item.textContent = message;
+        reasons.appendChild(item);
+      }
+      section.appendChild(reasons);
+    }
+
+    const reviewLink = document.createElement('a');
+    reviewLink.className = 'button secondary mini comparison-share-review-link';
+    reviewLink.href = typeof batch.review_url === 'string' && batch.review_url
+      ? batch.review_url
+      : `${replacePathId(root.dataset.batchUrl, batch.batch_id)}#batch-review-panel`;
+    reviewLink.target = '_blank';
+    reviewLink.rel = 'noopener';
+    reviewLink.textContent = '배치 전체 검토 열기';
+    section.appendChild(reviewLink);
+
+    const wrap = document.createElement('div');
+    wrap.className = 'table-wrap comparison-share-review-table';
+    const table = document.createElement('table');
+    const head = document.createElement('thead');
+    const headerRow = document.createElement('tr');
+    for (const label of ['비교 선택', '파일', '실행', '분석 상태', '배치 전체 검토', '공동 등록 판정']) {
+      const cell = document.createElement('th');
+      cell.textContent = label;
+      headerRow.appendChild(cell);
+    }
+    head.appendChild(headerRow);
+    table.appendChild(head);
+    const body = document.createElement('tbody');
+    const items = Array.isArray(batch.items) ? batch.items : [];
+    for (const item of items) {
+      const row = document.createElement('tr');
+      if (item.selected) row.className = 'selected';
+      row.appendChild(makeCell(item.selected ? '선택' : '미선택'));
+      row.appendChild(makeCell(text(item.filename, '파일명 미상')));
+      row.appendChild(makeCell(`source #${text(item.source_id, '미상')} · run #${text(item.run_id, '미상')}`));
+      row.appendChild(makeCell(shareAnalysisLabel(item)));
+      row.appendChild(makeCell(shareApprovalLabel(item)));
+      const registration = makeCell(shareRegistrationLabel(item));
+      if (item.selected && !item.registration_allowed) registration.classList.add('warn');
+      row.appendChild(registration);
+      body.appendChild(row);
+    }
+    if (!items.length) {
+      const row = document.createElement('tr');
+      const cell = makeCell('배치 전체 검토 항목이 없습니다.', 'shared-empty');
+      cell.colSpan = 6;
+      row.appendChild(cell);
+      body.appendChild(row);
+    }
+    table.appendChild(body);
+    wrap.appendChild(table);
+    section.appendChild(wrap);
+    renderActiveCopies(batch, section);
+    return section;
+  }
+
+  function renderSharePreview(preview, message = '', failed = false, focus = false) {
+    if (
+      !preview || preview.contract_version !== 3 || !Array.isArray(preview.batches)
+      || typeof preview.registration_allowed !== 'boolean'
+    ) {
+      throw new Error('공동 등록 검토 응답 형식을 확인할 수 없습니다.');
+    }
+    state.sharePreview = preview;
+    elements.shareFrozenNotice.textContent = typeof preview.frozen_value_notice === 'string' &&
+      preview.frozen_value_notice
+      ? preview.frozen_value_notice
+      : '공동 사본에는 현재 비교값이 아니라 등록 대상의 당시 실행값만 동결합니다.';
+    elements.shareBatches.replaceChildren();
+    const fragment = document.createDocumentFragment();
+    for (const batch of preview.batches) fragment.appendChild(renderShareBatch(batch));
+    if (!preview.batches.length) {
+      const empty = document.createElement('p');
+      empty.className = 'notice';
+      empty.textContent = '검토할 선택 자료가 없습니다.';
+      fragment.appendChild(empty);
+    }
+    elements.shareBatches.appendChild(fragment);
+    const statusMessage = message || (preview.registration_allowed
+      ? '모든 선택이 등록 가능합니다. 최종 등록 전 배치별 판정을 확인하세요.'
+      : '등록할 수 없는 선택이 있습니다. 배치별 사유와 기존 전체 검토 상태를 확인하세요.');
+    setShareStatus(statusMessage, failed || !preview.registration_allowed, focus);
+    updateShareControls();
+  }
+
+  async function shareResponsePayload(response) {
+    const contentType = response.headers.get('content-type') || '';
+    if (!contentType.includes('application/json')) return null;
+    try {
+      return await response.json();
+    } catch (_error) {
+      return null;
+    }
+  }
+
+  function handleShareFailure(response, payload) {
+    const message = parseError(payload, `공동 자료 요청에 실패했습니다. (${response.status})`);
+    if (response.status === 409 && payload?.code === 'comparison_selection_changed') {
+      state.sharePreview = null;
+      markRefreshRequired(message, elements.shareStatus);
+      elements.shareStatus.classList.add('warn');
+      elements.shareStatus.focus({preventScroll: true});
+      return;
+    }
+    if (
+      response.status === 409 && payload?.code === 'shared_registration_unavailable'
+      && payload.preview
+    ) {
+      renderSharePreview(payload.preview, message, true, true);
+      return;
+    }
+    setShareStatus(message, true, true);
+  }
+
+  async function loadSharePreview(message = '', focus = false) {
+    if (!state.shareSelections.length || state.shareMutating) return;
+    if (shareRequest) shareRequest.controller.abort();
+    const request = {controller: new AbortController(), kind: 'preview'};
+    shareRequest = request;
+    state.shareBusy = true;
+    setShareStatus('선택 자료의 배치별 공동 등록 상태를 확인하는 중입니다.');
+    updateShareControls();
+    try {
+      const response = await fetch(root.dataset.sharePreviewUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-CSRFToken': elements.csrf.value,
+        },
+        credentials: 'same-origin',
+        signal: request.controller.signal,
+        body: JSON.stringify({selections: state.shareSelections}),
+      });
+      const payload = await shareResponsePayload(response);
+      if (shareRequest !== request) return;
+      if (!response.ok) {
+        handleShareFailure(response, payload);
+        return;
+      }
+      renderSharePreview(payload, message, false, focus);
+    } catch (error) {
+      if (error && error.name === 'AbortError') return;
+      if (shareRequest !== request) return;
+      setShareStatus(
+        error instanceof Error ? error.message : '공동 등록 검토를 불러오지 못했습니다.',
+        true,
+        true,
+      );
+    } finally {
+      if (shareRequest === request) {
+        shareRequest = null;
+        state.shareBusy = false;
+        updateShareControls();
+      }
+    }
+  }
+
+  function openShareReview() {
+    if (state.shareBusy || state.refreshRequired) return;
+    const candidates = selectedRows();
+    if (!candidates.length) {
+      state.selectionNotice = '공동 등록을 검토할 자료를 선택하세요.';
+      updateControls();
+      return;
+    }
+    state.shareSelections = candidates.map(row => row.selection);
+    state.sharePreview = null;
+    state.shareScroll = {x: window.scrollX, y: window.scrollY};
+    state.shareReturnFocus = document.activeElement;
+    elements.shareBatches.replaceChildren();
+    elements.shareDialog.showModal();
+    loadSharePreview();
+  }
+
+  function closeShareReview() {
+    if (state.shareMutating || !elements.shareDialog.open) return;
+    if (shareRequest) shareRequest.controller.abort();
+    shareRequest = null;
+    state.shareBusy = false;
+    elements.shareDialog.close();
+    const scroll = state.shareScroll;
+    if (state.shareReturnFocus instanceof HTMLElement) {
+      state.shareReturnFocus.focus({preventScroll: true});
+    }
+    if (scroll) window.scrollTo(scroll.x, scroll.y);
+    state.shareScroll = null;
+    state.shareReturnFocus = null;
+    updateControls();
+  }
+
+  async function submitSharedRegistration() {
+    if (
+      state.shareBusy || state.shareMutating || state.refreshRequired ||
+      state.sharePreview?.registration_allowed !== true || !state.shareSelections.length
+    ) return;
+    const request = {controller: new AbortController(), kind: 'register'};
+    shareRequest = request;
+    state.shareBusy = true;
+    state.shareMutating = true;
+    setShareStatus('검토된 선택을 공동 자료로 한 번에 등록하는 중입니다.');
+    updateShareControls();
+    let successMessage = '';
+    try {
+      const response = await fetch(root.dataset.shareUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-CSRFToken': elements.csrf.value,
+        },
+        credentials: 'same-origin',
+        signal: request.controller.signal,
+        body: JSON.stringify({selections: state.shareSelections}),
+      });
+      const payload = await shareResponsePayload(response);
+      if (shareRequest !== request) return;
+      if (!response.ok) {
+        handleShareFailure(response, payload);
+        return;
+      }
+      const copyIds = Array.isArray(payload?.copy_ids) ? payload.copy_ids.filter(positiveId) : [];
+      successMessage = `선택 자료 ${copyIds.length}개를 공동 자료로 등록했습니다. 활성 사본 상태를 갱신했습니다.`;
+    } catch (error) {
+      if (error && error.name === 'AbortError') return;
+      if (shareRequest !== request) return;
+      setShareStatus(
+        error instanceof Error ? error.message : '공동 자료를 등록하지 못했습니다.',
+        true,
+        true,
+      );
+    } finally {
+      if (shareRequest === request) {
+        shareRequest = null;
+        state.shareBusy = false;
+        state.shareMutating = false;
+        updateShareControls();
+      }
+    }
+    if (successMessage) await loadSharePreview(successMessage, true);
+  }
+
+  async function withdrawSharedCopy(button) {
+    const copyId = positiveId(button.dataset.withdrawSubmit);
+    const row = button.closest('[data-active-copy]');
+    const reason = row?.querySelector('[data-withdraw-reason]');
+    const confirmation = row?.querySelector('[data-withdraw-confirm]');
+    if (!copyId || state.shareBusy || state.shareMutating) return;
+    if (!reason?.value.trim()) {
+      setShareStatus(`공동 사본 #${copyId}의 철회 사유를 입력하세요.`, true);
+      reason?.focus();
+      return;
+    }
+    if (!confirmation?.checked) {
+      setShareStatus(`공동 사본 #${copyId} 철회를 확인하세요.`, true);
+      confirmation?.focus();
+      return;
+    }
+
+    const request = {controller: new AbortController(), kind: 'withdraw'};
+    shareRequest = request;
+    state.shareBusy = true;
+    state.shareMutating = true;
+    setShareStatus(`활성 공동 사본 #${copyId}을 철회하는 중입니다.`);
+    updateShareControls();
+    let successMessage = '';
+    try {
+      const response = await fetch(replacePathId(root.dataset.withdrawUrl, copyId), {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-CSRFToken': elements.csrf.value,
+        },
+        credentials: 'same-origin',
+        signal: request.controller.signal,
+        body: JSON.stringify({reason: reason.value.trim()}),
+      });
+      const payload = await shareResponsePayload(response);
+      if (shareRequest !== request) return;
+      if (!response.ok) {
+        handleShareFailure(response, payload);
+        return;
+      }
+      successMessage = `활성 공동 사본 #${copyId}을 철회했습니다. 비교 선택과 배치 전체 검토는 유지됩니다.`;
+    } catch (error) {
+      if (error && error.name === 'AbortError') return;
+      if (shareRequest !== request) return;
+      setShareStatus(
+        error instanceof Error ? error.message : `공동 사본 #${copyId}을 철회하지 못했습니다.`,
+        true,
+        true,
+      );
+    } finally {
+      if (shareRequest === request) {
+        shareRequest = null;
+        state.shareBusy = false;
+        state.shareMutating = false;
+        updateShareControls();
+      }
+    }
+    if (successMessage) await loadSharePreview(successMessage, true);
+  }
+
   function markRefreshRequired(message, target) {
     state.refreshRequired = true;
     elements.refresh.hidden = false;
@@ -773,7 +1284,7 @@
     const total = rowByKey.size;
     const formattedLimit = selectionLimit.toLocaleString('ko-KR');
     const invalid = invalidSelectionCount
-      ? ` · 선택 v2 토큰 오류 ${invalidSelectionCount.toLocaleString('ko-KR')}개는 선택 불가`
+      ? ` · 선택 v3 토큰 오류 ${invalidSelectionCount.toLocaleString('ko-KR')}개는 선택 불가`
       : '';
     if (total > selectionLimit) {
       return `현재 자료 ${total.toLocaleString('ko-KR')}개가 선택 한도 ${formattedLimit}개를 초과하여 자동 선택하지 않았습니다. 배치 또는 개별 자료를 ${formattedLimit}개까지 선택하세요.${invalid}`;
@@ -816,6 +1327,8 @@
     const disabled = count === 0 || state.exportBusy || state.refreshRequired;
     elements.exportCsv.disabled = disabled;
     elements.exportXlsx.disabled = disabled;
+    elements.shareReview.disabled = count === 0 || state.shareBusy || state.refreshRequired;
+    updateShareControls();
   }
 
   function renderAnalysis() {
@@ -959,6 +1472,22 @@
   });
   elements.exportCsv.addEventListener('click', () => exportSelection('csv'));
   elements.exportXlsx.addEventListener('click', () => exportSelection('xlsx'));
+  elements.shareReview.addEventListener('click', openShareReview);
+  elements.shareDialogClose.addEventListener('click', closeShareReview);
+  elements.shareDialogCancel.addEventListener('click', closeShareReview);
+  elements.shareRefresh.addEventListener('click', () => loadSharePreview());
+  elements.shareSubmit.addEventListener('click', submitSharedRegistration);
+  elements.shareDialog.addEventListener('cancel', event => {
+    event.preventDefault();
+    closeShareReview();
+  });
+  elements.shareBatches.addEventListener('input', updateWithdrawControls);
+  elements.shareBatches.addEventListener('change', updateWithdrawControls);
+  elements.shareBatches.addEventListener('click', event => {
+    const button = event.target.closest('[data-withdraw-submit]');
+    if (!button || !elements.shareBatches.contains(button)) return;
+    withdrawSharedCopy(button);
+  });
   elements.refresh.addEventListener('click', () => window.location.reload());
   elements.detailClose.addEventListener('click', () => {
     if (detailLoad) detailLoad.controller.abort();
@@ -969,6 +1498,7 @@
   window.addEventListener('pagehide', () => {
     for (const load of disclosureLoads.values()) load.controller.abort();
     if (detailLoad) detailLoad.controller.abort();
+    if (shareRequest) shareRequest.controller.abort();
   });
 
   if (!stats || typeof stats.group !== 'function' || typeof stats.regression !== 'function') {

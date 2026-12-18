@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import os
+import re
 
 import pytest
 from playwright.sync_api import sync_playwright, expect
@@ -308,8 +309,8 @@ def test_browser_actual_samples(server):
             for row in workspace
         )
         assert all(
-            row['comparison_contract_version'] == 2
-            and row['selection']['contract_version'] == 2
+            row['comparison_contract_version'] == 3
+            and row['selection']['contract_version'] == 3
             and len(row['selection']['projection_key']) == 64
             for row in workspace
         )
@@ -364,7 +365,7 @@ def test_browser_upload_and_result_sorting(server):
         page.locator('#analysis-submit').click()
         expect(page.locator('#upload-status')).to_contain_text('성공 5개')
         results = page.locator('#result-rows tr[data-item-id]')
-        result_names = results.locator('td:nth-child(2) a')
+        result_names = results.locator('.result-detail-filename')
         expect(result_names).to_have_text([single, early, middle, late, first])
         page.locator('#clear-results').click()
         results.filter(has_text=early).locator('[data-select]').check()
@@ -394,7 +395,7 @@ def test_browser_upload_and_result_sorting(server):
         expect(page.locator('tr[data-selection-key]')).to_have_count(5)
         first_snapshot = json.loads(page.locator('#dashboard-data').text_content())
         assert sorted(row['filename'] for row in first_snapshot) == sorted(orders['original'])
-        assert all(row['selection']['contract_version'] == 2 for row in first_snapshot)
+        assert all(row['selection']['contract_version'] == 3 for row in first_snapshot)
         page.goto(server+'/companies/1/analysis')
         expect(page.locator('#upload-form')).to_have_attribute('data-ready','true')
         expect(page.locator('#upload-panel')).to_have_attribute('open', '')
@@ -459,8 +460,8 @@ def test_browser_retired_scenario_workspace_uses_confirmed_comparison(server):
         expect(page.locator('#index-comparison-panel')).to_have_count(0)
         snapshot = json.loads(page.locator('#dashboard-data').text_content())
         assert all(
-            row['comparison_contract_version'] == 2
-            and row['selection']['contract_version'] == 2
+            row['comparison_contract_version'] == 3
+            and row['selection']['contract_version'] == 3
             and row['selection']['basis_id'] is not None
             for row in snapshot
         )
@@ -502,7 +503,7 @@ def test_browser_bulk_64_retry_and_selected_stats(server):
         expect(page.locator('#lod-note')).to_contain_text('Negative n=15')
         page.locator('#clear-results').click()
         for index in (0,4,8):page.locator('#result-rows [data-select]').nth(index).check()
-        expect(page.locator('#stats-rows tr')).to_have_count(1)
+        expect(page.locator('#stats-rows tr')).to_have_count(4)
         assert page.locator('#r2').inner_text()=='—'
         with page.expect_download() as dl:page.locator('#export-selected-csv').click()
         with open(dl.value.path(),encoding='utf-8-sig',newline='') as f:assert len(list(csv.DictReader(f)))==3
@@ -520,14 +521,14 @@ def test_browser_bulk_64_retry_and_selected_stats(server):
         concentration(page,0,1)
         page.locator('#analysis-submit').click()
         expect(page.locator('.result-batch-header .batch-result-label')).to_contain_text(
-            '배치 #2 · 1개 결과'
+            re.compile('배치 #2 .*1개 결과')
         )
         page.goto(server+'/companies/1/comparison')
         expect(page.locator('tr[data-selection-key]')).to_have_count(65)
         expect(page.locator('#comparison-selected-count')).to_have_text('65개 선택')
         snapshot = json.loads(page.locator('#dashboard-data').text_content())
         assert sorted(row['batch_id'] for row in snapshot) == [1] * 64 + [2]
-        assert all(row['comparison_contract_version'] == 2 for row in snapshot)
+        assert all(row['comparison_contract_version'] == 3 for row in snapshot)
         page.goto(server+'/batches/2')
         expect(page.locator('#upload-form')).to_have_attribute('data-ready','true')
         open_batch_visibility(page)
@@ -646,7 +647,7 @@ def test_browser_notebook_upload_validation_lock_and_history(server, tmp_path):
         )
         expect(
             page.locator('.result-batch-header .batch-result-label')
-        ).to_contain_text('배치 #1 · 1개 결과', timeout=30000)
+        ).to_contain_text(re.compile('배치 #1 .*1개 결과'), timeout=30000)
         expect(page.locator('.result-batch-header')).to_contain_text(
             'TnI · 농도 단위 pg/mL · 당시 기준 #1'
         )
@@ -665,7 +666,7 @@ def test_browser_notebook_upload_validation_lock_and_history(server, tmp_path):
         expect(page.locator('#batch-history option')).to_have_count(2)
 
         upload.locator('[data-notebook-analyte]').select_option('TnI')
-        expect(upload.locator('[data-notebook-status]')).to_contain_text('입력한 연구노트 기록을 유지했습니다')
+        expect(upload.locator('[data-notebook-status]')).to_contain_text('입력한 연구노트 초안을 유지했습니다')
         expect(upload.locator('[data-record-field="sample_type"]')).to_have_value('분석 대상 없는 기록')
         upload.locator('[data-record-field="sample_type"]').fill('보관할 시료 기록')
         upload_memo = '𐀀' * 4000 + '\n\n' + 'b' * 4000
@@ -696,7 +697,7 @@ def test_browser_notebook_upload_validation_lock_and_history(server, tmp_path):
         )
         expect(
             page.locator('.result-batch-header .batch-result-label')
-        ).to_contain_text('배치 #2 · 1개 결과', timeout=30000)
+        ).to_contain_text(re.compile('배치 #2 .*1개 결과'), timeout=30000)
         expect(upload_controls).to_have_attribute('disabled', '')
         stored = page.request.get(server + '/batches/2/notebook').json()
         assert stored['analyte'] == 'TnI'
@@ -753,7 +754,8 @@ def test_browser_notebook_upload_validation_lock_and_history(server, tmp_path):
         legacy_memo = '첫 줄\r\n둘째 줄\r마지막 줄'
         legacy = {
             **updated['record'], 'sample': 'legacy 007', 'program': 'recorded version',
-            'wells': [{'well': '7', 'unit': 'archived unit', 'notes': 'archived well note'}],
+            'wells': [{'well': '7', 'unit': 'archived unit', 'notes': 'archived well note'},
+                      {'well': '1', 'volume': 12}],
             'steps': [{'well': 'tip', 'notes': 'legacy tip'}, {'well': '7', 'notes': 'first'},
                       {'well': '7', 'notes': 'second'}, {'well': '8', 'notes': 'legacy ref'}],
         }
@@ -769,6 +771,16 @@ def test_browser_notebook_upload_validation_lock_and_history(server, tmp_path):
         assert page.evaluate('IndexCalNotebook.reloadBatch(2)') is True
         memo = current.locator('[data-batch-memo]')
         expect(memo).to_have_value(legacy_memo.replace('\r\n', '\n').replace('\r', '\n'))
+        historical_well = current.locator('[data-well-row="1"]')
+        historical_volume = historical_well.locator('[data-well-field="volume"]')
+        historical_volume.fill('13')
+        historical_volume.fill('12')
+        expect(historical_well.locator('[data-well-readonly="unit"]')).to_have_text('단위 기록 없음')
+        current.locator('[data-notebook-save-record]').click()
+        expect(current.locator('[data-notebook-status]')).to_have_text('변경된 내용이 없습니다.')
+        unchanged = page.request.get(note_url).json()
+        assert unchanged['id'] == legacy_id
+        assert not next(w for w in unchanged['record']['wells'] if w['well'] == '1')['unit']
         current.locator('[data-notebook-profile]').select_option(str(newer.json()['id']))
         current.locator('[data-record-field="sample_type"]').fill('보관할 시료 기록')
         wells = current.locator('[data-well-row]')
@@ -994,7 +1006,8 @@ def test_browser_notebook_late_failed_and_cross_batch_responses(server):
               profiles: [{id: 22, name: '새 프로파일', revision: 1, record: {sample_type: '새 프로파일 기록'}}]
             }), {status: 200, headers: {'Content-Type': 'application/json'}}))"""
         )
-        expect(upload.locator('[data-record-field="sample_type"]')).to_have_value('새 분석 대상 기록')
+        expect(upload.locator('[data-notebook-recent-preview]')).to_contain_text('새 분석 대상 기록')
+        expect(upload.locator('[data-record-field="sample_type"]')).to_have_value('')
         upload.locator('[data-record-field="sample_type"]').fill('응답 뒤 사용자 수정')
         page.evaluate(
             """() => window.__companyNotebookRequests[0].resolve(new Response(JSON.stringify({
@@ -1004,6 +1017,7 @@ def test_browser_notebook_late_failed_and_cross_batch_responses(server):
         )
         page.evaluate('new Promise(resolve => setTimeout(resolve, 0))')
         expect(upload.locator('[data-record-field="sample_type"]')).to_have_value('응답 뒤 사용자 수정')
+        expect(upload.locator('[data-notebook-recent-preview]')).not_to_contain_text('늦게 도착한 이전 기록')
         expect(upload.locator('[data-notebook-profile] option')).to_have_count(2)
         expect(upload.locator('[data-notebook-profile] option').nth(1)).to_contain_text('새 프로파일')
 
@@ -1333,15 +1347,14 @@ def test_browser_shared_navigation_and_compact_result_layout(server):
         )
         row = page.locator('#result-rows tr[data-item-id]')
         expect(row).to_have_count(1)
-        expect(row.locator('td').nth(6).locator('small')).to_contain_text('γ')
-        expect(row.locator('td').nth(7).locator('small')).to_contain_text('λ')
-        assert '방법' in row.locator('td').nth(6).get_attribute('title')
-        assert row.evaluate('''r => r.getBoundingClientRect().height <= 65 &&
-          r.cells[6].getBoundingClientRect().width <= 105 && r.cells[7].getBoundingClientRect().width <= 105 &&
-          r.cells[9].getBoundingClientRect().width >= 230 && r.cells[10].getBoundingClientRect().width >= 90 &&
-          r.closest('.table-wrap').scrollWidth <= r.closest('.table-wrap').clientWidth + 1''')
-        expect(row.locator('.result-actions a')).to_have_count(2)
-        expect(row.locator('.result-device small')).to_have_text('CH1')
+        expect(row.locator('.result-coefficients span')).to_have_count(3)
+        expect(row.locator('[data-coefficient="γ"]')).to_contain_text('γ')
+        expect(row.locator('[data-coefficient="λ"]')).to_contain_text('λ')
+        expect(row.locator('td')).to_have_count(9)
+        assert row.evaluate('r => r.getBoundingClientRect().height <= 85 && document.documentElement.scrollWidth <= innerWidth + 1')
+        row.locator('.result-row-details summary').click()
+        expect(row.locator('.result-detail-links a')).to_have_count(2)
+        expect(row.locator('.result-device .result-subtext')).to_have_text('CH1')
         csrf = page.locator('#notebook-csrf').input_value()
         headers = {'X-CSRFToken': csrf}
         assert save_notebook(

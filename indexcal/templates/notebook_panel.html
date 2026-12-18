@@ -22,107 +22,145 @@
      data-batch-url-template="{{ url_for('web.batch_notebook', batch_id=0) }}"
      {% if batch_id %}data-batch-id="{{ batch_id }}" data-batch-url="{{ url_for('web.batch_notebook', batch_id=batch_id) }}"{% endif %}>
   <fieldset class="notebook-archive__controls" data-notebook-controls>
-  <div class="notebook-archive__toolbar">
-    {{ analyte_control(scope, not writable) }}
-    <label for="{{ scope }}-notebook-profile">저장 프로파일
-      <select id="{{ scope }}-notebook-profile" data-notebook-profile {% if not writable %}disabled{% endif %}>
-        <option value="">프로파일 선택 안 함</option>
-      </select>
-    </label>
-    {% if writable %}
-      <label for="{{ scope }}-notebook-profile-name">현재 값으로 프로파일 저장
-        <input id="{{ scope }}-notebook-profile-name" type="text" maxlength="120" data-notebook-profile-name placeholder="프로파일 이름">
-      </label>
-      <div class="notebook-archive__toolbar-actions">
-        <button type="button" class="secondary" data-notebook-save-profile>프로파일 저장</button>
-        {% if scope == 'current' %}<button type="button" data-notebook-save-record>변경 내용 저장</button>{% endif %}
+  <div class="notebook-archive__workspace">
+    <section class="notebook-archive__entry">
+      <div class="notebook-archive__section-head notebook-archive__section-head--first">
+        <div>
+          <h3>{{ '연구노트 입력' if writable else '연구노트 내용' }}</h3>
+          <p class="muted">분석 대상, 시료 정보와 메모를 기록합니다.</p>
+        </div>
       </div>
-    {% endif %}
-    <span class="muted notebook-archive__toolbar-status" role="status" aria-live="polite" data-notebook-status></span>
-  </div>
-
-  <div class="notebook-archive__fields">
-    <label>시료 종류
-      <input type="text" maxlength="4000" data-record-field="sample_type" {% if not writable %}readonly{% endif %}>
-    </label>
-    <label>시료 ID
-      <input type="text" maxlength="4000" data-record-field="sample_id" {% if not writable %}readonly{% endif %}>
-    </label>
-    <label>시료 로트
-      <input type="text" maxlength="4000" data-record-field="sample_lot" {% if not writable %}readonly{% endif %}>
-    </label>
-    <label>검출용 항체
-      <textarea rows="2" maxlength="4000" data-record-field="detector" {% if not writable %}readonly{% endif %}></textarea>
-    </label>
-    <label>검출용 항체 농도
-      <span class="notebook-archive__compound">
-        <input type="number" min="0" max="1000000000000" step="any" inputmode="decimal" data-record-field="detector_concentration" {% if not writable %}disabled{% endif %}>
-        <input type="text" maxlength="120" aria-label="검출용 항체 농도 단위" data-record-field="detector_unit" {% if not writable %}readonly{% endif %}>
-      </span>
-    </label>
-    <label class="notebook-archive__memo">배치 자유 메모
-      <textarea rows="5" data-batch-memo {% if not writable %}readonly{% endif %}></textarea>
-      <span class="notebook-archive__count muted" data-memo-count aria-live="polite"></span>
-    </label>
-  </div>
-
-  <details class="notebook-archive__legacy" data-record-legacy hidden>
-    <summary>이전 양식 기록</summary>
-    <dl>
-      <div>
-        <dt>통합 시료 기록</dt>
-        <dd data-record-readonly="sample">기록 없음</dd>
+      <div class="notebook-archive__toolbar">
+        {{ analyte_control(scope, not writable) }}
+        <label for="{{ scope }}-notebook-profile">저장 프로파일
+          <select id="{{ scope }}-notebook-profile" data-notebook-profile {% if not writable %}disabled{% endif %}>
+            <option value="">프로파일 선택 안 함</option>
+          </select>
+        </label>
+        {% if writable %}
+          <label for="{{ scope }}-notebook-profile-name">현재 값으로 프로파일 저장
+            <input id="{{ scope }}-notebook-profile-name" type="text" maxlength="120" data-notebook-profile-name placeholder="프로파일 이름">
+          </label>
+          <div class="notebook-archive__toolbar-actions">
+            <button type="button" class="secondary" data-notebook-save-profile>프로파일 저장</button>
+            {% if scope == 'current' %}<button type="button" data-notebook-save-record>변경 내용 저장</button>{% endif %}
+          </div>
+        {% endif %}
+        <span class="muted notebook-archive__toolbar-status" role="status" aria-live="polite" data-notebook-status></span>
       </div>
-      <div>
-        <dt>프로그램 명칭 · 버전</dt>
-        <dd data-record-readonly="program">기록 없음</dd>
-      </div>
-    </dl>
-  </details>
 
-  <div class="notebook-archive__section-head">
-    <div><h3>웰 기록</h3><p class="muted">실제로 사용한 내용과 값을 보관합니다.</p></div>
-  </div>
-  <div class="notebook-archive__wells-scroll">
-    <div class="notebook-archive__wells" aria-label="9웰 배치">
-      {% for key, label in [('tip', '팁 보관웰'), ('1', '1'), ('2', '2'), ('3', '3'), ('4', '4'), ('5', '5'), ('6', '6'), ('7', 'TEST'), ('8', 'REF')] %}
-        <section class="notebook-archive__well" data-well-row="{{ key }}" aria-labelledby="{{ scope }}-well-{{ key }}-title">
-          <h4 id="{{ scope }}-well-{{ key }}-title">{{ label }}</h4>
-          <label>내용
-            <textarea rows="2" maxlength="4000" aria-label="{{ label }} 내용" data-well-field="content" {% if not writable %}readonly{% endif %}></textarea>
-          </label>
-          <label>볼륨
-            <span class="notebook-archive__compound">
-              <input type="number" min="0" max="1000000000000" step="any" inputmode="decimal" aria-label="{{ label }} 볼륨" data-well-field="volume" {% if not writable %}disabled{% endif %}>
-              <span class="notebook-archive__unit" data-well-readonly="unit">단위 기록 없음</span>
-            </span>
-          </label>
-          <label>Mix Speed (%)
-            <input type="number" min="0" max="100" step="any" inputmode="decimal" aria-label="{{ label }} Mix Speed (%)" data-well-field="mix_speed" {% if not writable %}disabled{% endif %}>
-          </label>
-          <label>Mix Count
-            <input type="number" min="0" max="1000000000" step="1" inputmode="numeric" aria-label="{{ label }} Mix Count" data-well-field="mix_count" {% if not writable %}disabled{% endif %}>
-          </label>
-          <details class="notebook-archive__well-note" data-well-note hidden>
-            <summary>기존 웰 메모</summary>
-            <div data-well-readonly="notes">기록 없음</div>
-          </details>
+      {% if scope == 'upload' %}
+        <section class="notebook-archive__recent" data-notebook-recent hidden aria-labelledby="{{ scope }}-notebook-recent-title">
+          <div class="notebook-archive__recent-head">
+            <div>
+              <h4 id="{{ scope }}-notebook-recent-title">최근 실제 배치 기록 미리보기</h4>
+              <p class="muted">아직 입력값이나 새 배치에 포함되지 않습니다.</p>
+            </div>
+            <button type="button" class="secondary mini" data-notebook-apply-recent>최근 기록 적용</button>
+          </div>
+          <div class="notebook-archive__recent-preview" data-notebook-recent-preview></div>
         </section>
-      {% endfor %}
-    </div>
-  </div>
+      {% endif %}
 
-  <div class="notebook-archive__section-head">
-    <div><h3>실제 수행 이력</h3><p class="muted">보관된 순서와 반복 발생을 그대로 표시합니다.</p></div>
-  </div>
-  {% if writable %}
-    <div class="notebook-archive__step-add" aria-label="수행 기록 추가">
-      {% for key, label in [('1', '1'), ('2', '2'), ('3', '3'), ('4', '4'), ('5', '5'), ('6', '6'), ('7', 'TEST')] %}
-        <button type="button" class="secondary mini" data-notebook-append-step="{{ key }}">{{ label }} 수행 기록 추가</button>
-      {% endfor %}
+      <div class="notebook-archive__fields">
+        <label>시료 종류
+          <input type="text" maxlength="4000" data-record-field="sample_type" {% if not writable %}readonly{% endif %}>
+        </label>
+        <label>시료 ID
+          <input type="text" maxlength="4000" data-record-field="sample_id" {% if not writable %}readonly{% endif %}>
+        </label>
+        <label>시료 로트
+          <input type="text" maxlength="4000" data-record-field="sample_lot" {% if not writable %}readonly{% endif %}>
+        </label>
+        <label>검출용 항체
+          <textarea rows="2" maxlength="4000" data-record-field="detector" {% if not writable %}readonly{% endif %}></textarea>
+        </label>
+        <label>검출용 항체 농도
+          <span class="notebook-archive__compound">
+            <input type="number" min="0" max="1000000000000" step="any" inputmode="decimal" data-record-field="detector_concentration" {% if not writable %}disabled{% endif %}>
+            <input type="text" maxlength="120" aria-label="검출용 항체 농도 단위" data-record-field="detector_unit" {% if not writable %}readonly{% endif %}>
+          </span>
+        </label>
+        <label class="notebook-archive__memo">배치 자유 메모
+          <textarea rows="5" data-batch-memo {% if not writable %}readonly{% endif %}></textarea>
+          <span class="notebook-archive__count muted" data-memo-count aria-live="polite"></span>
+        </label>
+      </div>
+
+      <details class="notebook-archive__legacy" data-record-legacy hidden>
+        <summary>이전 양식 기록</summary>
+        <dl>
+          <div>
+            <dt>통합 시료 기록</dt>
+            <dd data-record-readonly="sample">기록 없음</dd>
+          </div>
+          <div>
+            <dt>프로그램 명칭 · 버전</dt>
+            <dd data-record-readonly="program">기록 없음</dd>
+          </div>
+        </dl>
+      </details>
+    </section>
+
+    <div class="notebook-archive__records">
+      <section class="notebook-archive__sequence">
+        <div class="notebook-archive__section-head notebook-archive__section-head--first">
+          <div><h3>수행 순서</h3><p class="muted">적용하거나 누른 순서대로 기록하며 같은 웰을 반복할 수 있습니다.</p></div>
+        </div>
+        {% if writable %}
+          <div class="notebook-archive__suggestion" data-notebook-suggestion hidden>
+            <div>
+              <strong>새 빈 초안 제안</strong>
+              <span>µL · 1 → 2 → 3 → 4 → 5 → 6 → TEST</span>
+              <small>적용하기 전에는 실제 수행 기록에 포함되지 않습니다.</small>
+            </div>
+            <button type="button" class="secondary mini" data-notebook-apply-suggestion>제안 순서 적용</button>
+          </div>
+          <div class="notebook-archive__step-add" aria-label="수행 기록 추가">
+            <span class="muted">개별 기록 추가</span>
+            {% for key, label in [('1', '1'), ('2', '2'), ('3', '3'), ('4', '4'), ('5', '5'), ('6', '6'), ('7', 'TEST')] %}
+              <button type="button" class="secondary mini" data-notebook-append-step="{{ key }}" aria-label="{{ label }} 수행 기록 추가">{{ label }}</button>
+            {% endfor %}
+          </div>
+        {% endif %}
+        <ol class="notebook-archive__steps" data-notebook-steps></ol>
+      </section>
+
+      <section class="notebook-archive__well-section">
+        <div class="notebook-archive__section-head">
+          <div><h3>웰 기록</h3><p class="muted">실제로 사용한 내용과 값을 보관합니다.</p></div>
+        </div>
+        <div class="notebook-archive__wells-scroll">
+          <div class="notebook-archive__wells" aria-label="9웰 배치">
+            {% for key, label in [('tip', '팁 보관웰'), ('1', '1'), ('2', '2'), ('3', '3'), ('4', '4'), ('5', '5'), ('6', '6'), ('7', 'TEST'), ('8', 'REF')] %}
+              <section class="notebook-archive__well" data-well-row="{{ key }}" aria-labelledby="{{ scope }}-well-{{ key }}-title">
+                <h4 id="{{ scope }}-well-{{ key }}-title">{{ label }}</h4>
+                <label>내용
+                  <textarea rows="2" maxlength="4000" aria-label="{{ label }} 내용" data-well-field="content" {% if not writable %}readonly{% endif %}></textarea>
+                </label>
+                <label>볼륨
+                  <span class="notebook-archive__compound">
+                    <input type="number" min="0" max="1000000000000" step="any" inputmode="decimal" aria-label="{{ label }} 볼륨" data-well-field="volume" {% if not writable %}disabled{% endif %}>
+                    <span class="notebook-archive__unit" data-well-readonly="unit">단위 기록 없음</span>
+                  </span>
+                </label>
+                <label>Mix Speed (%)
+                  <input type="number" min="0" max="100" step="any" inputmode="decimal" aria-label="{{ label }} Mix Speed (%)" data-well-field="mix_speed" {% if not writable %}disabled{% endif %}>
+                </label>
+                <label>Mix Count
+                  <input type="number" min="0" max="1000000000" step="1" inputmode="numeric" aria-label="{{ label }} Mix Count" data-well-field="mix_count" {% if not writable %}disabled{% endif %}>
+                </label>
+                <details class="notebook-archive__well-note" data-well-note hidden>
+                  <summary>기존 웰 메모</summary>
+                  <div data-well-readonly="notes">기록 없음</div>
+                </details>
+              </section>
+            {% endfor %}
+          </div>
+        </div>
+      </section>
     </div>
-  {% endif %}
-  <ol class="notebook-archive__steps" data-notebook-steps></ol>
+  </div>
 
   </fieldset>
 </div>
@@ -132,7 +170,7 @@
 <details class="notebook-archive-panel notebook-archive-panel--upload" data-notebook-upload-panel open>
   <summary class="notebook-archive-panel__summary">
     <span>분석 대상과 새 배치 연구노트</span>
-    <span class="muted">분석 대상은 필수이며 연구노트는 선택입니다.</span>
+    <span class="muted">분석 대상 필수, 연구노트 선택</span>
   </summary>
   <div class="notebook-archive-panel__body">
     {{ editor(company, 'upload', true) }}

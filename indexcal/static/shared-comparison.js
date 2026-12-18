@@ -206,13 +206,27 @@
     elements.empty.hidden = byUnit.size !== 0;
     elements.empty.textContent = '표시할 등록 지표가 없습니다.';
     let colorIndex = 0;
+    let chartIndex = 0;
     for (const [unit, entries] of [...byUnit.entries()].sort((a, b) => a[0].localeCompare(b[0], 'ko'))) {
       const section = element('section', '', 'shared-unit-chart-panel');
-      section.append(element('h3', unit ? `${unit} 단위` : '단위 미상'));
+      const title = element(
+        'h3',
+        `${unit ? `${unit} 단위` : '단위 미상'} · ${metricLabels[metric] || metric}`,
+      );
+      const titleId = `shared-unit-chart-title-${chartIndex}`;
+      const legendId = `shared-unit-chart-legend-${chartIndex}`;
+      chartIndex += 1;
+      title.id = titleId;
+      section.append(title);
       const chart = element('div', '', 'shared-comparison-chart');
       chart.dataset.unitChart = unit || '__unknown__';
-      chart.setAttribute('aria-label', `${unit || '단위 미상'} ${metricLabels[metric]} 그래프`);
+      chart.setAttribute('aria-labelledby', titleId);
+      chart.setAttribute('aria-describedby', legendId);
       section.append(chart);
+      const legend = element('ul', '', 'shared-chart-legend');
+      legend.id = legendId;
+      legend.setAttribute('aria-label', `${unit || '단위 미상'} 그래프 계열`);
+      section.append(legend);
       elements.charts.append(section);
       const traces = [];
       for (const entry of entries) {
@@ -220,11 +234,26 @@
         colorIndex += 1;
         const points = entry.points.filter(point => point.concentration !== null)
           .sort((left, right) => left.concentration - right.concentration);
-        const traceName = `${entry.lab.label} · ${entry.basis.label}`;
+        const statistics = seriesRegression(entry, metric);
+        const regression = statistics.regression;
+        const hasRegression = entry.basis.known &&
+          finiteNumber(regression.slope) && finiteNumber(regression.intercept);
+        const traceName = `연구실 ${entry.lab.label} · 단위 ${entry.unit || '미상'} · ${entry.basis.label}`;
+        const legendItem = element('li', '', 'shared-chart-legend-item');
+        legendItem.style.setProperty('--series-color', color);
+        const markerSwatch = element('span', '', 'shared-chart-legend-marker');
+        markerSwatch.setAttribute('aria-hidden', 'true');
+        if (!entry.basis.known) markerSwatch.classList.add('unknown');
+        const lineSwatch = element('span', '', 'shared-chart-legend-line');
+        lineSwatch.setAttribute('aria-hidden', 'true');
+        lineSwatch.hidden = !hasRegression;
+        legendItem.append(markerSwatch, lineSwatch, element('span', traceName));
+        legend.append(legendItem);
         traces.push({
           type: 'scatter',
           mode: 'markers',
           name: traceName,
+          showlegend: false,
           x: points.map(point => point.concentration),
           y: points.map(point => point.value),
           customdata: points.map(point => [`사본 #${point.id || '미상'}`, point.filename]),
@@ -236,9 +265,7 @@
           },
           hovertemplate: '%{customdata[0]} · %{customdata[1]}<br>농도 %{x}<br>등록값 %{y:.6g}<extra></extra>',
         });
-        const statistics = seriesRegression(entry, metric);
-        const regression = statistics.regression;
-        if (entry.basis.known && finiteNumber(regression.slope) && finiteNumber(regression.intercept)) {
+        if (hasRegression) {
           const concentrations = points.map(point => point.concentration);
           const minimum = Math.min(...concentrations);
           const maximum = Math.max(...concentrations);
@@ -246,6 +273,7 @@
             type: 'scatter',
             mode: 'lines',
             name: `${entry.lab.label} · ${entry.basis.label} · 회귀`,
+            showlegend: false,
             x: [minimum, maximum],
             y: [
               regression.slope * minimum + regression.intercept,
@@ -260,7 +288,7 @@
         margin: {l: 58, r: 20, t: 16, b: 58},
         xaxis: {title: `농도 (${unit || '단위 미상'})`, type: 'linear'},
         yaxis: {title: metricLabels[metric] || metric},
-        legend: {orientation: 'h', y: -0.25},
+        showlegend: false,
         hovermode: 'closest',
         paper_bgcolor: '#fff',
         plot_bgcolor: '#fff',

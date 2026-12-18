@@ -15,18 +15,27 @@
     }
   }
 
-  function batchContractLabel(row) {
+  function batchContractLabel(rows) {
+    const row = rows[0];
     if (!row || typeof row !== 'object') return '';
     const analyte = typeof row.analyte === 'string' && row.analyte.trim()
       ? row.analyte.trim()
       : '분석 대상 기록 없음';
-    const unit = typeof row.concentration_unit === 'string' && row.concentration_unit.trim()
-      ? row.concentration_unit.trim()
-      : '단위 기록 없음';
+    const units = new Set(rows.map(candidate => candidate.concentration_unit?.trim() || ''));
+    const unit = units.size > 1 ? '혼재' : [...units][0] || '기록 없음';
     const basis = Number.isSafeInteger(row.basis_id) && row.basis_id > 0
       ? `당시 기준 #${row.basis_id}`
       : '당시 기준 기록 없음';
     return `${analyte} · 농도 단위 ${unit} · ${basis}`;
+  }
+
+  function observedStartOrderKey(value) {
+    if (typeof value !== 'string') return null;
+    const raw = value.trim();
+    const match = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(?:Z|[+-]\d{2}:\d{2})?$/.exec(raw);
+    if (!match) return null;
+    const [, year, month, day, hour, minute, second = '00', fraction = ''] = match;
+    return `${year}-${month}-${day}T${hour}:${minute}:${second}.${fraction.padEnd(9, '0')}`;
   }
 
   function labelBatchContracts(resultRows) {
@@ -34,33 +43,39 @@
     const current = rows[0];
     const batchLabel = document.querySelector('#batch-label');
     if (batchLabel && current) {
-      const base = batchLabel.dataset.contractBase || batchLabel.textContent.trim();
-      const contract = batchContractLabel(current);
+      const observed = rows
+        .map(row => {
+          const raw = typeof row?.observed_start === 'string' ? row.observed_start.trim() : '';
+          const order = observedStartOrderKey(raw);
+          return order
+            ? {raw, order, label: row.measurement_time || raw}
+            : null;
+        })
+        .filter(Boolean)
+        .sort((left, right) => left.order < right.order ? -1 : left.order > right.order ? 1 : 0)[0] || null;
+      const batchId = current.batch_id;
+      const batchName = batchId === undefined || batchId === null
+        ? '배치 정보 없음'
+        : `배치 #${batchId}`;
+      const base = `${batchName} · 대표 원본 시작 ${observed ? observed.label : '미상'}`;
+      const contract = batchContractLabel(rows);
       batchLabel.dataset.contractBase = base;
+      batchLabel.dataset.observedStart = observed?.raw || '';
       if (batchLabel.dataset.contractLabel !== contract) {
         batchLabel.dataset.contractLabel = contract;
+        batchLabel.textContent = `${base} · ${contract}`;
+      } else if (!batchLabel.textContent.startsWith(base)) {
         batchLabel.textContent = `${base} · ${contract}`;
       }
     }
 
-    const units = new Set(rows.map(row => row?.concentration_unit).filter(
-      value => typeof value === 'string' && value.trim()
-    ));
-    const concentrationHeading = resultRows
-      ?.closest('table')
-      ?.querySelector('thead th:nth-child(4)');
-    if (concentrationHeading) {
-      const unitLabel = units.size === 1 ? ` (${[...units][0]})` : units.size > 1 ? ' (배치별 단위)' : '';
-      concentrationHeading.textContent = `농도${unitLabel}`;
-    }
-
     for (const header of resultRows?.querySelectorAll('.result-batch-header') || []) {
       const batchId = header.nextElementSibling?.dataset.batchId;
-      const row = rows.find(candidate => String(candidate?.batch_id ?? '') === batchId);
+      const batchRows = rows.filter(candidate => String(candidate?.batch_id ?? '') === batchId);
       const label = header.querySelector('.batch-result-label');
-      if (!label || !row) continue;
+      if (!label || !batchRows.length) continue;
       const base = label.dataset.contractBase || label.textContent;
-      const contract = batchContractLabel(row);
+      const contract = batchContractLabel(batchRows);
       label.dataset.contractBase = base;
       if (label.dataset.contractLabel !== contract) {
         label.dataset.contractLabel = contract;
@@ -326,14 +341,6 @@
     unit.disabled = busy || uncertain || activeBatchId !== null || pendingAcceptancePayload !== null;
     sortQueue.disabled = busy || uncertain || activeBatchId !== null || pendingAcceptancePayload !== null || queue.length < 2;
     if (reset) reset.disabled = busy || uncertain || pendingAcceptancePayload !== null;
-    const bulk = document.querySelector('#bulk-concentration');
-    const apply = document.querySelector('#apply-concentration');
-    const editable = queue.filter(canEdit);
-    if (bulk) bulk.disabled = busy || pendingAcceptancePayload !== null || editable.length === 0;
-    if (apply) {
-      apply.disabled = busy || pendingAcceptancePayload !== null || editable.length === 0;
-      apply.textContent = `편집 가능한 ${editable.length}개 전체에 적용`;
-    }
     if (visibilityForm) {
       visibilityForm.querySelectorAll('button').forEach(button => { button.disabled = busy || !displayedBatchId; });
     }
@@ -1271,12 +1278,6 @@
     queue.sort((a, b) => compareFilenames(a.file.name, b.file.name));
     for (const item of queue) table.append(item.element);
     setStatus('전체 대기열을 기기 번호 → 채널 → 파일 시각 순으로 정렬했습니다. 입력값은 그대로 유지됩니다.');
-    refresh();
-  });
-  document.querySelector('#apply-concentration')?.addEventListener('click', () => {
-    const bulk = document.querySelector('#bulk-concentration');
-    if (!bulk.validity.valid) return;
-    queue.filter(canEdit).forEach(item => { control(item.element, 'concentration').value = bulk.value; });
     refresh();
   });
   form.addEventListener('submit', event => {

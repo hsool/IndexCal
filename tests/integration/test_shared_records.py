@@ -9,6 +9,9 @@ import pytest
 from sqlalchemy import select
 
 from indexcal import create_app
+from indexcal import basis_worker
+from test_comparison_workspace import _dashboard_rows
+from test_manifest_http import accept, fill, manifest, retry, slot
 from indexcal.auth import unlock
 from indexcal.db import db_session, write_session
 from indexcal.models import (
@@ -28,6 +31,7 @@ from indexcal.models import (
 from indexcal.calc.experimental import METHOD_VERSION
 from indexcal.services import (
     create_analysis_batch as create_legacy_analysis_batch,
+    fill_batch_slot,
     set_concentration as set_legacy_concentration,
     shared_copies_for_ids,
     upload_analysis as upload_legacy_analysis,
@@ -245,6 +249,110 @@ def share(client, batch_id, review_id, item_ids):
         f"/batches/{batch_id}/share",
         {"review_id": review_id, "item_ids": item_ids},
     )
+
+
+def test_comparison_share_requires_current_batch_reviews_and_exact_selection(app):
+    owner = app.test_client()
+    reader = app.test_client()
+    company = create_company(owner, "comparison-share-owner")
+    path = f"/companies/{company}/comparison/share"
+    batches = []
+    for serials in ((1, 2), (3,)):
+        batch, _ = create_batch(owner, company, [
+            {"filename": f"LOG_{serial}_CH1_20261208_170000.csv"} for serial in serials
+        ])
+        batches.append(batch)
+    for _ in range(4):
+        basis_worker.run_basis_worker_cycle(app.extensions["indexcal_engine"], owner="comparison-share-test", company_id=company)
+    selections = {}
+    for row in _dashboard_rows(owner, company):
+        selections.setdefault(row["batch_id"], row["selection"])
+    payload = {"selections": list(selections.values())}
+    assert len(payload["selections"]) == 2
+    assert post_json(reader, path + "/preview", payload).status_code == 403
+    assert owner.post(path + "/preview", json=payload).status_code == 400
+    missing = post_json(owner, path + "/preview", payload)
+    assert missing.status_code == 200 and not missing.json["registration_allowed"]
+    assert all(any(reason["code"] == "notebook_classification_required" for reason in batch["reasons"])
+               for batch in missing.json["batches"])
+    for batch in batches:
+        assert categorize(owner, batch)["analyte"] == "cTnI"
+    assert review(owner, batches[0]).status_code == 200
+    assert post_json(owner, path, payload).status_code == 409
+    with app.app_context(), db_session() as db:
+        assert db.scalars(select(SharedCopy)).all() == []
+    assert review(owner, batches[1]).status_code == 200
+    eligible = post_json(owner, path + "/preview", payload)
+    assert eligible.json["registration_allowed"]
+    assert any(not item["selected"] for batch in eligible.json["batches"] for item in batch["items"])
+    posted = post_json(owner, path, payload)
+    assert posted.status_code == 201, posted.json
+    assert post_json(owner, path, payload).status_code == 409
+    active = post_json(owner, path + "/preview", payload).json
+    copy_ids = [copy["id"] for batch in active["batches"] for copy in batch["active_copies"]]
+    assert len(copy_ids) == 2
+    withdraw_path = f"/shared/copies/{copy_ids[0]}/withdraw"
+    assert post_json(reader, withdraw_path, {"reason": "not authorized"}).status_code == 403
+    assert post_json(owner, withdraw_path, {"reason": ""}).status_code == 400
+    assert post_json(owner, withdraw_path, {"reason": "선택 사본 철회"}).status_code == 200
+    with app.app_context(), db_session() as db:
+        assert len(db.scalars(select(SharedCopy)).all()) == 2
+        assert len(db.scalars(select(AnalysisRun)).all()) == 3
+
+
+def test_open_manifest_slots_block_whole_batch_review_and_registration(app):
+    owner = app.test_client()
+    company = create_company(owner, "reserved-share-owner")
+    raw, invalid = make_log(), b"invalid LOG\n"
+    submitted_slots = [
+        slot("done", "LOG_1_CH1_20261208_170000.csv", raw, 1),
+        slot("later", "LOG_2_CH1_20261208_170000.csv", invalid, 2),
+    ]
+    accepted = accept(owner, company, manifest("reserved-share", submitted_slots, notebook_payload()))
+    assert accepted.status_code == 201
+    receipt = accepted.json
+    batch = receipt["batch_id"]
+    assert fill(owner, batch, receipt["slots"][0], raw).status_code == 201
+    basis_worker.run_basis_worker_cycle(app.extensions["indexcal_engine"], owner="reserved-share-test", company_id=company)
+    path = f"/companies/{company}/comparison/share"
+    payload = {"selections": [next(row["selection"] for row in _dashboard_rows(owner, company) if row["result_state"] == "ready")]}
+
+    def assert_blocked(review_id):
+        assert review(owner, batch).status_code in (400, 409)
+        preview = post_json(owner, path + "/preview", payload)
+        assert preview.status_code == 200 and not preview.json["registration_allowed"]
+        assert preview.json["batches"][0]["busy"]
+        assert post_json(owner, path, payload).status_code == 409
+        if review_id is not None:
+            assert share(owner, batch, review_id, [receipt["slots"][0]["batch_item_id"]]).status_code in (400, 409)
+        with app.app_context(), db_session() as db:
+            assert db.scalars(select(SharedCopy)).all() == []
+            assert db.scalars(select(SharedEvent)).all() == []
+
+    assert_blocked(None)
+
+    def fail_fingerprint(slot_data):
+        with app.test_request_context('/'):
+            assert unlock(company, 'passphrase-reserved-share-owner')
+            with pytest.raises(ValueError, match='uploaded SHA-256 does not match'):
+                fill_batch_slot(company, batch, slot_data['slot_key'], slot_data['current_attempt_id'],
+                                filename=slot_data['filename'], sha256='0' * 64, raw=invalid)
+
+    fail_fingerprint(receipt["slots"][1])
+    approved = review(owner, batch)
+    assert approved.status_code == 200
+    failed = owner.get(receipt["manifest_url"]).json["slots"][1]
+    reserved = retry(owner, batch, failed, "reserved-retry")
+    assert reserved.status_code == 201
+    assert_blocked(approved.json["review_id"])
+    current_slot = owner.get(receipt["manifest_url"]).json["slots"][1]
+    fail_fingerprint(current_slot)
+    review_after_retry = owner.get(f'/batches/{batch}/review').json
+    assert not review_after_retry['current']
+    assert review_after_retry['review_token'] != approved.json['review_token']
+    assert post_json(owner, path, payload).status_code == 409
+    assert review(owner, batch).status_code == 200
+    assert post_json(owner, path, payload).status_code == 201
 
 
 def test_review_requires_categorized_settled_batch_and_freezes_decisions(app):

@@ -435,6 +435,15 @@ def test_shared_archive_filters_frozen_series_and_responsive_detail(server, widt
             for trace in ng_traces
         )
         assert any("계산 기준 미상" in trace["name"] for trace in ng_traces)
+        legends = page.locator('.shared-chart-legend-item')
+        expect(legends.first).to_be_visible()
+        assert all(legend.evaluate('''el => {
+          const plot = el.closest('ul').previousElementSibling;
+          const label = el.lastElementChild.textContent;
+          const trace = plot.data.find(candidate => candidate.mode === 'markers' && candidate.name === label);
+          return trace?.marker.color === el.style.getPropertyValue('--series-color') &&
+            el.lastElementChild.scrollWidth <= el.lastElementChild.clientWidth + 1;
+        }''') for legend in legends.all())
         assert not any(
             trace["mode"] == "lines" and "계산 기준 미상" in trace["name"]
             for trace in ng_traces

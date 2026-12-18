@@ -372,8 +372,8 @@ def _batchless_legacy_evidence(app, company_id):
         )
 
 
-def _dashboard_rows(client, company_id):
-    response = client.get(f"/companies/{company_id}/comparison")
+def _dashboard_rows(client, company_id, **filters):
+    response = client.get(f"/companies/{company_id}/comparison", query_string=filters)
     assert response.status_code == 200
     match = re.search(
         rb'<script type="application/json" id="dashboard-data">(.*?)</script>',
@@ -619,9 +619,9 @@ def test_current_projection_preserves_zero_unavailability_and_format_parity(app)
     assert pending["input_version"] is None
     assert pending["index_original"] is None
     assert "private failure" not in json.dumps(rows)
-    assert "777" not in json.dumps(unavailable)
-    assert "888" not in json.dumps(pending)
-    assert "999" not in json.dumps(zero)
+    assert unavailable["index_original"] is None
+    assert pending["index_original"] is None
+    assert zero["index_original"] == 0.0
 
     selections = [zero["selection"], unavailable["selection"]]
     csv_response = _post_export(owner, company_id, selections, "csv")
@@ -732,6 +732,47 @@ def test_batchless_legacy_is_outside_comparison_visibility_boundary(app):
     assert [row["filename"] for row in _csv_rows(exported.data)] == [
         "visible.csv"
     ]
+
+
+def test_current_classification_filters_and_invalidates_only_changed_projection(app):
+    owner = app.test_client()
+    reader = app.test_client()
+    company_id = _create_company(owner, "classification")
+    evidence = _slot_evidence(app, company_id, "visible", value=1.0)
+    hidden = _slot_evidence(app, company_id, "hidden", value=2.0, visibility="hidden")
+    before = _dashboard_rows(reader, company_id)[0]
+    for batch, analyte in ((evidence, "__unassigned__"), (hidden, "private-classification")):
+        response = owner.post(
+            f"/companies/{company_id}/notebook/classify",
+            json={"batch_ids": [batch["batch_id"]], "analyte": analyte},
+            headers={"X-CSRFToken": _csrf(owner)},
+        )
+        assert response.status_code == 200, response.json
+    assert reader.get(before["detail_url"]).status_code == 409
+    assert _post_export(reader, company_id, [before["selection"]], "csv").status_code == 409
+    inactive = reader.get(f"/companies/{company_id}/comparison", query_string={"analyte": f"name:{before['analyte']}"})
+    assert re.search(r'<option value="name:[^"]+" selected>선택한 분류에 해당하는 자료 없음</option>', inactive.get_data(as_text=True))
+    assert _dashboard_rows(reader, company_id, analyte="__unassigned__") == []
+    rows = _dashboard_rows(reader, company_id, analyte="name:__unassigned__", batch_id=evidence["batch_id"])
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["analyte"] == "__unassigned__"
+    assert row["calculation_analyte"] == before["analyte"]
+    assert row["index_original"] == before["index_original"]
+    assert reader.get(row["detail_url"]).json["analyte"] == row["analyte"]
+    for fmt, parse in (("csv", _csv_rows), ("xlsx", _xlsx_rows)):
+        exported = _post_export(reader, company_id, [row["selection"]], fmt)
+        assert exported.status_code == 200
+        assert parse(exported.data)[0]["analyte"] == row["analyte"]
+        assert parse(exported.data)[0]["calculation_analyte"] == row["calculation_analyte"]
+    assert b"private-classification" not in reader.get(f"/companies/{company_id}/comparison").data
+    with app.app_context(), write_session() as db:
+        from indexcal.models import NotebookRevision
+        db.add(NotebookRevision(batch_id=evidence["batch_id"], analyte="미지정", record={}))
+        db.add(NotebookRevision(batch_id=hidden["batch_id"], analyte=None, record={}))
+    html = owner.get(f"/companies/{company_id}/comparison").get_data(as_text=True)
+    assert re.search(r'<option value="__unassigned__"\s*>미지정 \(분류 없음\)</option>', html)
+    assert re.search(r'<option value="name:미지정"\s*>미지정</option>', html)
 
 
 def test_export_rechecks_variable_projection_without_exporting_batch_memo(app):

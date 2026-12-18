@@ -41,6 +41,26 @@
       </select>
     </label>
     <label>
+      분석 대상 (현재 분류)
+      {% set selected_analyte = filter_values.analyte|default('') %}
+      {% set named_analyte = selected_analyte[5:] if selected_analyte.startswith('name:') else none %}
+      {% set unavailable_analyte = selected_analyte and not ((selected_analyte == '__unassigned__' and has_unassigned_analyte) or (named_analyte is not none and named_analyte in analyte_options)) %}
+      <select id="comparison-analyte-filter" name="analyte">
+        <option value="">전체 분석 대상</option>
+        {% if unavailable_analyte %}
+          <option value="{{ selected_analyte }}" selected>선택한 분류에 해당하는 자료 없음</option>
+        {% endif %}
+        {% if has_unassigned_analyte|default(false) %}
+          <option value="__unassigned__"
+                  {% if selected_analyte == '__unassigned__' %}selected{% endif %}>미지정 (분류 없음)</option>
+        {% endif %}
+        {% for value in analyte_options|default([]) %}
+          <option value="name:{{ value }}"
+                  {% if filter_values.analyte|default('') == ('name:' ~ value) %}selected{% endif %}>{{ value }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label>
       기간
       <select name="period">
         {% for value, label in [('all', '전체 기간'), ('7', '최근 7일'), ('30', '최근 30일'), ('90', '최근 90일')] %}
@@ -67,27 +87,34 @@
            data-export-url="{{ comparison_export_url }}"
            data-selection-limit="{{ comparison_workspace.selection_limit }}"
            data-notebook-url="{{ url_for('web.batch_notebook', batch_id=0, view='summary') }}"
-           data-reflection-url="{{ url_for('web.batch_reflection', batch_id=0) }}">
+           data-reflection-url="{{ url_for('web.batch_reflection', batch_id=0) }}"
+           data-share-preview-url="{{ url_for('web.comparison_share_preview', company_id=company.id) }}"
+           data-share-url="{{ url_for('web.comparison_share', company_id=company.id) }}"
+           data-batch-url="{{ url_for('web.batch', batch_id=0) }}"
+           data-withdraw-url="{{ url_for('web.shared_copy_withdraw', copy_id=0) }}">
     <input type="hidden" id="comparison-csrf" value="{{ csrf_token() }}">
     <script type="application/json" id="dashboard-data">{{ comparison_workspace.rows|tojson }}</script>
 
     <section class="panel comparison-selection-panel">
       <div class="panel-head">
-        <div>
+        <div class="comparison-selection-heading">
           <h2>확정 자료 선택</h2>
           <p class="muted comparison-basis-label">
             확정 판본 #{{ comparison_workspace.basis.id }} · r{{ comparison_workspace.basis.revision }}
             · {{ comparison_workspace.basis.method_version|default('계산법 판본 미상', true) }}
+            · 분석 대상 필터와 집계는 현재 분류 기준
           </p>
         </div>
-        <span id="comparison-selected-count" class="chip">0개 선택</span>
-        <span class="spacer"></span>
-        <label class="select-all">
-          <input type="checkbox" id="comparison-select-all">
-          전체 자료
-        </label>
-        <button type="button" id="comparison-export-csv" class="secondary">선택 CSV</button>
-        <button type="button" id="comparison-export-xlsx" class="secondary">선택 Excel</button>
+        <div class="comparison-selection-tools">
+          <span id="comparison-selected-count" class="chip">0개 선택</span>
+          <label class="select-all">
+            <input type="checkbox" id="comparison-select-all">
+            전체 자료
+          </label>
+          <button type="button" id="comparison-export-csv" class="secondary">선택 CSV</button>
+          <button type="button" id="comparison-export-xlsx" class="secondary">선택 Excel</button>
+          <button type="button" id="comparison-share-review">공동 등록 검토</button>
+        </div>
       </div>
       <p id="comparison-export-status"
          class="muted comparison-export-status"
@@ -104,6 +131,44 @@
       <div id="comparison-groups" class="comparison-groups"></div>
       <noscript><p class="notice error">확정 자료 선택과 통계를 보려면 JavaScript가 필요합니다.</p></noscript>
     </section>
+
+    <dialog id="comparison-share-dialog"
+            class="comparison-share-dialog"
+            aria-labelledby="comparison-share-title">
+      <div class="comparison-share-dialog-shell">
+        <div class="panel-head comparison-share-dialog-head">
+          <div>
+            <h2 id="comparison-share-title">선택 자료 공동 등록 검토</h2>
+            <p class="muted">
+              체크는 비교 선택만 바꾸며 등록하지 않습니다. 기존 배치 전체 검토가 최신이고 승인된 선택만
+              별도 최종 등록 단계에서 한 번에 등록합니다.
+            </p>
+          </div>
+          <button type="button"
+                  class="mini secondary"
+                  data-share-dialog-close
+                  aria-label="공동 등록 검토 닫기">닫기</button>
+        </div>
+        <div class="comparison-share-dialog-notice">
+          <p id="comparison-share-frozen-notice" class="notice">
+            공동 사본에는 현재 비교값이 아니라 등록 대상의 당시 실행값만 동결합니다.
+          </p>
+          <p id="comparison-share-status"
+             class="muted"
+             role="status"
+             aria-live="polite"
+             tabindex="-1"></p>
+        </div>
+        <div id="comparison-share-batches"
+             class="comparison-share-batches"
+             aria-busy="false"></div>
+        <div class="comparison-share-dialog-actions">
+          <button type="button" class="secondary" data-share-dialog-cancel>취소</button>
+          <button type="button" id="comparison-share-refresh" class="secondary">검토 상태 새로고침</button>
+          <button type="button" id="comparison-share-submit" disabled>검토된 선택 최종 등록</button>
+        </div>
+      </div>
+    </dialog>
 
     <section id="comparison-current-detail"
              class="panel comparison-current-detail"

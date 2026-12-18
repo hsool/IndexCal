@@ -1,3 +1,43 @@
+{% macro focus_panel() -%}
+<section class="panel focus-panel" id="result-focus-panel" aria-labelledby="focus-heading">
+  <div class="panel-head">
+    <div class="focus-title">
+      <h2 id="focus-heading">선택 파일 · 반응곡선</h2>
+      <span id="focus-run" class="muted">결과 행이나 개별 측정점을 선택하세요.</span>
+    </div>
+    <span class="spacer"></span>
+    <span id="focus-view" class="chip">보정 OFF</span>
+    <span id="focus-links" class="focus-links"></span>
+  </div>
+  <div class="panel-body">
+    <p id="focus-status" class="muted" role="status">표의 첫 번째 완료 결과를 불러옵니다.</p>
+    <p id="focus-provenance" class="focus-provenance muted" hidden></p>
+    <div class="grid two focus-plots">
+      <div id="focus-raw-plot" class="plot focus-plot" role="img" aria-label="선택 파일 TEST 및 Ref 원 신호"></div>
+      <div id="focus-normalized-plot" class="plot focus-plot" role="img" aria-label="선택 파일 TEST 및 Ref 정규화 반응곡선"></div>
+    </div>
+    <div id="focus-warnings" class="focus-warnings"></div>
+    <details class="focus-calculation-details">
+      <summary>피팅 파라미터 · 계산 중간값 · 시간 복구 이력</summary>
+      <div class="focus-detail-grid">
+        <div>
+          <h3>4PL 피팅 파라미터</h3>
+          <div class="table-wrap"><table class="focus-fit-table">
+            <thead><tr><th>값</th><th class="num">TEST</th><th class="num">Ref</th></tr></thead>
+            <tbody id="focus-fit-rows"></tbody>
+          </table></div>
+        </div>
+        <div>
+          <h3>계산 중간값</h3>
+          <dl id="focus-intermediate"></dl>
+        </div>
+      </div>
+      <h3>시간 복구 이력</h3>
+      <div id="focus-repairs"></div>
+    </details>
+  </div>
+</section>
+{%- endmacro %}
 <section id="dashboard"
          class="dashboard"
          data-company-id="{{ company.id }}"
@@ -112,83 +152,80 @@
       </div>
     </section>
 
-    <section class="panel focus-panel" id="result-focus-panel" aria-labelledby="focus-heading">
-      <div class="panel-head">
-        <div class="focus-title">
-          <h2 id="focus-heading">선택 파일 · 반응곡선</h2>
-          <span id="focus-run" class="muted">결과 행이나 개별 측정점을 선택하세요.</span>
-        </div>
-        <span class="spacer"></span>
-        <span id="focus-view" class="chip">보정 OFF</span>
-        <span id="focus-links" class="focus-links"></span>
-      </div>
-      <div class="panel-body">
-        <p id="focus-status" class="muted" role="status">표의 첫 번째 완료 결과를 불러옵니다.</p>
-        <p id="focus-provenance" class="focus-provenance muted" hidden></p>
-        <div class="grid two focus-plots">
-          <div id="focus-raw-plot" class="plot focus-plot" role="img" aria-label="선택 파일 TEST 및 Ref 원 신호"></div>
-          <div id="focus-normalized-plot" class="plot focus-plot" role="img" aria-label="선택 파일 TEST 및 Ref 정규화 반응곡선"></div>
-        </div>
-        <div id="focus-warnings" class="focus-warnings"></div>
-        <details class="focus-calculation-details">
-          <summary>피팅 파라미터 · 계산 중간값 · 시간 복구 이력</summary>
-          <div class="focus-detail-grid">
-            <div>
-              <h3>4PL 피팅 파라미터</h3>
-              <div class="table-wrap"><table class="focus-fit-table">
-                <thead><tr><th>값</th><th class="num">TEST</th><th class="num">Ref</th></tr></thead>
-                <tbody id="focus-fit-rows"></tbody>
-              </table></div>
-            </div>
-            <div>
-              <h3>계산 중간값</h3>
-              <dl id="focus-intermediate"></dl>
-            </div>
-          </div>
-          <h3>시간 복구 이력</h3>
-          <div id="focus-repairs"></div>
-        </details>
-      </div>
-    </section>
+    {% if active_tab|default('') != 'analysis' %}
+      {{ focus_panel() }}
+    {% endif %}
 
-    <section class="panel statistics-panel">
+    <section class="panel statistics-panel"{% if active_tab|default('') == 'analysis' %} id="batch-statistics-panel" data-statistics-scope="batch"{% endif %}>
       <div class="panel-head">
-        <h2>농도별 반복 측정 통계</h2>
-        <span class="muted">평균 · 표본 SD · CV (%)</span>
+        <h2>{{ '이번 배치 농도·단위별 통계' if active_tab|default('') == 'analysis' else '농도별 반복 측정 통계' }}</h2>
+        <span class="muted">{{ '전체 완료 결과 · 현재 표시 기준' if active_tab|default('') == 'analysis' else '평균 · 표본 SD · CV (%)' }}</span>
       </div>
       <details id="statistics-details" class="statistics-details" open>
-        <summary id="statistics-summary">반복 측정 통계 표</summary>
+        <summary id="statistics-summary">{{ '배치 통계 표' if active_tab|default('') == 'analysis' else '반복 측정 통계 표' }}</summary>
         <div class="table-wrap">
           <table class="statistics-table">
+            {% if active_tab|default('') == 'analysis' %}
+            <colgroup span="3"></colgroup>
+            <colgroup class="metric-group" span="4"></colgroup>
+            <colgroup class="metric-group" span="4"></colgroup>
+            <colgroup class="metric-group" span="4"></colgroup>
+            <colgroup class="metric-group" span="4"></colgroup>
+            {% else %}
             <colgroup span="2"></colgroup>
             <colgroup class="metric-group" span="3"></colgroup>
             <colgroup class="metric-group" span="3"></colgroup>
             <colgroup class="metric-group" span="3"></colgroup>
             <colgroup class="metric-group" span="3"></colgroup>
+            {% endif %}
             <thead>
               <tr>
                 <th rowspan="2" id="statistics-concentration-heading">농도{% if active_tab|default('') != 'analysis' %} (pg/mL){% endif %}</th>
+                {% if active_tab|default('') == 'analysis' %}
+                <th rowspan="2" id="statistics-unit-heading">단위</th>
+                <th rowspan="2" id="statistics-result-count-heading" class="num">결과 n</th>
+                <th colspan="4" scope="colgroup" id="statistics-index-original-heading" class="metric-heading rsf-heading">NormRSF</th>
+                <th colspan="4" scope="colgroup" id="statistics-index-k-adjusted-heading" class="metric-heading k-adjusted-heading">K-adj RSF</th>
+                <th colspan="4" scope="colgroup" id="statistics-index-soft-k-heading" class="metric-heading soft-k-heading">Soft-K RSF</th>
+                <th colspan="4" scope="colgroup" id="statistics-index-t50-heading" class="metric-heading t50-heading">ΔT50</th>
+                {% else %}
                 <th rowspan="2" class="num">n</th>
                 <th colspan="3" scope="colgroup" class="metric-heading rsf-heading">NormRSF</th>
                 <th colspan="3" scope="colgroup" class="metric-heading k-adjusted-heading">K-adj RSF</th>
                 <th colspan="3" scope="colgroup" class="metric-heading soft-k-heading">Soft-K RSF</th>
                 <th colspan="3" scope="colgroup" class="metric-heading t50-heading">ΔT50</th>
+                {% endif %}
               </tr>
               <tr>
+                {% if active_tab|default('') == 'analysis' %}
+                <th class="num" id="statistics-index-original-n-heading">유효 n</th><th class="num" id="statistics-index-original-mean-heading">평균</th><th class="num" id="statistics-index-original-sd-heading">SD</th><th class="num" id="statistics-index-original-cv-heading">CV</th>
+                <th class="num" id="statistics-index-k-adjusted-n-heading">유효 n</th><th class="num" id="statistics-index-k-adjusted-mean-heading">평균</th><th class="num" id="statistics-index-k-adjusted-sd-heading">SD</th><th class="num" id="statistics-index-k-adjusted-cv-heading">CV</th>
+                <th class="num" id="statistics-index-soft-k-n-heading">유효 n</th><th class="num" id="statistics-index-soft-k-mean-heading">평균</th><th class="num" id="statistics-index-soft-k-sd-heading">SD</th><th class="num" id="statistics-index-soft-k-cv-heading">CV</th>
+                <th class="num" id="statistics-index-t50-n-heading">유효 n</th><th class="num" id="statistics-index-t50-mean-heading">평균</th><th class="num" id="statistics-index-t50-sd-heading">SD</th><th class="num" id="statistics-index-t50-cv-heading">CV</th>
+                {% else %}
                 <th class="num">평균</th><th class="num">SD</th><th class="num">CV</th>
                 <th class="num">평균</th><th class="num">SD</th><th class="num">CV</th>
                 <th class="num">평균</th><th class="num">SD</th><th class="num">CV</th>
                 <th class="num">평균</th><th class="num">SD</th><th class="num">CV</th>
+                {% endif %}
               </tr>
             </thead>
             <tbody id="stats-rows"></tbody>
           </table>
         </div>
+        {% if active_tab|default('') == 'analysis' %}
+        <p class="note" id="batch-statistics-note">현재 표시 투영의 전체 완료 결과를 집계합니다. 선택 체크와 회귀 범위는 적용하지 않습니다. 0은 유효값입니다. CV = 표본 SD / 평균 × 100이며 유효 n ≥ 2, 평균 &gt; 0일 때만 표시합니다.</p>
+        {% else %}
         <p class="note">n은 해당 농도의 선택 결과 수이며, 지표 누락 시 평균 아래에 지표별 유효 n을 표시합니다. CV = SD / 평균 × 100 · 유효 n=1 또는 평균 ≤ 0이면 미산출 · 농도 미입력은 집계 제외</p>
+        {% endif %}
       </details>
     </section>
   </div>
 
+  {% if active_tab|default('') == 'analysis' %}
+  <div class="result-inspection-grid" id="result-inspection-grid">
+    {{ focus_panel() }}
+  {% endif %}
   <section class="panel results-panel">
     <div class="panel-head">
       <h2>파일별 결과</h2>
@@ -212,24 +249,30 @@
     <div class="table-wrap results-table">
       <table>
         <colgroup>
-          <col class="result-col-select"><col class="result-col-file"><col class="result-col-device">
-          <col class="result-col-concentration"><col class="result-col-alpha"><col class="result-col-metric">
+          <col class="result-col-select">{% if active_tab|default('') == 'analysis' %}<col class="result-col-actions">{% else %}<col class="result-col-file">{% endif %}<col class="result-col-device">
+          <col class="result-col-concentration"><col class="{{ 'result-col-coefficients' if active_tab|default('') == 'analysis' else 'result-col-alpha' }}"><col class="result-col-metric">
           <col class="result-col-experimental"><col class="result-col-experimental"><col class="result-col-metric">
-          <col class="result-col-qc"><col class="result-col-actions">
+          {% if active_tab|default('') != 'analysis' %}<col class="result-col-qc"><col class="result-col-actions">{% endif %}
         </colgroup>
-        <thead>
+        <thead{% if active_tab|default('') == 'analysis' %} id="result-table-head"{% endif %}>
           <tr>
             <th><span class="visually-hidden">선택</span></th>
+            {% if active_tab|default('') == 'analysis' %}
+            <th>파일 · 상태 · 상세</th>
+            {% else %}
             <th>파일</th>
+            {% endif %}
             <th>기기 · 채널</th>
             <th class="num" id="result-concentration-heading">농도</th>
-            <th class="num">α</th>
+            <th class="num">{{ '실제 적용 α·γ·λ' if active_tab|default('') == 'analysis' else 'α' }}</th>
             <th class="num">NormRSF</th>
             <th class="num">K-adj RSF</th>
             <th class="num">Soft-K RSF</th>
             <th class="num">ΔT50</th>
+            {% if active_tab|default('') != 'analysis' %}
             <th>품질 확인 (QC)</th>
             <th>상세 · 원본</th>
+            {% endif %}
           </tr>
         </thead>
         <tbody id="result-rows"></tbody>
@@ -237,6 +280,9 @@
     </div>
     <noscript><p class="notice error">결과 표와 그래프를 보려면 JavaScript가 필요합니다.</p></noscript>
   </section>
+  {% if active_tab|default('') == 'analysis' %}
+  </div>
+  {% endif %}
 </section>
 <script src="{{ url_for('web.plotly_js') }}" defer></script>
 <script src="{{ url_for('static', filename='statistics.js') }}" defer></script>

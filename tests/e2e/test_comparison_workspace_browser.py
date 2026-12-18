@@ -270,6 +270,44 @@ def _workspace(page):
     return json.loads(page.locator("#dashboard-data").text_content())
 
 
+@pytest.mark.parametrize("width", [320, 390, 768, 1280])
+def test_comparison_toolbar_and_classification_filter(comparison_server, tmp_path, width):
+    server = comparison_server
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        page = browser.new_page(viewport={"width": width, "height": 900})
+        page.goto(f"{server['url']}/companies/{server['company_id']}/comparison")
+        card = page.locator('.comparison-selection-panel')
+        heading = card.locator('.comparison-selection-heading')
+        toolbar = card.locator('.comparison-selection-tools')
+        boxes = [locator.bounding_box() for locator in (card, heading, toolbar)]
+        assert all(boxes)
+        outer, title, actions = boxes
+        assert title['y'] >= outer['y'] + 8
+        assert actions['x'] >= outer['x'] and actions['x'] + actions['width'] <= outer['x'] + outer['width']
+        if width == 1280:
+            assert actions['x'] >= title['x'] + title['width']
+        else:
+            assert actions['y'] >= title['y'] + title['height']
+        overflow = page.evaluate('''() => [...document.querySelectorAll('body *')].flatMap(el => {
+          const rect = el.getBoundingClientRect();
+          if (!rect.width || rect.right <= innerWidth + 1) return [];
+          for (let parent = el.parentElement; parent; parent = parent.parentElement) {
+            if (['auto', 'scroll', 'hidden', 'clip'].includes(getComputedStyle(parent).overflowX)) return [];
+          }
+          return [[el.tagName, String(el.className), Math.round(rect.right)]];
+        }).slice(0, 15)''')
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth + 1'), overflow
+        page.screenshot(path=tmp_path / f'comparison-toolbar-{width}.png')
+        page.locator('#comparison-analyte-filter').select_option(label='CRP')
+        page.get_by_role('button', name='필터 적용').click()
+        expect(page.locator('tr[data-selection-key] .comparison-analyte-current')).to_have_text(['현재 분류 · CRP'] * 2)
+        page.get_by_role('link', name='초기화').click()
+        expect(page.locator('#comparison-analyte-filter')).to_have_value('')
+        expect(page.locator('tr[data-selection-key]')).to_have_count(4)
+        browser.close()
+
+
 @pytest.mark.parametrize("width", [1280, 390])
 def test_comparison_selection_reflection_statistics_and_export_contract(
     comparison_server, width
@@ -380,7 +418,7 @@ def test_comparison_selection_reflection_statistics_and_export_contract(
             if f'{row["batch_id"]}:{row["selection_key"]}' in checked_keys
         ]
         assert all(
-            selection["contract_version"] == 2
+            selection["contract_version"] == 3
             and re.fullmatch(r"[0-9a-f]{64}", selection["projection_key"])
             for selection in expected_selections
         )

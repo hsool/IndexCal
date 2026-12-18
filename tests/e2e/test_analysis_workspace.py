@@ -11,7 +11,7 @@ from werkzeug.serving import make_server
 from indexcal import basis_worker, create_app
 from indexcal.basis_rollout import begin_candidate_rollout, enumerate_rollout_page, seed_initial_rollout
 from indexcal.db import write_session
-from indexcal.models import Batch, BatchItem, Company, CompanyBasisState
+from indexcal.models import Batch, BatchItem, Company, CompanyBasisState, NotebookRevision
 
 
 @pytest.fixture
@@ -162,7 +162,8 @@ def test_basis_progress_popup_preserves_comparison_selection(analysis_server, tm
         page.locator("#concentration-unit").fill("ng/mL")
         page.locator("#analysis-submit").click()
         expect(page.locator("#upload-status")).to_contain_text("성공 1개")
-        run_link = page.get_by_role("link", name="LOG_1_CH1_20261208_170000.csv", exact=True).get_attribute("href")
+        page.locator('.result-row-details summary').click()
+        run_link = page.get_by_role("link", name="실행 상세", exact=True).get_attribute("href")
         assert run_link
         with app.app_context(), write_session() as db:
             candidate_id = begin_candidate_rollout(
@@ -323,6 +324,167 @@ def test_basis_progress_reopen_clears_previous_hidden_announcement(analysis_serv
         browser.close()
 
 
+@pytest.mark.parametrize("width", [320, 390, 768, 1280])
+def test_upload_notebook_layout_and_explicit_defaults(analysis_server, tmp_path, width):
+    _, server = analysis_server
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        page = browser.new_page(viewport={"width": width, "height": 900})
+        register(page, server, "새 연구노트 검증")
+        editor = page.locator('[data-notebook-editor="upload"]')
+        expect(page.locator('#bulk-concentration')).to_have_count(0)
+        assert_responsive_pair(page.locator('.analysis-concentration-pane'), page.locator('.analysis-notebook-pane'), stacked=True)
+        assert_responsive_pair(editor.locator('.notebook-archive__entry'), editor.locator('.notebook-archive__records'), stacked=width <= 900)
+        editor.locator('[data-notebook-analyte]').select_option('TnI')
+        expect(editor.locator('[data-notebook-suggestion]')).to_be_visible()
+        expect(editor.locator('[data-step-row]')).to_have_count(0)
+        page.screenshot(path=tmp_path / f'upload-notebook-{width}.png', full_page=True)
+        editor.locator('[data-notebook-apply-suggestion]').click()
+        editor.locator('[data-notebook-append-step="7"]').click()
+        editor.get_by_role('button', name='2번째 수행 기록 삭제').click()
+        well = editor.locator('[data-well-row="1"]')
+        volume = well.locator('[data-well-field="volume"]')
+        volume.fill('0')
+        record = page.evaluate('async () => (await IndexCalNotebook.serializeUpload()).notebook.record')
+        assert [step['well'] for step in record['steps']] == ['1', '3', '4', '5', '6', '7', '7']
+        assert next(well for well in record['wells'] if well['well'] == '1')['unit'] == 'µL'
+        volume.clear()
+        expect(well.locator('[data-well-readonly="unit"]')).to_have_text('단위 기록 없음')
+        cleared = page.evaluate('async () => (await IndexCalNotebook.serializeUpload()).notebook.record')
+        assert not next(w for w in cleared['wells'] if w['well'] == '1')['unit']
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth + 1')
+        browser.close()
+
+
+def test_recent_hidden_notebook_is_only_saved_after_explicit_apply(analysis_server):
+    app, server = analysis_server
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        page = browser.new_page()
+        register(page, server, '숨김 연구노트 검증')
+        with app.app_context(), write_session() as db:
+            hidden = Batch(company_id=1, visibility='hidden')
+            db.add(hidden)
+            db.flush()
+            db.add(NotebookRevision(batch_id=hidden.id, analyte='TnI', record={
+                'sample_id': '숨김-시료-ID',
+                'wells': [{'well': '7', 'volume': 9, 'unit': 'mL'}],
+                'steps': [{'well': '7', 'notes': 'first'}, {'well': '7', 'notes': 'second'}],
+            }))
+        editor = page.locator('[data-notebook-editor="upload"]')
+        editor.locator('[data-notebook-analyte]').select_option('TnI')
+        preview = editor.locator('[data-notebook-recent-preview]')
+        expect(preview).to_contain_text('숨김-시료-ID')
+        sample = editor.locator('[data-record-field="sample_id"]')
+        sample.fill('직접 작성')
+        record = page.evaluate('async () => (await IndexCalNotebook.serializeUpload()).notebook.record')
+        assert record['sample_id'] == '직접 작성'
+        assert not record['steps'] and all(well['volume'] is None for well in record['wells'])
+        sample.clear()
+        page.locator('#log-files').set_input_files({
+            'name': 'LOG_1_CH1_20261208_170000.csv', 'mimeType': 'text/csv', 'buffer': synthetic_log(),
+        })
+        page.locator('#file-options [data-option="concentration"]').fill('1')
+        with page.expect_request(lambda req: req.method == 'POST' and req.url.endswith('/batch-manifests')) as upload:
+            page.locator('#analysis-submit').click()
+        assert upload.value.post_data_json['notebook'] is None
+        expect(page.locator('#upload-status')).to_contain_text('성공 1개')
+        assert page.request.get(server + '/batches/2/manifest').json()['initial_notebook'] is None
+        assert page.request.get(server + '/batches/2/notebook').json()['notebook_version'] is None
+        page.goto(server + '/companies/1/analysis')
+        editor.locator('[data-notebook-analyte]').select_option('TnI')
+        editor.locator('[data-notebook-apply-recent]').click()
+        applied = page.evaluate('async () => (await IndexCalNotebook.serializeUpload()).notebook.record')
+        assert applied['sample_id'] == '숨김-시료-ID'
+        assert [step['well'] for step in applied['steps']] == ['7', '7']
+        assert next(well for well in applied['wells'] if well['well'] == '7')['unit'] == 'mL'
+        browser.close()
+
+
+def test_comparison_share_registration_and_withdrawal(analysis_server, tmp_path):
+    app, server = analysis_server
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        page = browser.new_page(viewport={'width': 390, 'height': 850})
+        register(page, server, '공동 등록 확인')
+        editor = page.locator('[data-notebook-editor="upload"]')
+        editor.locator('[data-notebook-analyte]').select_option('TnI')
+        editor.locator('[data-record-field="sample_id"]').fill('public-sample')
+        page.locator('#log-files').set_input_files({
+            'name': 'LOG_1_CH1_20261208_170000.csv', 'mimeType': 'text/csv', 'buffer': synthetic_log(),
+        })
+        page.locator('#file-options [data-option="concentration"]').fill('1')
+        page.locator('#analysis-submit').click()
+        expect(page.locator('#upload-status')).to_contain_text('성공 1개')
+        basis_worker.run_basis_worker_cycle(app.extensions['indexcal_engine'], owner='share-ui', company_id=1)
+        csrf = page.locator('#notebook-csrf').input_value()
+        review_url = server + '/batches/1/review'
+        review_token = page.request.get(review_url).json()['review_token']
+        assert page.request.post(review_url, data={'excluded': [], 'review_token': review_token}, headers={'X-CSRFToken': csrf}).ok
+        page.goto(server + '/companies/1/comparison')
+        chosen = page.locator('tr[data-selection-key] [data-row-select]')
+        mutations = []
+        page.on('request', lambda req: mutations.append(req.url) if req.method == 'POST' else None)
+        chosen.uncheck()
+        chosen.check()
+        trigger = page.locator('#comparison-share-review')
+        trigger.click()
+        dialog = page.locator('#comparison-share-dialog')
+        submit = dialog.locator('#comparison-share-submit')
+        expect(submit).to_be_enabled()
+        assert len(mutations) == 1 and mutations[0].endswith('/share/preview')
+        expect(dialog).to_contain_text('당시 실행값')
+        page.screenshot(path=tmp_path / 'comparison-share-390.png')
+        submit.click()
+        withdraw = dialog.locator('[data-active-copy]')
+        expect(withdraw).to_have_count(1)
+        withdraw.locator('[data-withdraw-reason]').fill('검증용 사본 철회')
+        withdraw.locator('[data-withdraw-confirm]').check()
+        withdraw.locator('[data-withdraw-submit]').click()
+        expect(withdraw).to_have_count(0)
+        expect(submit).to_be_enabled()
+        page.keyboard.press('Escape')
+        expect(dialog).to_be_hidden()
+        expect(trigger).to_be_focused()
+        expect(chosen).to_be_checked()
+        browser.close()
+
+
+def test_batch_statistics_keep_exact_units_and_ignore_selection(analysis_server):
+    _, server = analysis_server
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        page = browser.new_page()
+        register(page, server, '반복 통계 검증')
+        page.evaluate('''() => IndexCalDashboard.replaceRows([
+          [0, 'ng/mL', 2, 0], [0, 'ng/mL', 4, 0], [0, 'pg/mL', 8, null],
+          [0, null, 100, 10], [0, '', 200, 20], [null, 'ng/mL', 300, 30],
+        ].map(([concentration, concentration_unit, index_original, index_t50], index) => ({
+          item_id: index + 1, batch_id: 1, status: 'succeeded', filename: `result-${index}.csv`,
+          concentration, concentration_unit, index_original, index_t50,
+        })))''')
+        rows = page.locator('#stats-rows tr')
+        expect(rows).to_have_count(2)
+        expect(rows.locator('[headers="statistics-unit-heading"]')).to_have_text(['ng/mL', 'pg/mL'])
+        expect(rows.first.locator('[headers$="index-original-mean-heading"]')).to_have_text('3')
+        cv = rows.first.locator('[headers$="index-original-cv-heading"]')
+        assert float(cv.inner_text()) == pytest.approx(math.sqrt(2) * 100 / 3, abs=.01)
+        expect(rows.last.locator('[headers$="index-original-cv-heading"]')).to_contain_text('유효 n < 2')
+        expect(rows.first.locator('[headers$="index-t50-cv-heading"]')).to_contain_text('평균')
+        expect(page.locator('#batch-statistics-note')).to_contain_text('농도 미입력 1개 · 단위 미상 2개')
+        expect(page.locator('#result-concentration-heading')).to_have_text('농도')
+        expect(page.locator('#batch-label')).to_contain_text('농도 단위 혼재')
+        expect(page.locator('.batch-result-label')).to_contain_text('농도 단위 혼재')
+        expect(page.locator('#result-rows tr[data-item-id]').nth(3)).to_contain_text('단위 미상')
+        before = rows.all_text_contents()
+        page.locator('#statistics-summary').click()
+        page.locator('#clear-results').click()
+        page.locator('#regression-min').fill('1')
+        assert rows.all_text_contents() == before
+        assert page.locator('#statistics-details').get_attribute('open') is None
+        browser.close()
+
+
 @pytest.mark.parametrize("width", [1280, 390])
 def test_analysis_workspace_current_batch_zero_and_applied_curve(
     analysis_server, width
@@ -339,11 +501,7 @@ def test_analysis_workspace_current_batch_zero_and_applied_curve(
 
         notebook_pane = page.locator(".analysis-notebook-pane")
         concentration_pane = page.locator(".analysis-concentration-pane")
-        assert_responsive_pair(
-            notebook_pane,
-            concentration_pane,
-            stacked=width <= 900,
-        )
+        assert_responsive_pair(concentration_pane, notebook_pane, stacked=True)
 
         upload_notebook = page.locator('[data-notebook-editor="upload"]')
         upload_notebook.locator("[data-notebook-analyte]").select_option("TnI")
@@ -453,7 +611,8 @@ def test_analysis_workspace_current_batch_zero_and_applied_curve(
         )
         expect(
             page.locator("#statistics-concentration-heading")
-        ).to_have_text("농도 (ng/mL)")
+        ).to_have_text("농도")
+        expect(page.locator('#stats-rows td[headers="statistics-unit-heading"]')).to_have_text(['ng/mL', 'ng/mL'])
         assert page.locator("#linearity-chart").evaluate(
             "element => element._fullLayout.xaxis.title.text"
         ) == "농도 (ng/mL)"
@@ -481,15 +640,21 @@ def test_analysis_workspace_current_batch_zero_and_applied_curve(
         calibrated_row = rows.filter(has_text="LOG_2_CH1_20261208_170100.csv")
         failed_row = rows.filter(has_text="LOG_3_CH1_20261208_170200.csv")
         expect(zero_row.locator("td").nth(3)).to_have_text("0")
-        expect(calibrated_row.locator("td").nth(4)).to_contain_text("1.2")
-        expect(calibrated_row.locator(".result-actions")).to_contain_text(
+        expect(calibrated_row.locator('[data-coefficient="α"]')).to_contain_text("1.2")
+        expect(calibrated_row.locator(".result-row-details")).to_contain_text(
             re.compile("상세.*원본")
         )
         expect(failed_row).to_contain_text("실패")
         expect(failed_row.locator(".metric-unavailable").first).to_contain_text(
             "실패"
         )
-        expect(page.locator(".statistics-panel")).to_contain_text("미산출")
+        expect(page.locator("#batch-statistics-panel")).to_contain_text("전체 완료 2개")
+        expect(page.locator('#stats-rows tr')).to_have_count(2)
+        expect(page.locator('#stats-rows td[headers$="-cv-heading"]').first).to_contain_text('유효 n < 2')
+        expect(page.locator('#batch-label')).to_have_attribute('data-observed-start', '2026-12-08T17:00:00')
+        failed_row.locator('.result-row-details summary').click()
+        expect(failed_row.locator('.result-row-details dd.qc-error')).to_contain_text('invalid CSV header')
+        expect(failed_row.locator('[data-coefficient="α"]')).to_have_text('α 미적용')
 
         def fail_projection(route):
             response = route.fetch()
@@ -499,7 +664,7 @@ def test_analysis_workspace_current_batch_zero_and_applied_curve(
             route.fulfill(response=response, json=payload)
 
         page.route(re.compile(r"/runs/\d+/focus(?:\?.*)?$"), fail_projection)
-        calibrated_row.locator("td").nth(2).click()
+        calibrated_row.locator(".result-device").click()
         expect(page.locator("#focus-status")).to_contain_text(
             "당시 실제 적용 α 1.2"
         )
@@ -526,7 +691,7 @@ def test_analysis_workspace_current_batch_zero_and_applied_curve(
             for name in raw_view_correction_names
         )
 
-        zero_row.locator("td").nth(2).click()
+        zero_row.locator(".result-device").click()
         expect(page.locator("#focus-status")).to_contain_text(
             "당시 실제 적용 α 1"
         )
@@ -534,9 +699,10 @@ def test_analysis_workspace_current_batch_zero_and_applied_curve(
 
         assert_responsive_pair(
             page.locator(".linearity-panel"),
-            page.locator(".focus-panel"),
+            page.locator("#batch-statistics-panel"),
             stacked=width <= 900,
         )
+        assert_responsive_pair(page.locator('.focus-panel'), page.locator('.results-panel'), stacked=width <= 1100)
         expect(page.locator(".analysis-workspace #bar-chart")).to_be_hidden()
 
         expect(page.locator("#log-files")).to_be_disabled()

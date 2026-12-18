@@ -52,6 +52,10 @@
     return Boolean(row) && row.status === 'succeeded';
   }
 
+  function isAnalysisDashboard() {
+    return Boolean(elements.dashboard?.hasAttribute('data-analysis-batch-id'));
+  }
+
   function allRows() {
     return state.rows.map(row => Object.assign({}, row));
   }
@@ -199,8 +203,8 @@
     if (!elements.dashboard?.hasAttribute('data-analysis-batch-id')) return null;
     const units = new Set(state.rows.map(row => (
       typeof row.concentration_unit === 'string' ? row.concentration_unit.trim() : ''
-    )).filter(Boolean));
-    return units.size === 1 ? [...units][0] : null;
+    )));
+    return units.size === 1 ? [...units][0] || null : null;
   }
 
   function concentrationAxisTitle() {
@@ -212,10 +216,10 @@
   }
 
   function renderConcentrationUnit() {
-    if (!elements.dashboard?.hasAttribute('data-analysis-batch-id')) return;
+    if (!isAnalysisDashboard()) return;
     const label = concentrationAxisTitle();
     if (elements.statisticsConcentrationHeading) {
-      elements.statisticsConcentrationHeading.textContent = label;
+      elements.statisticsConcentrationHeading.textContent = '농도';
     }
     if (elements.resultConcentrationHeading) {
       elements.resultConcentrationHeading.textContent = label;
@@ -266,11 +270,11 @@
       return;
     }
     if (version.metric === 'index_k_adjusted') {
-      elements.methodNote.textContent = '선택한 파생 K-adj RSF의 실제 γ와 계산 방법을 각 결과 값 아래 표시합니다. Soft-K RSF는 기본 저장 계산값입니다.';
+      elements.methodNote.textContent = '선택한 파생 K-adj RSF의 실제 γ는 계수 열에, 계산 방법은 각 행의 파일·상태·상세에 표시합니다. Soft-K RSF는 기본 저장 계산값입니다.';
       return;
     }
     if (version.metric === 'index_soft_k') {
-      elements.methodNote.textContent = '선택한 파생 Soft-K RSF의 실제 λ, TEST/Ref K, 최소 R²와 계산 방법을 각 결과 값 아래 표시합니다. K-adj RSF는 기본 저장 계산값입니다.';
+      elements.methodNote.textContent = '선택한 파생 Soft-K RSF의 실제 λ는 계수 열에, TEST/Ref K·최소 R²·계산 방법은 각 행의 파일·상태·상세에 표시합니다. K-adj RSF는 기본 저장 계산값입니다.';
       return;
     }
     elements.methodNote.textContent = '선택한 파생 지표만 교체합니다. K-adj RSF와 Soft-K RSF는 기본 저장 계산값입니다.';
@@ -465,12 +469,17 @@
         if (typeof method === 'string' && method.trim()) diagnostics.push(`방법 ${method.trim()}`);
       }
       if (diagnostics.length) {
-        const diagnostic = document.createElement('small');
-        diagnostic.className = 'result-subtext';
-        diagnostic.textContent = `${selected ? '선택' : '기본'}${summary.length ? ` · ${summary.join(' · ')}` : ''}`;
-        diagnostic.title = `${basis} · ${diagnostics.join(' · ')}`;
-        cell.appendChild(diagnostic);
-        cell.title = diagnostic.title;
+        const title = `${basis} · ${diagnostics.join(' · ')}`;
+        if (isAnalysisDashboard()) {
+          cell.title = title;
+        } else {
+          const diagnostic = document.createElement('small');
+          diagnostic.className = 'result-subtext';
+          diagnostic.textContent = `${selected ? '선택' : '기본'}${summary.length ? ` · ${summary.join(' · ')}` : ''}`;
+          diagnostic.title = title;
+          cell.appendChild(diagnostic);
+          cell.title = diagnostic.title;
+        }
       }
       return cell;
     }
@@ -481,6 +490,148 @@
     cell.title = reason.textContent;
     cell.appendChild(reason);
     return cell;
+  }
+
+  function projectedCoefficient(row, name) {
+    const derivedMetricName = {
+      gamma: 'index_k_adjusted',
+      lambda: 'index_soft_k',
+    }[name];
+    if (derivedMetricName && row.derived_metric === derivedMetricName) {
+      const details = row.derived_view?.details;
+      if (!details || typeof details !== 'object') return null;
+      const value = name === 'gamma' ? details.gamma : details.soft_lambda;
+      return stats.finiteNumber(value) ? value : null;
+    }
+    const value = name === 'gamma' ? row.experimental_gamma : row.experimental_soft_lambda;
+    return stats.finiteNumber(value) ? value : null;
+  }
+
+  function actualCoefficientsCell(row) {
+    const cell = makeCell('', 'num result-coefficients');
+    const applied = isSucceeded(row);
+    cell.dataset.applied = String(applied);
+    const values = [
+      ['α', applied && stats.finiteNumber(row.alpha) ? row.alpha : null],
+      ['γ', applied ? projectedCoefficient(row, 'gamma') : null],
+      ['λ', applied ? projectedCoefficient(row, 'lambda') : null],
+    ];
+    for (const [symbol, value] of values) {
+      const line = document.createElement('span');
+      line.dataset.coefficient = symbol;
+      line.textContent = `${symbol} ${!applied ? '미적용' : value === null ? '미상' : formatNumber(value, 6)}`;
+      cell.appendChild(line);
+    }
+    return cell;
+  }
+
+  function resultStatusLabel(row) {
+    return {
+      succeeded: '완료',
+      failed: '실패',
+      interrupted: '중단',
+      pending: '대기',
+      running: '분석 중',
+      reserved: '파일 대기',
+    }[row.status] || '상태 미상';
+  }
+
+  function appendResultFact(list, term, value, className = '') {
+    const name = document.createElement('dt');
+    name.textContent = term;
+    const detail = document.createElement('dd');
+    if (className) detail.className = className;
+    detail.textContent = value;
+    list.append(name, detail);
+    return detail;
+  }
+
+  function projectionDiagnostics(row) {
+    if (!isSucceeded(row)) return '분석 미완료 · 표시 투영 계수 미적용';
+    const diagnostics = [];
+    const selected = row.derived_view && !row.derived_view.error
+      && stats.finiteNumber(row.derived_view.value);
+    const details = selected && row.derived_view.details
+      && typeof row.derived_view.details === 'object'
+      ? row.derived_view.details
+      : {};
+    if (row.derived_metric && row.derived_error) {
+      diagnostics.push(`선택 파생 미산출: ${String(row.derived_error)}`);
+    }
+    if (row.derived_metric === 'index_k_adjusted' && selected) {
+      if (stats.finiteNumber(details.gamma)) diagnostics.push(`선택 실제 γ ${formatNumber(details.gamma, 6)}`);
+      if (typeof details.method_version === 'string' && details.method_version.trim()) {
+        diagnostics.push(`방법 ${details.method_version.trim()}`);
+      }
+    } else if (row.derived_metric === 'index_soft_k' && selected) {
+      if (stats.finiteNumber(details.soft_lambda)) diagnostics.push(`선택 실제 λ ${formatNumber(details.soft_lambda, 6)}`);
+      if (stats.finiteNumber(details.soft_k_test)) diagnostics.push(`TEST K ${formatNumber(details.soft_k_test, 8)}`);
+      if (stats.finiteNumber(details.soft_k_ref)) diagnostics.push(`Ref K ${formatNumber(details.soft_k_ref, 8)}`);
+      if (stats.finiteNumber(details.soft_min_r2)) diagnostics.push(`최소 R² ${formatNumber(details.soft_min_r2, 4)}`);
+      if (typeof details.method_version === 'string' && details.method_version.trim()) {
+        diagnostics.push(`방법 ${details.method_version.trim()}`);
+      }
+    }
+    if (!diagnostics.length) {
+      if (stats.finiteNumber(row.experimental_gamma)) diagnostics.push(`기본 저장 γ ${formatNumber(row.experimental_gamma, 6)}`);
+      if (stats.finiteNumber(row.experimental_soft_lambda)) diagnostics.push(`기본 저장 λ ${formatNumber(row.experimental_soft_lambda, 6)}`);
+      if (typeof row.experimental_method_version === 'string' && row.experimental_method_version.trim()) {
+        diagnostics.push(`방법 ${row.experimental_method_version.trim()}`);
+      }
+    }
+    return diagnostics.length ? diagnostics.join(' · ') : '실제 계산 진단 기록 없음';
+  }
+
+  function analysisResultDetails(row, detailUrl) {
+    const details = document.createElement('details');
+    details.className = 'result-row-details';
+    const summary = document.createElement('summary');
+    const filename = document.createElement('span');
+    filename.className = 'result-summary-filename';
+    filename.textContent = String(row.filename || '파일명 기록 없음');
+    const status = document.createElement('span');
+    status.className = `result-summary-status ${isSucceeded(row) ? 'ok' : 'warn'}`;
+    status.textContent = `${resultStatusLabel(row)} · 상세`;
+    summary.append(filename, status);
+    const facts = document.createElement('dl');
+    appendResultFact(facts, '파일', String(row.filename || '파일명 기록 없음'), 'result-detail-filename');
+    appendResultFact(facts, '상태', resultStatusLabel(row));
+    appendResultFact(facts, '오류', row.error ? String(row.error) : '없음', row.error ? 'qc-error' : '');
+    appendResultFact(facts, '측정 시작', row.measurement_time || '미상');
+    appendResultFact(facts, '표시 투영', projectionDiagnostics(row), 'result-projection-diagnostics');
+
+    const qc = appendResultFact(facts, '품질 확인', '');
+    const warnings = warningParts(row.warnings);
+    if (!warnings.length) {
+      qc.textContent = isSucceeded(row) ? '추가 경고 없음' : '실행 결과 없음';
+    } else {
+      for (const warning of warnings) {
+        if (root.IndexCalQC && typeof root.IndexCalQC.badge === 'function') {
+          qc.appendChild(root.IndexCalQC.badge(warning));
+        } else {
+          qc.appendChild(document.createTextNode(warning));
+        }
+      }
+    }
+
+    const links = document.createElement('div');
+    links.className = 'result-detail-links';
+    const raw = safeHref(row.raw_url);
+    if (detailUrl) appendLinkOrText(links, '실행 상세', detailUrl.href);
+    else {
+      const unavailable = document.createElement('span');
+      unavailable.textContent = '실행 상세 없음';
+      links.appendChild(unavailable);
+    }
+    links.appendChild(document.createTextNode(' · '));
+    if (raw) appendLinkOrText(links, '원본', raw);
+    else {
+      const unavailable = document.createElement('span');
+      unavailable.textContent = '원본 없음';
+      links.appendChild(unavailable);
+    }
+    details.append(summary, facts, links);
+    return details;
   }
 
   const naturalOrder = new Intl.Collator('en', {numeric: true});
@@ -518,17 +669,55 @@
     return groups;
   }
 
-  function batchHeader(batchId, entries, columns, className) {
+  function observedStartOrderKey(value) {
+    if (typeof value !== 'string') return null;
+    const raw = value.trim();
+    const match = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(?:Z|[+-]\d{2}:\d{2})?$/.exec(raw);
+    if (!match) return null;
+    const [, year, month, day, hour, minute, second = '00', fraction = ''] = match;
+    return `${year}-${month}-${day}T${hour}:${minute}:${second}.${fraction.padEnd(9, '0')}`;
+  }
+
+  function earliestObservedStart(entries) {
+    const observed = entries
+      .map(entry => {
+        const raw = typeof entry.row.observed_start === 'string'
+          ? entry.row.observed_start.trim()
+          : '';
+        const order = observedStartOrderKey(raw);
+        return order
+          ? {raw, order, label: entry.row.measurement_time || raw}
+          : null;
+      })
+      .filter(Boolean)
+      .sort((left, right) => left.order < right.order ? -1 : left.order > right.order ? 1 : 0);
+    return observed[0] || null;
+  }
+
+  function batchHeader(batchId, entries, columns, className, includeObserved = false) {
     const header = document.createElement('tr');
     header.className = className;
     const label = document.createElement('th');
     label.colSpan = columns;
     const title = document.createElement('span');
     title.className = 'batch-result-label';
-    title.textContent = `${batchId === null ? '배치 정보 없음' : `배치 #${batchId}`} · ${entries.length}개 결과${entries.some(entry => entry.row.batch_visibility === 'hidden') ? ' · 숨김' : ''}`;
+    const observed = includeObserved ? earliestObservedStart(entries) : null;
+    if (includeObserved) title.dataset.observedStart = observed?.raw || '';
+    const observedLabel = !includeObserved
+      ? ''
+      : observed
+        ? ` · 대표 원본 시작 ${observed.label}`
+        : ' · 대표 원본 시작 미상';
+    title.textContent = `${batchId === null ? '배치 정보 없음' : `배치 #${batchId}`}${observedLabel} · ${entries.length}개 결과${entries.some(entry => entry.row.batch_visibility === 'hidden') ? ' · 숨김' : ''}`;
     label.append(title);
     header.appendChild(label);
     return header;
+  }
+
+  function resultColumnCount() {
+    const cells = elements.resultTableHead?.rows?.[0]?.cells;
+    if (!cells) return 0;
+    return [...cells].reduce((total, cell) => total + Math.max(1, cell.colSpan || 1), 0);
   }
 
   function addNotebookDisclosure(header, batchId) {
@@ -605,12 +794,15 @@
     const fragment = document.createDocumentFragment();
     const groups = groupResults(state.rows, state.resultSort);
     const batches = new Map(groups);
+    const analysis = isAnalysisDashboard();
+    const commonUnit = analysis ? analysisConcentrationUnit() : null;
+    const columns = resultColumnCount() || (analysis ? 9 : 11);
     let previousBatch = undefined;
     for (const {row: storedRow, index} of groups.flatMap(([, entries]) => entries)) {
       const row = displayedRow(storedRow);
       const batchId = row.batch_id ?? null;
       if (batchId !== previousBatch) {
-        const header = batchHeader(batchId, batches.get(batchId), 11, 'result-batch-header');
+        const header = batchHeader(batchId, batches.get(batchId), columns, 'result-batch-header', analysis);
         addNotebookDisclosure(header, batchId);
         fragment.appendChild(header);
         previousBatch = batchId;
@@ -622,6 +814,7 @@
       tableRow.dataset.runId = row.run_id === undefined || row.run_id === null ? '' : String(row.run_id);
       tableRow.dataset.index = String(index);
       tableRow.dataset.batchId = batchId === null ? '' : String(batchId);
+      tableRow.dataset.status = String(row.status || 'unknown');
       if (!result) tableRow.classList.add('result-failed');
       if (result && tableRow.dataset.runId) tableRow.tabIndex = 0;
       if (tableRow.dataset.runId && tableRow.dataset.runId === String(state.focusedRunId)) {
@@ -641,21 +834,28 @@
       selectCell.appendChild(select);
       tableRow.appendChild(selectCell);
 
-      const filenameCell = document.createElement('td');
-      filenameCell.className = 'result-filename';
-      filenameCell.title = String(row.filename || '이름 없음');
       const detail = safeHref(row.detail_url);
       const detailUrl = detail ? new URL(detail) : null;
       if (detailUrl) detailUrl.searchParams.set('view', state.resultView);
-      appendLinkOrText(filenameCell, String(row.filename || '이름 없음'), detailUrl?.href);
-      if (row.measurement_time) {
-        const time = document.createElement('small');
-        time.className = 'measurement-time';
-        time.textContent = row.measurement_time;
-        time.title = '측정 시작 시각 (기기 기록 현지 시각)';
-        filenameCell.appendChild(time);
+      if (analysis) {
+        const actionCell = document.createElement('td');
+        actionCell.className = 'result-actions';
+        actionCell.appendChild(analysisResultDetails(row, detailUrl));
+        tableRow.appendChild(actionCell);
+      } else {
+        const filenameCell = document.createElement('td');
+        filenameCell.className = 'result-filename';
+        filenameCell.title = String(row.filename || '이름 없음');
+        appendLinkOrText(filenameCell, String(row.filename || '이름 없음'), detailUrl?.href);
+        if (row.measurement_time) {
+          const time = document.createElement('small');
+          time.className = 'measurement-time';
+          time.textContent = row.measurement_time;
+          time.title = '측정 시작 시각 (기기 기록 현지 시각)';
+          filenameCell.appendChild(time);
+        }
+        tableRow.appendChild(filenameCell);
       }
-      tableRow.appendChild(filenameCell);
 
       const [serial, channel] = [row.serial, row.channel]
         .map(value => value === undefined || value === null || value === '' ? '—' : String(value));
@@ -664,36 +864,56 @@
       channelLabel.className = 'result-subtext';
       channelLabel.textContent = channel;
       deviceCell.appendChild(channelLabel);
+      if (analysis) {
+        const time = document.createElement('small');
+        time.className = 'measurement-time';
+        time.textContent = row.measurement_time || '측정 시각 미상';
+        time.title = '현재 대표 원본의 측정 시작 시각 (기기 기록 현지 시각)';
+        deviceCell.appendChild(time);
+      }
       deviceCell.title = `${serial} / ${channel}`;
       tableRow.appendChild(deviceCell);
 
-      tableRow.appendChild(makeCell(formatConcentration(row.concentration), 'num'));
-
-      const alphaCell = makeCell(formatNumber(row.alpha, 6), 'num');
-      if (result) {
-        const mode = document.createElement('small'); mode.className = 'result-subtext';
-        mode.textContent = state.resultView.startsWith('derived:')
-          ? (row.derived_metric === 'index_t50'
-              ? (stats.finiteNumber(row.alpha) ? '선택 실제값' : '실제값 없음')
-              : '원본 기준 (α=1)')
-          : state.resultView === 'raw' || row.alpha_mode === 'off' ? '보정 OFF' : '저장값';
-        alphaCell.append(mode);
+      const concentrationCell = makeCell(formatConcentration(row.concentration), 'num');
+      if (analysis && !commonUnit) {
+        const unit = document.createElement('small');
+        unit.className = 'result-subtext';
+        unit.textContent = row.concentration_unit?.trim() || '단위 미상';
+        concentrationCell.appendChild(unit);
       }
-      tableRow.appendChild(alphaCell);
+      tableRow.appendChild(concentrationCell);
+
+      if (analysis) {
+        tableRow.appendChild(actualCoefficientsCell(row));
+      } else {
+        const alphaCell = makeCell(formatNumber(row.alpha, 6), 'num');
+        if (result) {
+          const mode = document.createElement('small'); mode.className = 'result-subtext';
+          mode.textContent = state.resultView.startsWith('derived:')
+            ? (row.derived_metric === 'index_t50'
+                ? (stats.finiteNumber(row.alpha) ? '선택 실제값' : '실제값 없음')
+                : '원본 기준 (α=1)')
+            : state.resultView === 'raw' || row.alpha_mode === 'off' ? '보정 OFF' : '저장값';
+          alphaCell.append(mode);
+        }
+        tableRow.appendChild(alphaCell);
+      }
       for (const metric of DASHBOARD_METRICS) {
         tableRow.appendChild(resultMetricCell(row, metric));
       }
 
-      tableRow.appendChild(qcCell(row));
+      if (!analysis) tableRow.appendChild(qcCell(row));
 
-      const actionCell = document.createElement('td');
-      actionCell.className = 'result-actions';
-      const raw = safeHref(row.raw_url);
-      if (detailUrl) appendLinkOrText(actionCell, '상세', detailUrl.href);
-      if (detail && raw) actionCell.appendChild(document.createTextNode(' · '));
-      if (raw) appendLinkOrText(actionCell, '원본', raw);
-      if (!detail && !raw) actionCell.textContent = '—';
-      tableRow.appendChild(actionCell);
+      if (!analysis) {
+        const actionCell = document.createElement('td');
+        actionCell.className = 'result-actions';
+        const raw = safeHref(row.raw_url);
+        if (detailUrl) appendLinkOrText(actionCell, '상세', detailUrl.href);
+        if (detail && raw) actionCell.appendChild(document.createTextNode(' · '));
+        if (raw) appendLinkOrText(actionCell, '원본', raw);
+        if (!detail && !raw) actionCell.textContent = '—';
+        tableRow.appendChild(actionCell);
+      }
 
       fragment.appendChild(tableRow);
     }
@@ -939,9 +1159,10 @@
     }
   }
 
-  function appendStatisticCell(row, value, digits, sampleNote = '', unavailable = false) {
+  function appendStatisticCell(row, value, digits, sampleNote = '', unavailable = false, headers = '') {
     const cell = makeCell(value === null ? (unavailable ? '이용 불가' : '—') : formatNumber(value, digits), 'num');
     if (unavailable) cell.classList.add('metric-unavailable');
+    if (headers) cell.setAttribute('headers', headers);
     if (sampleNote) {
       const note = document.createElement('small');
       note.className = 'result-subtext';
@@ -949,6 +1170,115 @@
       cell.appendChild(note);
     }
     row.appendChild(cell);
+  }
+
+  function batchStatisticsGroups(rows) {
+    const groups = new Map();
+    let missingConcentration = 0;
+    let missingUnit = 0;
+    for (const row of rows) {
+      if (!stats.finiteNumber(row.concentration)) {
+        missingConcentration += 1;
+        continue;
+      }
+      const unit = typeof row.concentration_unit === 'string' && row.concentration_unit.trim()
+        ? row.concentration_unit.trim()
+        : null;
+      if (!unit) {
+        missingUnit += 1;
+        continue;
+      }
+      const key = JSON.stringify([row.concentration, unit]);
+      if (!groups.has(key)) {
+        groups.set(key, {concentration: row.concentration, unit, rows: []});
+      }
+      groups.get(key).rows.push(row);
+    }
+    const values = [...groups.values()].sort((left, right) => (
+      left.concentration - right.concentration
+      || naturalOrder.compare(left.unit || '', right.unit || '')
+    ));
+    for (const group of values) {
+      group.metrics = Object.fromEntries(DASHBOARD_METRICS.map(metric => [
+        metric,
+        stats.summarize(group.rows.map(row => row[metric])),
+      ]));
+    }
+    return {groups: values, missingConcentration, missingUnit};
+  }
+
+  function metricHeadingIds(metric, statistic) {
+    const stem = metric.replaceAll('_', '-');
+    return `statistics-${stem}-heading statistics-${stem}-${statistic}-heading`;
+  }
+
+  function renderBatchStatistics(rows) {
+    if (!elements.statsRows) return;
+    const fragment = document.createDocumentFragment();
+    const {groups, missingConcentration, missingUnit} = batchStatisticsGroups(rows);
+    if (elements.statisticsDetails) {
+      elements.statisticsDetails.dataset.autoMode = 'batch';
+      elements.statisticsDetails.classList.remove('statistics-singletons');
+    }
+    if (elements.statisticsSummary) {
+      elements.statisticsSummary.textContent = `전체 완료 ${rows.length}개 · 농도·단위 ${groups.length}개 그룹`;
+    }
+    if (elements.batchStatisticsNote) {
+      const excluded = [];
+      if (missingConcentration) excluded.push(`농도 미입력 ${missingConcentration}개`);
+      if (missingUnit) excluded.push(`단위 미상 ${missingUnit}개`);
+      const exclusion = excluded.length ? ` 집계 제외: ${excluded.join(' · ')}.` : '';
+      elements.batchStatisticsNote.textContent = `현재 표시 투영의 전체 완료 결과를 집계합니다. 선택 체크와 회귀 범위는 적용하지 않습니다. 0은 유효값입니다. CV = 표본 SD / 평균 × 100이며 유효 n ≥ 2, 평균 > 0일 때만 표시합니다.${exclusion}`;
+    }
+    if (groups.length === 0) {
+      const row = document.createElement('tr');
+      const cell = makeCell('농도와 단위가 기록된 완료 결과가 없습니다.');
+      cell.colSpan = 19;
+      row.appendChild(cell);
+      fragment.appendChild(row);
+    } else {
+      for (const group of groups) {
+        const row = document.createElement('tr');
+        const concentration = makeCell(formatConcentration(group.concentration), 'num');
+        concentration.setAttribute('headers', 'statistics-concentration-heading');
+        row.appendChild(concentration);
+        const unit = makeCell(group.unit || '단위 미상');
+        unit.setAttribute('headers', 'statistics-unit-heading');
+        row.appendChild(unit);
+        const resultCount = makeCell(String(group.rows.length), 'num');
+        resultCount.setAttribute('headers', 'statistics-result-count-heading');
+        row.appendChild(resultCount);
+
+        for (const metric of DASHBOARD_METRICS) {
+          const summary = group.metrics[metric];
+          const missing = group.rows.filter(candidate => !stats.finiteNumber(candidate[metric]));
+          const reasons = [...new Set(missing.map(candidate => metricUnavailableReason(candidate, metric)))];
+          const validNote = missing.length
+            ? `누락 ${missing.length}: ${reasons.join(' / ')}`
+            : '';
+          appendStatisticCell(
+            row, summary.n, 0, validNote, false, metricHeadingIds(metric, 'n'),
+          );
+          appendStatisticCell(
+            row, summary.mean, 4, '', summary.n === 0, metricHeadingIds(metric, 'mean'),
+          );
+          appendStatisticCell(
+            row, summary.sd, 4, summary.n < 2 ? '유효 n < 2' : '', false,
+            metricHeadingIds(metric, 'sd'),
+          );
+          const cvReason = summary.n < 2
+            ? '유효 n < 2'
+            : summary.mean <= 0
+              ? '평균 ≤ 0'
+              : '';
+          appendStatisticCell(
+            row, summary.cv, 2, cvReason, false, metricHeadingIds(metric, 'cv'),
+          );
+        }
+        fragment.appendChild(row);
+      }
+    }
+    elements.statsRows.replaceChildren(fragment);
   }
 
   function renderStatistics(grouped) {
@@ -1021,7 +1351,11 @@
 
     renderBarChart(grouped);
     renderLinearityChart(selected, regressionSelected, regressionGrouped, result);
-    renderStatistics(grouped);
+    if (isAnalysisDashboard()) {
+      renderBatchStatistics(state.rows.filter(isSucceeded).map(displayedRow));
+    } else {
+      renderStatistics(grouped);
+    }
     renderMetricAvailability(selected);
 
     if (elements.r2) elements.r2.textContent = result.r2 === null ? '—' : formatNumber(result.r2, 4);
@@ -1548,6 +1882,7 @@
       dashboard: document.getElementById('dashboard'),
       validationHandoff: document.getElementById('validation-handoff'),
       resultRows: document.getElementById('result-rows'),
+      resultTableHead: document.getElementById('result-table-head'),
       resultConcentrationHeading: document.getElementById('result-concentration-heading'),
       resultView: document.getElementById('result-view'),
       viewProvenance: document.getElementById('result-view-provenance'),
@@ -1576,6 +1911,7 @@
       metricAvailability: document.getElementById('metric-availability-note'),
       statisticsDetails: document.getElementById('statistics-details'),
       statisticsSummary: document.getElementById('statistics-summary'),
+      batchStatisticsNote: document.getElementById('batch-statistics-note'),
       focusRun: document.getElementById('focus-run'),
       focusView: document.getElementById('focus-view'),
       focusLinks: document.getElementById('focus-links'),

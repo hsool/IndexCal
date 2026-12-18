@@ -30,7 +30,8 @@ ANALYSIS_COLUMNS = (
 )
 COMPARISON_COLUMNS = (
     'company', 'company_id', 'batch_id', 'batch_visibility',
-    'analyte', 'basis_id', 'basis_revision', 'evidence_kind', 'evidence_id',
+    'analyte', 'calculation_analyte', 'basis_id', 'basis_revision',
+    'evidence_kind', 'evidence_id',
     'representative_generation', 'slot_id', 'attempt_id', 'item_id',
     'source_id', 'run_id', 'filename', 'sha256', 'serial', 'channel',
     'observed_start', 'observed_end', 'concentration',

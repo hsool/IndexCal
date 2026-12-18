@@ -6,6 +6,8 @@
     ['5', '5'], ['6', '6'], ['7', 'TEST'], ['8', 'REF'],
   ];
   const APPENDABLE_WELLS = new Set(['1', '2', '3', '4', '5', '6', '7']);
+  const SUGGESTED_STEPS = ['1', '2', '3', '4', '5', '6', '7'];
+  const UPLOAD_GUIDANCE = '분석 대상 필수, 연구노트 선택';
   const editors = new Map();
   const csrf = document.querySelector('#notebook-csrf')?.value || '';
 
@@ -25,7 +27,6 @@
         pendingSave: null,
         profileSaveSequence: 0,
         pendingProfileSave: null,
-        previousAnalyte: '',
         creatingBatch: false,
         uploadLocked: false,
         baseRecord: null,
@@ -35,6 +36,9 @@
         notebookBaseline: '',
         defaultMemoLimit: 8002,
         memoLimit: 8002,
+        editedVolumeWells: new Set(),
+        suggestionEligible: false,
+        recentRecord: null,
       });
     }
     return editors.get(editor);
@@ -67,6 +71,7 @@
       for (const field of editor.querySelectorAll(
         '[data-notebook-profile], [data-notebook-profile-name], [data-notebook-save-profile], ' +
         '[data-notebook-save-record], [data-record-field], [data-well-field], ' +
+        '[data-notebook-apply-recent], [data-notebook-apply-suggestion], ' +
         '[data-notebook-append-step], [data-step-row] button'
       )) {
         state.loadDisabled.set(field, field.disabled);
@@ -149,6 +154,13 @@
     element.classList.toggle('is-empty', value === '' || value == null);
   }
 
+  function volumeUnit(state, well, volume) {
+    if (well.unit || well.volume != null || volume == null || !state.editedVolumeWells.has(well.well)) {
+      return well.unit;
+    }
+    return 'µL';
+  }
+
   function recordFromEditor(editor) {
     const state = editorState(editor);
     const record = cloneRecord(state.baseRecord || emptyRecord());
@@ -163,7 +175,9 @@
       const card = editor.querySelector(`[data-well-row="${well.well}"]`);
       const field = name => card.querySelector(`[data-well-field="${name}"]`);
       well.content = field('content').value;
-      well.volume = numericValue(field('volume'));
+      const volume = numericValue(field('volume'));
+      well.unit = volumeUnit(state, well, volume);
+      well.volume = volume;
       well.mix_speed = numericValue(field('mix_speed'));
       well.mix_count = numericValue(field('mix_count'));
     }
@@ -217,6 +231,10 @@
   function renderSteps(editor, steps) {
     const body = editor.querySelector('[data-notebook-steps]');
     body.replaceChildren();
+    const suggestion = editor.querySelector('[data-notebook-suggestion]');
+    if (suggestion) {
+      suggestion.hidden = !editorState(editor).suggestionEligible || Boolean(steps?.length);
+    }
     if (!steps?.length) {
       const empty = document.createElement('li');
       empty.className = 'muted notebook-archive__steps-empty';
@@ -229,7 +247,10 @@
 
   function applyRecord(editor, source) {
     const record = cloneRecord(source);
-    editorState(editor).baseRecord = record;
+    const state = editorState(editor);
+    state.baseRecord = record;
+    state.editedVolumeWells.clear();
+    state.suggestionEligible = recordIsEmptyDraft(record);
     for (const name of ['sample_type', 'sample_id', 'sample_lot', 'detector', 'detector_concentration', 'detector_unit']) {
       const field = editor.querySelector(`[data-record-field="${name}"]`);
       if (field) field.value = record[name] == null ? '' : String(record[name]);
@@ -350,6 +371,90 @@
     }
   }
 
+  function renderRecentPreview(editor, source) {
+    const panel = editor.querySelector('[data-notebook-recent]');
+    if (!panel) return;
+    const state = editorState(editor);
+    const record = source && typeof source === 'object' ? cloneRecord(source) : null;
+    state.recentRecord = record;
+    panel.hidden = record === null;
+    const preview = panel.querySelector('[data-notebook-recent-preview]');
+    preview.replaceChildren();
+    if (!record) return;
+
+    const facts = document.createElement('dl');
+    facts.className = 'notebook-archive__recent-facts';
+    const appendFact = (label, value) => {
+      if (value === '' || value == null) return;
+      const item = document.createElement('div');
+      const term = document.createElement('dt');
+      const detail = document.createElement('dd');
+      term.textContent = label;
+      detail.textContent = String(value);
+      item.append(term, detail);
+      facts.append(item);
+    };
+    appendFact('시료 종류', record.sample_type);
+    appendFact('시료 ID', record.sample_id);
+    appendFact('시료 로트', record.sample_lot);
+    appendFact('검출용 항체', record.detector);
+    appendFact('검출용 항체 농도', record.detector_concentration);
+    appendFact('검출용 항체 농도 단위', record.detector_unit);
+    appendFact('이전 시료 기록', record.sample);
+    appendFact('이전 프로그램 기록', record.program);
+    if (facts.childElementCount) preview.append(facts);
+
+    const wells = record.wells.filter(well => (
+      well.content || well.volume !== null || well.unit || well.notes ||
+      well.mix_speed !== null || well.mix_count !== null
+    ));
+    if (wells.length) {
+      const group = document.createElement('div');
+      group.className = 'notebook-archive__recent-group';
+      const heading = document.createElement('strong');
+      heading.textContent = '웰 기록';
+      const list = document.createElement('ul');
+      for (const well of wells) {
+        const label = WELL_DEFINITIONS.find(([key]) => key === well.well)?.[1] || well.well;
+        const values = [];
+        if (well.content) values.push(`내용: ${well.content}`);
+        if (well.volume !== null || well.unit) {
+          values.push(`볼륨: ${well.volume === null ? '—' : well.volume}${well.unit ? ` ${well.unit}` : ''}`);
+        }
+        if (well.mix_speed !== null) values.push(`Mix Speed: ${well.mix_speed}%`);
+        if (well.mix_count !== null) values.push(`Mix Count: ${well.mix_count}`);
+        if (well.notes) values.push(`이전 메모: ${well.notes}`);
+        const item = document.createElement('li');
+        item.textContent = `${label} · ${values.join(' · ')}`;
+        list.append(item);
+      }
+      group.append(heading, list);
+      preview.append(group);
+    }
+
+    if (record.steps.length) {
+      const group = document.createElement('div');
+      group.className = 'notebook-archive__recent-group';
+      const heading = document.createElement('strong');
+      heading.textContent = '수행 순서';
+      const sequence = record.steps.map((step, index) => {
+        const label = WELL_DEFINITIONS.find(([key]) => key === step.well)?.[1] || step.well;
+        return `${index + 1}. ${label}${step.notes ? ` (${step.notes})` : ''}`;
+      });
+      const content = document.createElement('p');
+      content.textContent = sequence.join(' → ');
+      group.append(heading, content);
+      preview.append(group);
+    }
+
+    if (!preview.childElementCount) {
+      const empty = document.createElement('p');
+      empty.className = 'muted';
+      empty.textContent = '최근 배치에 기록된 연구노트 값이 없습니다.';
+      preview.append(empty);
+    }
+  }
+
   async function requestJSON(url, options = {}) {
     const response = await fetch(url, {credentials: 'same-origin', ...options});
     const text = await response.text();
@@ -381,11 +486,11 @@
     }
   }
 
-  async function loadCompanyNotebook(editor, analyte, useRecent = false, selectedId = null) {
+  async function loadCompanyNotebook(editor, analyte, previewRecent = false, selectedId = null) {
     const state = editorState(editor);
     const sequence = ++state.loadSequence;
     populateProfiles(editor, []);
-    if (useRecent) applyRecord(editor, emptyRecord());
+    if (previewRecent) renderRecentPreview(editor, null);
     if (!analyte) {
       return true;
     }
@@ -400,9 +505,7 @@
     }
     if (sequence !== state.loadSequence || readAnalyte(editor) !== analyte) return false;
     populateProfiles(editor, data?.profiles, selectedId);
-    if (useRecent) {
-      applyRecord(editor, data?.recent || emptyRecord());
-    }
+    if (previewRecent) renderRecentPreview(editor, data?.recent);
     return true;
   }
 
@@ -423,6 +526,13 @@
       well.content?.trim() ||
       well.volume !== null || well.mix_speed !== null || well.mix_count !== null
     ));
+  }
+
+  function recordIsEmptyDraft(record) {
+    return !recordHasMeaningfulData(record) &&
+      !record.sample?.trim() &&
+      !record.program?.trim() &&
+      record.wells.every(well => !well.unit?.trim() && !well.notes?.trim());
   }
 
   function notebookPayload(editor) {
@@ -632,20 +742,34 @@
     const state = editorState(editor);
     const analyte = readAnalyte(editor);
     const isUpload = editor.dataset.notebookEditor === 'upload';
-    const preserveDraft = isUpload && !state.previousAnalyte && recordHasMeaningfulData(recordFromEditor(editor));
-    const useRecent = isUpload && !preserveDraft;
-    state.previousAnalyte = analyte;
+    const preserveDraft = isUpload && recordHasMeaningfulData(recordFromEditor(editor));
     state.loadFailed = false;
     state.profileSaveSequence += 1;
-    setStatus(editor, analyte ? '분석 대상 기록을 불러오는 중입니다.' : '분석 대상과 기록은 선택 사항입니다.');
-    const pending = loadCompanyNotebook(editor, analyte, useRecent);
+    setStatus(editor, analyte ? '분석 대상 기록을 불러오는 중입니다.' : UPLOAD_GUIDANCE);
+    const pending = loadCompanyNotebook(editor, analyte, isUpload);
     state.pendingLoad = pending;
     setProfileLoadPending(editor, true);
     try {
       const applied = await pending;
       if (state.pendingLoad !== pending || !applied) return;
       if (isUpload) {
-        setStatus(editor, analyte ? (preserveDraft ? '입력한 연구노트 기록을 유지했습니다.' : '최근 실제 배치 기록을 불러왔습니다. 필요한 값만 수정하세요.') : '분석 대상과 기록은 선택 사항입니다.');
+        if (!analyte) {
+          setStatus(editor, UPLOAD_GUIDANCE);
+        } else if (state.recentRecord) {
+          setStatus(
+            editor,
+            preserveDraft
+              ? '입력한 연구노트 초안을 유지했습니다. 최근 기록은 미리보기에서 명시적으로 적용할 수 있습니다.'
+              : '최근 실제 배치 기록을 미리보기에 불러왔습니다. 최근 기록 적용을 누르기 전에는 새 배치에 포함되지 않습니다.'
+          );
+        } else {
+          setStatus(
+            editor,
+            preserveDraft
+              ? '입력한 연구노트 초안을 유지했습니다. 이 분석 대상의 최근 실제 배치 기록은 없습니다.'
+              : '이 분석 대상의 최근 실제 배치 기록이 없습니다. 빈 연구노트에서 직접 입력하세요.'
+          );
+        }
       }
     } catch (error) {
       if (state.pendingLoad !== pending) return;
@@ -669,7 +793,7 @@
     applyRecord(editor, emptyRecord());
     assignMemo(editor, '', state.defaultMemoLimit);
     updateAnalyteOther(editor);
-    if (editor.dataset.notebookEditor === 'upload') setStatus(editor, '분석 대상과 기록은 선택 사항입니다.');
+    if (editor.dataset.notebookEditor === 'upload') setStatus(editor, UPLOAD_GUIDANCE);
     editor.querySelector('[data-batch-memo]')?.addEventListener('input', () => validateMemo(editor));
     const panel = editor.closest('details');
     panel?.addEventListener('toggle', () => {
@@ -700,6 +824,27 @@
         applyRecord(editor, preset);
         setStatus(editor, '선택한 프로파일 판본의 저장 값을 불러왔습니다.');
       }
+    });
+    editor.querySelector('[data-notebook-apply-recent]')?.addEventListener('click', () => {
+      if (!state.recentRecord) return;
+      applyRecord(editor, state.recentRecord);
+      setStatus(editor, '최근 실제 배치 기록을 현재 입력값에 적용했습니다.');
+    });
+    for (const input of editor.querySelectorAll('[data-well-field="volume"]')) {
+      input.addEventListener('input', () => {
+        const well = input.closest('[data-well-row]')?.dataset.wellRow;
+        if (!well) return;
+        state.editedVolumeWells.add(well);
+        const saved = state.baseRecord?.wells.find(item => item.well === well);
+        const unit = volumeUnit(state, saved, numericValue(input));
+        setReadableText(input.closest('[data-well-row]').querySelector('[data-well-readonly="unit"]'), unit, '단위 기록 없음');
+      });
+    }
+    editor.querySelector('[data-notebook-apply-suggestion]')?.addEventListener('click', () => {
+      const steps = recordFromEditor(editor).steps;
+      if (steps.length) return;
+      renderSteps(editor, SUGGESTED_STEPS.map(well => ({well, notes: ''})));
+      setStatus(editor, '제안 순서를 실제 수행 기록에 적용했습니다.');
     });
     for (const button of editor.querySelectorAll('[data-notebook-append-step]')) {
       button.addEventListener('click', () => {
@@ -821,11 +966,11 @@
       state.uploadLocked = false;
       state.creatingBatch = false;
       state.pendingProfileSave = null;
-      state.previousAnalyte = '';
       setProfileLoadPending(editor, false);
       editor.querySelector('[data-notebook-controls]').disabled = false;
       setAnalyte(editor, '');
       populateProfiles(editor, []);
+      renderRecentPreview(editor, null);
       applyRecord(editor, emptyRecord());
       assignMemo(editor, '', state.defaultMemoLimit);
       state.memoBaseline = '';
@@ -834,7 +979,7 @@
       state.notebookBaseline = '';
       const name = editor.querySelector('[data-notebook-profile-name]');
       if (name) name.value = '';
-      setStatus(editor, '분석 대상과 기록은 선택 사항입니다.');
+      setStatus(editor, UPLOAD_GUIDANCE);
     },
   };
 })();

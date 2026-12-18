@@ -42,9 +42,6 @@
           data-retry-url-template="{{ url_for('web.retry_manifest_slot', batch_id=0) }}">
       <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
       <div class="analysis-intake-grid">
-        <div class="analysis-notebook-pane">
-          {{ notebook.upload_panel(company) }}
-        </div>
         <section class="analysis-concentration-pane" aria-labelledby="analysis-concentration-heading">
           <div class="panel-head">
             <h3 id="analysis-concentration-heading">파일별 농도와 단위</h3>
@@ -57,14 +54,13 @@
                 <strong>LOG 파일 추가</strong>
                 <span class="muted">드래그하거나 파일을 선택하세요. 접수 후 예약 슬롯만 채웁니다.</span>
               </div>
-              <label class="button secondary file-picker" for="log-files">파일 선택</label>
-              <input class="visually-hidden" type="file" name="files" id="log-files"
-                     accept=".csv,text/csv" multiple>
+              <label class="button secondary file-picker" for="log-files">
+                파일 선택
+                <input class="file-picker-input" type="file" name="files" id="log-files"
+                       accept=".csv,text/csv" multiple>
+              </label>
             </div>
-            <div class="bulk-options">
-              <label for="bulk-concentration">일괄 농도</label>
-              <input id="bulk-concentration" type="number" min="0" step="any" inputmode="decimal">
-              <button type="button" id="apply-concentration" class="secondary">편집 가능한 파일 전체에 적용</button>
+            <div class="upload-common-options">
               <label for="concentration-unit">필수 농도 단위</label>
               <input id="concentration-unit" type="text" value="pg/mL" maxlength="120" required>
             </div>
@@ -74,9 +70,11 @@
             <span id="upload-count" class="muted">0개 파일</span>
             <span class="muted">추가 묶음별 자동 정렬</span>
             <span class="spacer"></span>
-            <button type="button" id="sort-queue" class="secondary" disabled title="기기 번호, 채널, 파일 시각 순으로 전체 대기열 정렬">전체 정렬</button>
-            <button type="button" id="retry-failed" class="secondary" disabled>실패 항목 재시도</button>
-            <button type="submit" id="analysis-submit">분석 실행</button>
+            <div class="queue-actions">
+              <button type="button" id="sort-queue" class="secondary" disabled title="기기 번호, 채널, 파일 시각 순으로 전체 대기열 정렬">전체 정렬</button>
+              <button type="button" id="retry-failed" class="secondary" disabled>실패 항목 재시도</button>
+              <button type="submit" id="analysis-submit">분석 실행</button>
+            </div>
           </div>
           <div class="table-wrap queue-table">
             <table>
@@ -98,6 +96,9 @@
             <span id="upload-status" class="muted" role="status" aria-live="polite">파일을 추가하세요.</span>
           </div>
         </section>
+        <div class="analysis-notebook-pane">
+          {{ notebook.upload_panel(company) }}
+        </div>
       </div>
     </form>
   </details>

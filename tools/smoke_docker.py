@@ -337,7 +337,9 @@ def main():
             assert slot['status'] == 'succeeded'
             wait_for_slot_work(tag, manifest_snapshot)
 
-            page.get_by_role('link', name=sample_name, exact=True).click()
+            result_detail = page.locator('.result-row-details').filter(has_text=sample_name)
+            result_detail.locator('summary').click()
+            result_detail.get_by_role('link', name='실행 상세', exact=True).click()
             run_path = page.url.removeprefix(url)
             raw_path = page.get_by_role('link', name='원본 CSV').get_attribute('href')
             export_path = page.get_by_role('link', name='결과 CSV').get_attribute('href')

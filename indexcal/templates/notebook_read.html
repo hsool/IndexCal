@@ -20,25 +20,41 @@
   {% endif %}
   <strong>자유 메모</strong>
   <p class="memo-text">{{ notebook.memo or '등록된 메모 없음' }}</p>
+  <section class="batch-notebook-read__section">
+    <h4>실제 수행 순서</h4>
+    {% if record.steps %}
+      <p class="muted">총 {{ record.steps|length }}회 · 반복을 포함해 기록된 순서입니다.</p>
+      <ol class="batch-notebook-read__steps">
+        {% for step in record.steps %}
+          <li class="batch-notebook-read__step">
+            <span class="batch-notebook-read__step-order">{{ loop.index }}</span>
+            <strong>{{ well_labels.get(step.well, step.well) }}</strong>
+            {% if step.notes %}<span class="batch-notebook-read__step-note">{{ step.notes }}</span>{% endif %}
+          </li>
+        {% endfor %}
+      </ol>
+    {% else %}
+      <p class="muted">기록된 수행 순서가 없습니다.</p>
+    {% endif %}
+  </section>
   {% if record.wells %}
-  <div class="table-wrap">
-    <table class="batch-notebook-wells">
-      <thead><tr><th>웰</th>{% for key in ['tip', '1', '2', '3', '4', '5', '6', '7', '8'] %}<th>{{ well_labels.get(key, key) }}</th>{% endfor %}</tr></thead>
-      <tbody>
-      {% for field, label in [('content', '내용'), ('volume', '볼륨'), ('mix_speed', 'Mix Speed (%)'), ('mix_count', 'Mix Count'), ('notes', '이전 웰 메모')] %}
-        <tr><th scope="row">{{ label }}</th>
-        {% for key in ['tip', '1', '2', '3', '4', '5', '6', '7', '8'] %}
-          {% set well = record.wells|selectattr('well', 'equalto', key)|first|default({}) %}
-          <td>{{ well[field] if well[field] is defined and well[field] is not none and well[field] != '' else '—' }}{% if field == 'volume' and well.unit %} {{ well.unit }}{% endif %}</td>
-        {% endfor %}</tr>
-      {% endfor %}
-      </tbody>
-    </table>
-  </div>
-  {% endif %}
-  {% if record.steps %}
-    <strong>기록한 수행 순서</strong>
-    <ol>{% for step in record.steps %}<li>{{ well_labels.get(step.well, step.well) }}{% if step.notes %} · {{ step.notes }}{% endif %}</li>{% endfor %}</ol>
+    <section class="batch-notebook-read__section">
+      <h4>웰별 기록</h4>
+      <div class="table-wrap">
+        <table class="batch-notebook-wells">
+          <thead><tr><th>웰</th>{% for key in ['tip', '1', '2', '3', '4', '5', '6', '7', '8'] %}<th>{{ well_labels.get(key, key) }}</th>{% endfor %}</tr></thead>
+          <tbody>
+          {% for field, label in [('content', '내용'), ('volume', '볼륨'), ('mix_speed', 'Mix Speed (%)'), ('mix_count', 'Mix Count'), ('notes', '이전 웰 메모')] %}
+            <tr><th scope="row">{{ label }}</th>
+            {% for key in ['tip', '1', '2', '3', '4', '5', '6', '7', '8'] %}
+              {% set well = record.wells|selectattr('well', 'equalto', key)|first|default({}) %}
+              <td>{{ well[field] if well[field] is defined and well[field] is not none and well[field] != '' else '—' }}{% if field == 'volume' and well.unit %} {{ well.unit }}{% endif %}</td>
+            {% endfor %}</tr>
+          {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </section>
   {% endif %}
 </div>
 {% endif %}

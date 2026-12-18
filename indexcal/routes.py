@@ -43,10 +43,13 @@ from .notebook import (
     save_notebook_profile,
 )
 from .shared_records import (
+    SharedRegistrationConflict,
     create_review,
     get_shared_download,
     get_shared_snapshot,
     list_shared_records,
+    preview_comparison_shared_copies,
+    register_comparison_shared_copies,
     register_shared_copies,
     review_state,
     withdraw_shared_copy,
@@ -1458,7 +1461,7 @@ def comparison(company_id):
         ctx = _company_context(db, company_id)
         filters = {
             key: request.args.get(key, '')
-            for key in ('batch_id', 'serial', 'channel', 'period')
+            for key in ('batch_id', 'serial', 'channel', 'period', 'analyte')
         }
         if filters['period'] not in ('', 'all', '7', '30', '90'):
             abort(400)
@@ -1484,6 +1487,8 @@ def comparison(company_id):
             batches=_recent_batches(db, company_id),
             serials=options['serials'],
             channels=options['channels'],
+            analyte_options=options['analytes'],
+            has_unassigned_analyte=options['has_unassigned_analyte'],
             basis=_basis_context(db, company_id),
         )
 
@@ -1508,6 +1513,90 @@ def comparison_detail(company_id):
     except ValueError as exc:
         return jsonify(error=str(exc)), 400
     return jsonify(detail)
+
+
+def _comparison_share_selections():
+    payload = request.get_json(silent=True) if request.is_json else None
+    if not isinstance(payload, dict) or set(payload) != {'selections'}:
+        raise ValueError('공동 등록 요청을 확인하세요.')
+    return payload['selections']
+
+
+def _comparison_share_review_urls(preview):
+    for batch in preview.get('batches', []):
+        batch['review_url'] = url_for(
+            'web.batch',
+            batch_id=batch['batch_id'],
+            _anchor='batch-review-panel',
+        )
+    return preview
+
+
+@bp.post('/companies/<int:company_id>/comparison/share/preview')
+def comparison_share_preview(company_id):
+    try:
+        selections = _comparison_share_selections()
+        with db_session() as db:
+            get_or_404(db, Company, company_id)
+            preview = preview_comparison_shared_copies(
+                db,
+                company_id=company_id,
+                selections=selections,
+            )
+    except RecursionError:
+        return jsonify(
+            code='invalid_request',
+            error='JSON nesting is too deep',
+        ), 400
+    except PermissionError:
+        return jsonify(
+            code='write_permission_required',
+            error='연구실 수정 권한이 필요합니다.',
+        ), 403
+    except ComparisonSelectionChanged:
+        return jsonify(
+            code='comparison_selection_changed',
+            error=COMPARISON_REFRESH_MESSAGE,
+        ), 409
+    except ValueError as exc:
+        return jsonify(code='invalid_request', error=str(exc)), 400
+    return jsonify(_comparison_share_review_urls(preview))
+
+
+@bp.post('/companies/<int:company_id>/comparison/share')
+def comparison_share(company_id):
+    try:
+        selections = _comparison_share_selections()
+        with db_session() as db:
+            get_or_404(db, Company, company_id)
+        result = register_comparison_shared_copies(
+            company_id=company_id,
+            selections=selections,
+        )
+    except RecursionError:
+        return jsonify(
+            code='invalid_request',
+            error='JSON nesting is too deep',
+        ), 400
+    except PermissionError:
+        return jsonify(
+            code='write_permission_required',
+            error='연구실 수정 권한이 필요합니다.',
+        ), 403
+    except ComparisonSelectionChanged:
+        return jsonify(
+            code='comparison_selection_changed',
+            error=COMPARISON_REFRESH_MESSAGE,
+        ), 409
+    except SharedRegistrationConflict as exc:
+        return jsonify(
+            code='shared_registration_unavailable',
+            error=str(exc),
+            preview=_comparison_share_review_urls(exc.preview),
+        ), 409
+    except ValueError as exc:
+        return jsonify(code='invalid_request', error=str(exc)), 400
+    return jsonify(result), 201
 
 
 @bp.post('/companies/<int:company_id>/comparison/export')

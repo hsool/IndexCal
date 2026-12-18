@@ -24,12 +24,14 @@ from .models import (
     BatchSlotAttempt,
     Company,
     CompanyBasisState,
+    NotebookRevision,
     SourceLog,
 )
 
-COMPARISON_CONTRACT_VERSION = 2
+COMPARISON_CONTRACT_VERSION = 3
 MAX_COMPARISON_SELECTION = 2_000
 _MAX_SQLITE_INTEGER = (1 << 63) - 1
+UNASSIGNED_ANALYTE_FILTER = "__unassigned__"
 COMPARISON_REFRESH_MESSAGE = (
     "선택한 비교 자료가 변경되었습니다. 전체 자료를 새로고침한 뒤 다시 선택하세요."
 )
@@ -185,6 +187,35 @@ def _batch_item(db: Session, work: BasisWorkItem) -> BatchItem | None:
     )
 
 
+def _latest_notebook_revisions(
+    db: Session, company_id: int
+) -> dict[int, tuple[int, str | None]]:
+    latest_ids = (
+        select(
+            NotebookRevision.batch_id.label("batch_id"),
+            func.max(NotebookRevision.id).label("revision_id"),
+        )
+        .join(Batch, Batch.id == NotebookRevision.batch_id)
+        .where(Batch.company_id == company_id)
+        .group_by(NotebookRevision.batch_id)
+        .subquery()
+    )
+    rows = db.execute(
+        select(
+            NotebookRevision.batch_id,
+            NotebookRevision.id,
+            NotebookRevision.analyte,
+        ).join(
+            latest_ids,
+            latest_ids.c.revision_id == NotebookRevision.id,
+        )
+    ).all()
+    return {
+        batch_id: (revision_id, analyte)
+        for batch_id, revision_id, analyte in rows
+    }
+
+
 def _selection_contract(
     work: BasisWorkItem,
     batch: Batch,
@@ -245,6 +276,7 @@ def _comparison_row(
     batch: Batch,
     slot: BatchManifestSlot | None,
     result: BasisWorkResult | None,
+    notebook_revision: tuple[int, str | None] | None,
 ) -> dict[str, Any]:
     source, run = _source_and_run(db, work)
     item = _batch_item(db, work)
@@ -263,6 +295,11 @@ def _comparison_row(
     warnings = calculated.get("warnings")
     if not isinstance(warnings, list):
         warnings = []
+    analyte = (
+        notebook_revision[1]
+        if notebook_revision is not None
+        else work.analyte
+    )
     row: dict[str, Any] = {
         "comparison_contract_version": COMPARISON_CONTRACT_VERSION,
         "selection_key": f"{work.evidence_kind}:{work.evidence_id}",
@@ -271,7 +308,8 @@ def _comparison_row(
         "batch_id": batch.id,
         "batch_memo": batch.memo,
         "batch_visibility": batch.visibility,
-        "analyte": work.analyte,
+        "analyte": analyte,
+        "calculation_analyte": work.analyte,
         "evidence_kind": work.evidence_kind,
         "evidence_id": work.evidence_id,
         "representative_generation": work.representative_generation,
@@ -360,6 +398,7 @@ def _comparison_row(
         work, batch, result_state, result, projection_key
     )
     row["selection"] = selection
+    row["revision_token"] = projection_key
     row["detail_url"] = (
         f"/companies/{company.id}/comparison/detail?"
         + urlencode(
@@ -403,6 +442,7 @@ def _filtered(
     serial = filters.get("serial")
     channel = filters.get("channel")
     period = filters.get("period")
+    analyte = filters.get("analyte")
     period_days = int(period) if period not in (None, "", "all") else None
     return [
         row
@@ -410,8 +450,24 @@ def _filtered(
         if (batch_id in (None, "") or row["batch_id"] == int(batch_id))
         and (not serial or row["serial"] == serial)
         and (not channel or row["channel"] == channel)
+        and (
+            analyte in (None, "")
+            or (
+                analyte == UNASSIGNED_ANALYTE_FILTER
+                and _is_unassigned_analyte(row.get("analyte"))
+            )
+            or (
+                isinstance(analyte, str)
+                and analyte.startswith("name:")
+                and row.get("analyte") == analyte[5:]
+            )
+        )
         and _period_matches(row, period_days)
     ]
+
+
+def _is_unassigned_analyte(value: object) -> bool:
+    return not isinstance(value, str) or not value.strip()
 
 
 def _sort_key(row: Mapping[str, Any]) -> tuple[Any, ...]:
@@ -457,7 +513,12 @@ def build_comparison_workspace(
         ),
         "selection_fields": list(_SELECTION_FIELDS),
         "selection_limit": MAX_COMPARISON_SELECTION,
-        "filter_options": {"serials": [], "channels": []},
+        "filter_options": {
+            "serials": [],
+            "channels": [],
+            "analytes": [],
+            "has_unassigned_analyte": False,
+        },
         "rows": [],
     }
     if state.comparison_ready != 1:
@@ -472,6 +533,7 @@ def build_comparison_workspace(
         )
         .order_by(BasisWorkItem.id)
     ).all()
+    notebook_revisions = _latest_notebook_revisions(db, company_id)
     rows: list[dict[str, Any]] = []
     for work in works:
         # Batch-less legacy evidence has no comparison visibility boundary.
@@ -498,6 +560,7 @@ def build_comparison_workspace(
                 batch=batch,
                 slot=slot,
                 result=result,
+                notebook_revision=notebook_revisions.get(batch.id),
             )
         )
     rows.sort(key=_sort_key, reverse=True)
@@ -507,6 +570,16 @@ def build_comparison_workspace(
         ),
         "channels": sorted(
             {row["channel"] for row in rows if row["channel"] is not None}
+        ),
+        "analytes": sorted(
+            {
+                row["analyte"]
+                for row in rows
+                if not _is_unassigned_analyte(row["analyte"])
+            }
+        ),
+        "has_unassigned_analyte": any(
+            _is_unassigned_analyte(row["analyte"]) for row in rows
         ),
     }
     workspace["rows"] = _filtered(rows, filters)
@@ -624,9 +697,17 @@ def select_comparison_rows(
     ):
         raise ComparisonSelectionChanged(COMPARISON_REFRESH_MESSAGE)
 
-    selected_rows: list[dict[str, Any]] = []
+    resolved: list[
+        tuple[
+            dict[str, Any],
+            BasisWorkItem,
+            Batch,
+            BatchManifestSlot | None,
+            BasisWorkResult | None,
+        ]
+    ] = []
     for selection in requested:
-        row = None
+        resolved_row = None
         if (
             selection["company_id"] == company_id
             and selection["basis_id"] == basis.id
@@ -655,22 +736,81 @@ def select_comparison_rows(
                     )
                     if visible:
                         slot, _attempt = current
-                        row = _comparison_row(
-                            db,
-                            company=company,
-                            basis=basis,
-                            work=work,
-                            batch=batch,
-                            slot=slot,
-                            result=db.get(BasisWorkResult, work.id),
+                        resolved_row = (
+                            selection,
+                            work,
+                            batch,
+                            slot,
+                            db.get(BasisWorkResult, work.id),
                         )
-        if (
-            row is None
-            or row["selection"] != selection
-        ):
+        if resolved_row is None:
+            raise ComparisonSelectionChanged(COMPARISON_REFRESH_MESSAGE)
+        resolved.append(resolved_row)
+
+    notebook_revisions = _latest_notebook_revisions(db, company_id)
+    selected_rows: list[dict[str, Any]] = []
+    for selection, work, batch, slot, result in resolved:
+        row = _comparison_row(
+            db,
+            company=company,
+            basis=basis,
+            work=work,
+            batch=batch,
+            slot=slot,
+            result=result,
+            notebook_revision=notebook_revisions.get(batch.id),
+        )
+        if row["selection"] != selection:
             raise ComparisonSelectionChanged(COMPARISON_REFRESH_MESSAGE)
         selected_rows.append(row)
     return selected_rows
+
+
+def select_comparison_share_targets(
+    db: Session,
+    *,
+    company_id: int,
+    include_hidden: bool,
+    selections: Sequence[object],
+) -> list[dict[str, Any]]:
+    """Resolve exact comparison selections without substituting provenance."""
+    rows = select_comparison_rows(
+        db,
+        company_id=company_id,
+        include_hidden=include_hidden,
+        selections=selections,
+    )
+    targets: list[dict[str, Any]] = []
+    for row in rows:
+        item_id = _positive_id(row.get("item_id"))
+        source_id = _positive_id(row.get("source_id"))
+        run_id = _positive_id(row.get("run_id"))
+        mapping_error = None
+        if row["result_state"] != "ready":
+            mapping_error = "selection_result_not_ready"
+        elif item_id is None or source_id is None or run_id is None:
+            mapping_error = "selection_not_shareable"
+        else:
+            item = db.get(BatchItem, item_id)
+            if (
+                item is None
+                or item.batch_id != row["batch_id"]
+                or item.source_id != source_id
+                or item.run_id != run_id
+            ):
+                mapping_error = "selection_provenance_changed"
+        targets.append(
+            {
+                "selection": copy.deepcopy(row["selection"]),
+                "batch_id": row["batch_id"],
+                "item_id": item_id,
+                "source_id": source_id,
+                "run_id": run_id,
+                "filename": row["filename"],
+                "mapping_error": mapping_error,
+            }
+        )
+    return targets
 
 
 def comparison_detail(
@@ -718,6 +858,8 @@ def comparison_detail(
         },
         "filename": row["filename"],
         "analyte": row["analyte"],
+        "calculation_analyte": row["calculation_analyte"],
+        "revision_token": row["revision_token"],
         "concentration": row["concentration"],
         "concentration_unit": row["concentration_unit"],
         "result": copy.deepcopy(payload.get("result")),
