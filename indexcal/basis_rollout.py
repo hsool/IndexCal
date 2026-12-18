@@ -8,7 +8,7 @@ from math import isfinite
 import secrets
 from typing import Any
 
-from sqlalchemy import exists, func, or_, select, text
+from sqlalchemy import and_, exists, func, or_, select, text
 from sqlalchemy.orm import Session
 
 from .basis import (
@@ -100,6 +100,24 @@ class RolloutProgress:
     scan_maxima: tuple[int, int, int]
     counts: dict[str, int]
     failure_counts: dict[str, int]
+
+
+@dataclass(frozen=True, slots=True)
+class BasisProgressSnapshot:
+    company_id: int
+    confirmed_basis_id: int
+    comparison_ready: bool
+    kind: str | None
+    target_basis_id: int | None
+    phase: str
+    discovered: int | None
+    total: int | None
+    completed: int | None
+    remaining: int | None
+    failed: int | None
+    retrying: int | None
+    failure_counts: dict[str, int]
+    cutover_at: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1316,6 +1334,310 @@ def get_rollout_progress(
         ),
         counts=counts,
         failure_counts=failure_counts,
+    )
+
+
+def _current_visible_work_scope(
+    *, company_id: int, basis_id: int, include_hidden: bool
+) -> tuple[Any, ...]:
+    slot_input_is_owned = exists(
+        select(AnalysisRun.id)
+        .join(SourceLog, SourceLog.id == AnalysisRun.source_id)
+        .where(
+            AnalysisRun.id == BatchSlotAttempt.run_id,
+            AnalysisRun.source_id == BatchSlotAttempt.source_id,
+            AnalysisRun.company_id == company_id,
+            AnalysisRun.status == BatchSlotAttempt.status,
+            SourceLog.id == BatchSlotAttempt.source_id,
+            SourceLog.company_id == company_id,
+            SourceLog.batch_id == BatchManifestSlot.batch_id,
+        )
+        .correlate(BatchManifestSlot, BatchSlotAttempt)
+    )
+    slot_is_current = exists(
+        select(BatchManifestSlot.id)
+        .join(
+            BatchManifest,
+            BatchManifest.batch_id == BatchManifestSlot.batch_id,
+        )
+        .join(
+            BatchSlotAttempt,
+            and_(
+                BatchSlotAttempt.id == BatchManifestSlot.current_attempt_id,
+                BatchSlotAttempt.slot_id == BatchManifestSlot.id,
+            ),
+        )
+        .join(
+            BatchItem,
+            and_(
+                BatchItem.id == BatchManifestSlot.batch_item_id,
+                BatchItem.batch_id == BatchManifestSlot.batch_id,
+            ),
+        )
+        .where(
+            BatchManifestSlot.id == BasisWorkItem.evidence_id,
+            BasisWorkItem.slot_id == BatchManifestSlot.id,
+            BasisWorkItem.batch_id == BatchManifestSlot.batch_id,
+            BasisWorkItem.batch_item_id == BatchManifestSlot.batch_item_id,
+            BasisWorkItem.attempt_id == BatchSlotAttempt.id,
+            BasisWorkItem.representative_generation
+            == BatchSlotAttempt.generation,
+            BasisWorkItem.source_id.is_not_distinct_from(
+                BatchSlotAttempt.source_id
+            ),
+            BasisWorkItem.run_id.is_not_distinct_from(
+                BatchSlotAttempt.run_id
+            ),
+            BatchItem.source_id.is_not_distinct_from(
+                BatchSlotAttempt.source_id
+            ),
+            BatchItem.run_id.is_not_distinct_from(BatchSlotAttempt.run_id),
+            BatchItem.status == BatchSlotAttempt.status,
+            BatchManifest.company_id == company_id,
+            BasisWorkItem.analyte.is_not_distinct_from(
+                BatchManifest.analyte
+            ),
+            or_(
+                and_(
+                    BatchSlotAttempt.source_id.is_(None),
+                    BatchSlotAttempt.run_id.is_(None),
+                ),
+                slot_input_is_owned,
+            ),
+        )
+    )
+    run_belongs_to_slot = exists(
+        select(BatchSlotAttempt.id).where(
+            BatchSlotAttempt.run_id == AnalysisRun.id
+        )
+    )
+    run_is_current = exists(
+        select(AnalysisRun.id)
+        .join(SourceLog, SourceLog.id == AnalysisRun.source_id)
+        .where(
+            AnalysisRun.id == BasisWorkItem.evidence_id,
+            BasisWorkItem.run_id == AnalysisRun.id,
+            BasisWorkItem.source_id == AnalysisRun.source_id,
+            AnalysisRun.company_id == company_id,
+            SourceLog.company_id == company_id,
+            SourceLog.batch_id == BasisWorkItem.batch_id,
+            ~run_belongs_to_slot,
+        )
+    )
+    legacy_belongs_to_slot = exists(
+        select(BatchManifestSlot.id).where(
+            BatchManifestSlot.batch_item_id == BatchItem.id
+        )
+    )
+    legacy_source_is_current = or_(
+        BatchItem.source_id.is_(None),
+        exists(
+            select(SourceLog.id).where(
+                SourceLog.id == BatchItem.source_id,
+                SourceLog.company_id == company_id,
+                SourceLog.batch_id == BatchItem.batch_id,
+            )
+            .correlate(BatchItem)
+        ),
+    )
+    legacy_is_current = exists(
+        select(BatchItem.id).where(
+            BatchItem.id == BasisWorkItem.evidence_id,
+            BasisWorkItem.batch_item_id == BatchItem.id,
+            BasisWorkItem.batch_id == BatchItem.batch_id,
+            BasisWorkItem.source_id.is_not_distinct_from(BatchItem.source_id),
+            BatchItem.run_id.is_(None),
+            BatchItem.status.in_(_TERMINAL_UPLOAD_STATUSES),
+            ~legacy_belongs_to_slot,
+            legacy_source_is_current,
+        )
+    )
+    visibility = ("public", "hidden") if include_hidden else ("public",)
+    return (
+        BasisWorkItem.company_id == company_id,
+        BasisWorkItem.basis_id == basis_id,
+        BasisWorkItem.status != "superseded",
+        BasisWorkItem.failure_category.is_distinct_from("superseded"),
+        Batch.company_id == company_id,
+        Batch.visibility.in_(visibility),
+        or_(
+            and_(
+                BasisWorkItem.evidence_kind == "slot",
+                slot_is_current,
+            ),
+            and_(
+                BasisWorkItem.evidence_kind == "run",
+                run_is_current,
+            ),
+            and_(
+                BasisWorkItem.evidence_kind == "legacy_failure",
+                legacy_is_current,
+            ),
+        ),
+    )
+
+
+def _visible_basis_work_breakdown(
+    db: Session,
+    *,
+    company_id: int,
+    basis_id: int,
+    include_hidden: bool,
+) -> tuple[tuple[str, str | None, int], ...]:
+    company_id = _positive_id(company_id, "company_id")
+    basis_id = _positive_id(basis_id, "basis_id")
+    if not isinstance(include_hidden, bool):
+        raise ValueError("include_hidden must be boolean")
+    statement = (
+        select(
+            BasisWorkItem.status,
+            BasisWorkItem.failure_category,
+            func.count(BasisWorkItem.id),
+        )
+        .select_from(BasisWorkItem)
+        .join(
+            Batch,
+            and_(
+                Batch.id == BasisWorkItem.batch_id,
+                Batch.company_id == BasisWorkItem.company_id,
+            ),
+        )
+        .where(
+            *_current_visible_work_scope(
+                company_id=company_id,
+                basis_id=basis_id,
+                include_hidden=include_hidden,
+            )
+        )
+        .group_by(BasisWorkItem.status, BasisWorkItem.failure_category)
+    )
+    return tuple(
+        (status, category, count)
+        for status, category, count in db.execute(statement)
+    )
+
+
+def get_basis_progress_snapshot(
+    db: Session, *, company_id: int, include_hidden: bool
+) -> BasisProgressSnapshot:
+    """Read one company's authorized progress without loading source or results."""
+    company_id = _positive_id(company_id, "company_id")
+    if not isinstance(include_hidden, bool):
+        raise ValueError("include_hidden must be boolean")
+    state = db.execute(
+        select(
+            CompanyBasisState.confirmed_basis_id,
+            CompanyBasisState.candidate_basis_id,
+            CompanyBasisState.comparison_ready,
+        ).where(CompanyBasisState.company_id == company_id)
+    ).one_or_none()
+    if state is None:
+        raise RuntimeError("company basis state is missing")
+    comparison_ready = state.comparison_ready == 1
+    target_basis_id = (
+        state.candidate_basis_id
+        if state.candidate_basis_id is not None
+        else state.confirmed_basis_id if not comparison_ready else None
+    )
+    if target_basis_id is None:
+        cutover_at = db.scalar(
+            select(BasisRollout.cutover_at).where(
+                BasisRollout.company_id == company_id,
+                BasisRollout.target_basis_id == state.confirmed_basis_id,
+                BasisRollout.status == "cutover",
+            )
+        )
+        return BasisProgressSnapshot(
+            company_id=company_id,
+            confirmed_basis_id=state.confirmed_basis_id,
+            comparison_ready=comparison_ready,
+            kind=None,
+            target_basis_id=None,
+            phase="idle",
+            discovered=None,
+            total=None,
+            completed=None,
+            remaining=None,
+            failed=None,
+            retrying=None,
+            failure_counts={},
+            cutover_at=cutover_at,
+        )
+
+    rollout = db.execute(
+        select(BasisRollout.kind, BasisRollout.status).where(
+            BasisRollout.company_id == company_id,
+            BasisRollout.target_basis_id == target_basis_id,
+            BasisRollout.status != "cutover",
+        )
+    ).one_or_none()
+    expected_kind = (
+        "candidate" if state.candidate_basis_id is not None else "initial"
+    )
+    if rollout is None or rollout.kind != expected_kind:
+        raise RuntimeError("active basis rollout does not match pointer state")
+    breakdown = _visible_basis_work_breakdown(
+        db,
+        company_id=company_id,
+        basis_id=target_basis_id,
+        include_hidden=include_hidden,
+    )
+    discovered = sum(count for _status, _category, count in breakdown)
+    if rollout.status == "enumerating":
+        return BasisProgressSnapshot(
+            company_id=company_id,
+            confirmed_basis_id=state.confirmed_basis_id,
+            comparison_ready=comparison_ready,
+            kind=rollout.kind,
+            target_basis_id=target_basis_id,
+            phase="enumerating",
+            discovered=discovered,
+            total=None,
+            completed=None,
+            remaining=None,
+            failed=None,
+            retrying=None,
+            failure_counts={},
+            cutover_at=None,
+        )
+    if rollout.status != "active":
+        raise RuntimeError("active basis rollout has an unsupported status")
+
+    counts: dict[str, int] = {}
+    terminal_failures: dict[str, int] = {}
+    retrying = 0
+    for status, category, count in breakdown:
+        counts[status] = counts.get(status, 0) + count
+        if status == "terminal" and category is not None:
+            terminal_failures[category] = (
+                terminal_failures.get(category, 0) + count
+            )
+        if (
+            status in {"waiting", "pending", "leased"}
+            and category == "infrastructure"
+        ):
+            retrying += count
+    completed = counts.get("succeeded", 0) + counts.get("terminal", 0)
+    remaining = (
+        counts.get("waiting", 0)
+        + counts.get("pending", 0)
+        + counts.get("leased", 0)
+    )
+    return BasisProgressSnapshot(
+        company_id=company_id,
+        confirmed_basis_id=state.confirmed_basis_id,
+        comparison_ready=comparison_ready,
+        kind=rollout.kind,
+        target_basis_id=target_basis_id,
+        phase="calculating" if remaining else "finalizing",
+        discovered=None,
+        total=completed + remaining,
+        completed=completed,
+        remaining=remaining,
+        failed=counts.get("terminal", 0),
+        retrying=retrying,
+        failure_counts=terminal_failures,
+        cutover_at=None,
     )
 
 

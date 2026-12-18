@@ -173,11 +173,11 @@ def test_browser_basis_candidate_keeps_current_analysis_available(server):
         expect(section).to_contain_text('r1')
         expect(section).to_contain_text('r2')
         expect(section.get_by_role('button', name='후보 등록')).to_have_count(0)
-        expect(section).to_contain_text('재계산 중에도 새 분석 업로드')
+        expect(section).to_contain_text('전환이 끝날 때까지 활성 확정 판본은 바뀌지 않습니다.')
         page.goto(server + '/companies/1/analysis')
         expect(page.locator('#upload-form')).to_be_visible()
         expect(page.locator('#log-files')).to_be_enabled()
-        expect(page.locator('body')).to_contain_text('진행 후보')
+        expect(page.locator('[data-basis-progress-summary]')).to_have_text('새 기준으로 계산 중')
         browser.close()
 
 

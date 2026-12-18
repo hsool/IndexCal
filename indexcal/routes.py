@@ -8,10 +8,13 @@ from flask import Blueprint, Response, abort, current_app, flash, jsonify, redir
 from sqlalchemy import case, func, select, update
 
 from .db import db_session, write_session
-from .models import Company, SourceLog, Batch, BatchItem, BatchManifest, BatchManifestSlot, BatchSlotAttempt, BatchReflection, CalibrationRevision, CalibrationMember, AnalysisRun, ExperimentalIndex, SharedCopy, DerivedResult, RecalculationJob, SettingRevision, BasisRevision, BasisWorkItem, CompanyBasisState, utc_now
+from .models import Company, SourceLog, Batch, BatchItem, BatchManifest, BatchManifestSlot, BatchSlotAttempt, BatchReflection, CalibrationRevision, CalibrationMember, AnalysisRun, ExperimentalIndex, SharedCopy, DerivedResult, RecalculationJob, SettingRevision, BasisRevision, CompanyBasisState, utc_now
 from .auth import create_company, unlock, lock, rotate_password, can_write
 from .services import fill_batch_slot, set_batch_visibility, publish_manual, publish_blank, publish_basis_parameters, get_default_experimental
-from .basis_rollout import BasisRolloutConflict, get_rollout_progress
+from .basis_rollout import (
+    BasisRolloutConflict,
+    get_basis_progress_snapshot,
+)
 from .comparison import (
     COMPARISON_REFRESH_MESSAGE,
     ComparisonSelectionChanged,
@@ -91,14 +94,6 @@ def _company_context(db, company_id):
     return dict(company=company, companies=companies, writable=can_write(db, company_id))
 
 
-_WORK_STATUS_LABELS = {
-    'waiting': '업로드 대기',
-    'pending': '계산 대기',
-    'leased': '계산 중',
-    'succeeded': '산출 완료',
-    'terminal': '처리 불가',
-    'superseded': '대체됨',
-}
 _FAILURE_CATEGORY_LABELS = {
     'analysis_failed': '원 분석 실패',
     'calculation_failed': '계산 실패',
@@ -114,10 +109,39 @@ _FAILURE_CATEGORY_LABELS = {
 }
 
 
-def _basis_context(db, company_id):
+def _basis_context(db, company_id, *, include_settings=False):
     state = db.get(CompanyBasisState, company_id)
     if state is None:
         raise RuntimeError('연구실 계산 기준 상태가 없습니다.')
+    initializing = state.comparison_ready != 1
+    if initializing:
+        lock_reason = (
+            '초기 비교 백필이 진행 중이므로 γ·λ 및 α 등록이 잠겨 있습니다.'
+        )
+    elif state.candidate_basis_id is not None:
+        lock_reason = (
+            '후보 판본 재계산과 원자 전환이 진행 중이므로 '
+            '추가 설정 등록이 잠겨 있습니다.'
+        )
+    else:
+        lock_reason = None
+    context = {
+        'confirmed': {'id': state.confirmed_basis_id},
+        'candidate': (
+            {'id': state.candidate_basis_id}
+            if state.candidate_basis_id is not None
+            else None
+        ),
+        'initializing': initializing,
+        'comparison_ready': not initializing,
+        'settings_change_allowed': (
+            not initializing and state.candidate_basis_id is None
+        ),
+        'lock_reason': lock_reason,
+    }
+    if not include_settings:
+        return context
+
     confirmed = db.get(BasisRevision, state.confirmed_basis_id)
     candidate = (
         db.get(BasisRevision, state.candidate_basis_id)
@@ -128,74 +152,6 @@ def _basis_context(db, company_id):
         state.candidate_basis_id is not None and candidate is None
     ):
         raise RuntimeError('연구실 계산 기준 판본이 없습니다.')
-
-    initializing = state.comparison_ready != 1
-    progress_record = None
-    if candidate is not None or initializing:
-        progress_record = get_rollout_progress(
-            db,
-            company_id=company_id,
-            target_basis_id=(
-                candidate.id if candidate is not None else confirmed.id
-            ),
-        )
-
-    progress = None
-    if progress_record is not None:
-        visible_counts, visible_failure_counts = _visible_basis_work_counts(
-            db,
-            company_id=company_id,
-            basis_id=progress_record.target_basis_id,
-        )
-        count_order = tuple(_WORK_STATUS_LABELS)
-        failure_order = tuple(_FAILURE_CATEGORY_LABELS)
-        count_codes = count_order + tuple(
-            sorted(set(visible_counts) - set(count_order))
-        )
-        failure_codes = failure_order + tuple(
-            sorted(set(visible_failure_counts) - set(failure_order))
-        )
-        progress = {
-            'kind': progress_record.kind,
-            'status': progress_record.status,
-            'counts': [
-                {
-                    'code': code,
-                    'label': _WORK_STATUS_LABELS.get(code, code),
-                    'count': visible_counts[code],
-                }
-                for code in count_codes
-                if visible_counts.get(code)
-            ],
-            'failure_counts': [
-                {
-                    'code': code,
-                    'label': _FAILURE_CATEGORY_LABELS.get(code, code),
-                    'count': visible_failure_counts[code],
-                }
-                for code in failure_codes
-                if visible_failure_counts.get(code)
-            ],
-        }
-
-    _, confirmed_failures = _visible_basis_work_counts(
-        db,
-        company_id=company_id,
-        basis_id=confirmed.id,
-        terminal_failures_only=True,
-    )
-    confirmed_failure_counts = [
-        {
-            'code': code,
-            'label': _FAILURE_CATEGORY_LABELS.get(code, code),
-            'count': confirmed_failures[code],
-        }
-        for code in tuple(_FAILURE_CATEGORY_LABELS) + tuple(
-            sorted(set(confirmed_failures) - set(_FAILURE_CATEGORY_LABELS))
-        )
-        if confirmed_failures.get(code)
-    ]
-
     confirmed_calibration_ids = {
         item['revision_id'] for item in confirmed.calibrations
     }
@@ -204,78 +160,16 @@ def _basis_context(db, company_id):
         if candidate is not None
         else set()
     )
-    if initializing:
-        lock_reason = (
-            '초기 비교 백필이 진행 중이므로 γ·λ 및 α 등록이 잠겨 있습니다.'
-        )
-    elif candidate is not None:
-        lock_reason = (
-            '후보 판본 재계산과 원자 전환이 진행 중이므로 '
-            '추가 설정 등록이 잠겨 있습니다.'
-        )
-    else:
-        lock_reason = None
-    return {
+    context.update({
         'confirmed': confirmed,
         'candidate': candidate,
-        'initializing': initializing,
-        'comparison_ready': not initializing,
-        'settings_change_allowed': not initializing and candidate is None,
-        'lock_reason': lock_reason,
-        'progress': progress,
-        'confirmed_failure_counts': confirmed_failure_counts,
         'confirmed_calibration_ids': confirmed_calibration_ids,
         'candidate_calibration_ids': candidate_calibration_ids,
         'candidate_calibration_changes': (
             candidate_calibration_ids - confirmed_calibration_ids
         ),
-    }
-
-
-def _visible_basis_work_counts(
-    db,
-    *,
-    company_id,
-    basis_id,
-    terminal_failures_only=False,
-):
-    scope = (
-        BasisWorkItem.company_id == company_id,
-        BasisWorkItem.basis_id == basis_id,
-        BasisWorkItem.status != 'superseded',
-        BasisWorkItem.failure_category.is_distinct_from('superseded'),
-        *_visible_batches(db, company_id),
-    )
-    status_statement = (
-        select(BasisWorkItem.status, func.count(BasisWorkItem.id))
-        .join(Batch, Batch.id == BasisWorkItem.batch_id)
-        .where(*scope)
-        .group_by(BasisWorkItem.status)
-    )
-    if terminal_failures_only:
-        status_statement = status_statement.where(
-            BasisWorkItem.status == 'terminal'
-        )
-    counts = {status: count for status, count in db.execute(status_statement)}
-    failure_statement = (
-        select(BasisWorkItem.failure_category, func.count(BasisWorkItem.id))
-        .join(Batch, Batch.id == BasisWorkItem.batch_id)
-        .where(
-            *scope,
-            BasisWorkItem.failure_category.is_not(None),
-        )
-        .group_by(BasisWorkItem.failure_category)
-    )
-    if terminal_failures_only:
-        failure_statement = failure_statement.where(
-            BasisWorkItem.status == 'terminal'
-        )
-    failures = {
-        category: count
-        for category, count in db.execute(failure_statement)
-        if category is not None
-    }
-    return counts, failures
+    })
+    return context
 
 
 def _shared_navigation_context(db):
@@ -435,7 +329,19 @@ def home():
 @bp.get('/shared')
 def shared():
     with db_session() as db:
-        return render_template('shared.html', active_tab='shared', **_shared_navigation_context(db))
+        navigation = _shared_navigation_context(db)
+        navigation_company = navigation['navigation_company']
+        basis = (
+            _basis_context(db, navigation_company.id)
+            if navigation_company is not None
+            else None
+        )
+        return render_template(
+            'shared.html',
+            active_tab='shared',
+            basis=basis,
+            **navigation,
+        )
 
 
 @bp.get('/shared/records')
@@ -509,8 +415,49 @@ def company(company_id):
             'company.html',
             **_company_context(db, company_id),
             active_tab='settings',
-            basis=_basis_context(db, company_id),
+            basis=_basis_context(db, company_id, include_settings=True),
             calibration_rows=_calibration_rows(db, company_id),
+        )
+
+
+@bp.get('/companies/<int:company_id>/basis-progress')
+def basis_progress(company_id):
+    with db_session() as db:
+        get_or_404(db, Company, company_id)
+        include_hidden = can_write(db, company_id)
+        progress = get_basis_progress_snapshot(
+            db,
+            company_id=company_id,
+            include_hidden=include_hidden,
+        )
+        failure_order = tuple(_FAILURE_CATEGORY_LABELS)
+        failure_codes = failure_order + tuple(
+            sorted(set(progress.failure_counts) - set(failure_order))
+        )
+        return jsonify(
+            company_id=progress.company_id,
+            confirmed_basis_id=progress.confirmed_basis_id,
+            comparison_ready=progress.comparison_ready,
+            scope='editable' if include_hidden else 'public',
+            kind=progress.kind,
+            target_basis_id=progress.target_basis_id,
+            phase=progress.phase,
+            discovered=progress.discovered,
+            total=progress.total,
+            completed=progress.completed,
+            remaining=progress.remaining,
+            failed=progress.failed,
+            retrying=progress.retrying,
+            failure_counts=[
+                {
+                    'code': code,
+                    'label': _FAILURE_CATEGORY_LABELS.get(code, code),
+                    'count': progress.failure_counts[code],
+                }
+                for code in failure_codes
+                if progress.failure_counts.get(code)
+            ],
+            cutover_at=progress.cutover_at,
         )
 
 
@@ -1407,12 +1354,10 @@ def run(run_id):
         projection = project(item, get_default_experimental(db, item.id), view, selected_derived)
         result = projection['result']
         raw_unavailable = projection['error'] is not None and view == 'raw'
-        basis_state = db.get(CompanyBasisState, item.company_id)
-        result_export_ready = (
-            basis_state is not None and basis_state.comparison_ready == 1
-        )
+        basis = _basis_context(db, item.company_id)
+        result_export_ready = basis['comparison_ready']
         stored_result = item.result if isinstance(item.result, dict) else {}
-        return render_template('run.html', **ctx, active_tab='analysis', run=item, source=source, revisions=revisions, history=history,
+        return render_template('run.html', **ctx, active_tab='analysis', basis=basis, run=item, source=source, revisions=revisions, history=history,
                                result=result, result_view=view, raw_unavailable=raw_unavailable, display_warnings=projection['display_warnings'],
                                experimental=projection['experimental'], base_experimental=projection['base_experimental'], derived_versions=derived_versions,
                                selected_derived=selected_derived, display_alpha=projection['alpha'],

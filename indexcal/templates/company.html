@@ -44,46 +44,6 @@
   {% if basis.lock_reason %}
     <p class="notice">{{ basis.lock_reason }}</p>
   {% endif %}
-  {% if basis.progress %}
-    <div aria-label="판본 전환 진행 상태">
-      <p>
-        <strong>진행 상태</strong>
-        {{ '초기 백필' if basis.progress.kind == 'initial' else '후보 재계산' }}
-        · {{ '이력 열거 중' if basis.progress.status == 'enumerating' else '재계산 및 전환 대기' }}
-      </p>
-      {% if basis.progress.counts %}
-        <p>
-          {% for item in basis.progress.counts %}
-            <span class="chip">{{ item.label }} {{ item.count }}</span>
-          {% endfor %}
-        </p>
-      {% else %}
-        <p class="muted">열거된 재계산 작업이 아직 없습니다.</p>
-      {% endif %}
-      {% if basis.progress.failure_counts %}
-        <p><strong>표준 실패 범주</strong></p>
-        <ul>
-          {% for item in basis.progress.failure_counts %}
-            <li>{{ item.label }} <code>{{ item.code }}</code> · {{ item.count }}건</li>
-          {% endfor %}
-        </ul>
-      {% else %}
-        <p class="muted">표준 실패 범주에 해당하는 항목 없음</p>
-      {% endif %}
-      <p class="notice">재계산 중에도 새 분석 업로드, 노트 편집 및 조회는 계속할 수 있습니다.</p>
-    </div>
-  {% endif %}
-  {% if basis.confirmed_failure_counts and not basis.initializing %}
-    <div aria-label="활성 확정 판본 처리 불가 요약">
-      <p><strong>활성 확정 판본 처리 불가</strong></p>
-      <ul>
-        {% for item in basis.confirmed_failure_counts %}
-          <li>{{ item.label }} <code>{{ item.code }}</code> · {{ item.count }}건</li>
-        {% endfor %}
-      </ul>
-      <p class="muted">현재 조회 권한 범위의 종결 사유 집계이며 개별 오류 상세는 공개하지 않습니다.</p>
-    </div>
-  {% endif %}
 
   <h3>γ·λ 후보 등록</h3>
   {% if writable and basis.settings_change_allowed %}

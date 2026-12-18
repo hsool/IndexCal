@@ -96,6 +96,103 @@ a:hover {
   margin: 0;
 }
 
+.basis-progress {
+  position: relative;
+  flex: 0 0 auto;
+}
+
+.basis-progress__trigger {
+  height: 32px;
+  padding: 5px 10px;
+  border-color: var(--line);
+  background: #fff;
+  color: #4d5969;
+  font-size: 12px;
+}
+
+.basis-progress[data-state="initial"] .basis-progress__trigger,
+.basis-progress[data-state="candidate"] .basis-progress__trigger {
+  border-color: #b8cdea;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.basis-progress[data-state="error"] .basis-progress__trigger {
+  border-color: #dfb8b4;
+  color: var(--danger);
+}
+
+.basis-progress__panel {
+  position: absolute;
+  z-index: 40;
+  top: 38px;
+  right: 0;
+  width: min(370px, calc(100vw - 24px));
+  max-height: calc(100vh - 64px);
+  padding: 14px;
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #fff;
+  box-shadow: 0 8px 24px #18212e24;
+}
+
+.basis-progress__heading {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.basis-progress__heading strong {
+  font-size: 14px;
+}
+
+.basis-progress__panel p {
+  margin: 8px 0 0;
+}
+
+.basis-progress__status {
+  font-weight: 650;
+}
+
+.basis-progress__details {
+  margin-top: 10px;
+  padding: 10px;
+  border-radius: 6px;
+  background: #f6f8fb;
+}
+
+.basis-progress__details > :first-child {
+  margin-top: 0;
+}
+
+.basis-progress__details ul {
+  margin: 6px 0 0;
+  padding-left: 20px;
+}
+
+.basis-progress__freshness {
+  margin-top: 10px;
+  padding-top: 2px;
+  border-top: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.basis-progress__refresh {
+  margin-bottom: 0;
+}
+
+.basis-progress__refresh p {
+  margin-top: 0;
+}
+
+.basis-progress__refresh .button {
+  margin-top: 8px;
+  padding: 5px 8px;
+}
+
 .settings-menu {
   position: relative;
   margin: 0;
@@ -1449,6 +1546,65 @@ summary {
     gap: 3px;
   }
 
+  .app-header.has-company {
+    display: grid;
+    min-height: 82px;
+    height: auto;
+    grid-template-areas:
+      "brand tabs tabs"
+      "progress picker settings";
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    gap: 6px 4px;
+    padding: 6px 8px;
+  }
+
+  .app-header.has-company .brand {
+    grid-area: brand;
+  }
+
+  .app-header.has-company .main-tabs {
+    grid-area: tabs;
+    height: 32px;
+    justify-self: end;
+  }
+
+  .app-header.has-company > .spacer {
+    display: none;
+  }
+
+  .app-header.has-company .basis-progress {
+    min-width: 0;
+    grid-area: progress;
+    justify-self: end;
+  }
+
+  .app-header.has-company .basis-progress__trigger {
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .app-header.has-company .company-picker {
+    grid-area: picker;
+  }
+
+  .app-header.has-company .settings-menu {
+    grid-area: settings;
+  }
+
+  .app-header.has-company .operator-menu .operator-menu__popover {
+    top: 84px;
+  }
+
+  .basis-progress__panel {
+    position: fixed;
+    top: 84px;
+    right: 8px;
+    left: 8px;
+    width: auto;
+    max-height: calc(100dvh - 92px);
+  }
+
   .brand {
     font-size: 15px;
   }
@@ -2418,7 +2574,11 @@ summary {
 
 @media (max-width: 620px) {
   .comparison-selection-panel > .panel-head {
-    align-items: flex-start;
+    flex-wrap: wrap;
+  }
+
+  .comparison-selection-panel > .panel-head > div {
+    flex: 1 1 calc(100% - 100px);
   }
 
   .comparison-selection-panel > .panel-head .spacer {

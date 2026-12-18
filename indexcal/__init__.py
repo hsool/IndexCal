@@ -1,15 +1,12 @@
-from pathlib import Path
-import os
-
-from flask import Flask, jsonify
-from flask_wtf.csrf import CSRFProtect
-from sqlalchemy import select
-from sqlalchemy.exc import SQLAlchemyError
-
-csrf = CSRFProtect()
-
-
 def create_app(config=None):
+    import os
+    from pathlib import Path
+
+    from flask import Flask, jsonify
+    from flask_wtf.csrf import CSRFProtect
+    from sqlalchemy import select
+    from sqlalchemy.exc import SQLAlchemyError
+
     app = Flask(__name__)
     data_dir = Path(os.environ.get('DATA_DIR', './data')).resolve()
     app.config.from_mapping(
@@ -35,7 +32,7 @@ def create_app(config=None):
     if not app.config['SECRET_KEY']:
         raise RuntimeError('SECRET_KEY must be configured')
     Path(app.config['DATA_DIR']).mkdir(parents=True, exist_ok=True)
-    csrf.init_app(app)
+    CSRFProtect(app)
 
     from .db import init_db, db_session
     from .auth import configure_operator_password

@@ -12,7 +12,7 @@ from pathlib import Path
 import secrets
 import socket
 from threading import Event, Lock, Thread
-from time import monotonic, time
+from time import monotonic, sleep, time
 from typing import Callable, Iterator
 import os
 
@@ -756,19 +756,31 @@ def run_basis_worker(
     once: bool = False,
     idle_seconds: float = 2.0,
     stop_event: Event | None = None,
+    stop_requested: Callable[[], bool] | None = None,
+    ready_callback: Callable[[], None] | None = None,
     reporter: Callable[[WorkerCycleResult], None] | None = None,
     **cycle_options: object,
 ) -> WorkerCycleResult:
     """Run the explicit supervisor entrypoint, sleeping whenever a cycle is idle."""
     idle_seconds = _require_positive_number(idle_seconds, "idle_seconds")
     owner = owner or default_worker_owner()
-    stop_event = stop_event or Event()
-    engine = create_worker_engine(database)
+    if stop_requested is not None and stop_event is not None:
+        raise ValueError("Use either stop_requested or stop_event, not both")
+    idle_wait = None
+    if stop_requested is None:
+        stop_event = stop_event or Event()
+        stop_requested = stop_event.is_set
+        idle_wait = stop_event.wait
     last = WorkerCycleResult(0, 0, False, None, 0)
+    if stop_requested():
+        return last
+    engine = create_worker_engine(database)
     rollout_cursor = cycle_options.pop("rollout_after", None)
     next_backlog_report = 0.0
     try:
-        while not stop_event.is_set():
+        if not stop_requested() and ready_callback is not None:
+            ready_callback()
+        while not stop_requested():
             last = run_basis_worker_cycle(
                 engine,
                 owner=owner,
@@ -788,7 +800,15 @@ def run_basis_worker(
             if once:
                 break
             if not last.made_progress:
-                stop_event.wait(idle_seconds)
+                if idle_wait is not None:
+                    idle_wait(idle_seconds)
+                else:
+                    idle_deadline = monotonic() + idle_seconds
+                    while not stop_requested():
+                        remaining = idle_deadline - monotonic()
+                        if remaining <= 0:
+                            break
+                        sleep(min(remaining, 0.1))
     finally:
         engine.dispose()
     return last

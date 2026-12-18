@@ -13,7 +13,8 @@
   {% set nav_company = company|default(navigation_company|default(none)) %}
   {% set nav_companies = companies|default(navigation_companies|default([])) %}
   {% set nav_writable = writable|default(navigation_writable|default(false)) %}
-  <header class="app-header">
+  {% set nav_basis = basis|default(none) %}
+  <header class="app-header{% if nav_company %} has-company{% endif %}">
     <a class="brand" href="{{ url_for('web.home') }}">IndexCal</a>
     <nav class="main-tabs" aria-label="주요 화면">
       {% if nav_company %}
@@ -27,6 +28,69 @@
     </nav>
     <span class="spacer"></span>
     {% if nav_company %}
+      <div class="basis-progress"
+           data-basis-progress-root
+           data-company-id="{{ nav_company.id }}"
+           data-progress-url="{{ url_for('web.basis_progress', company_id=nav_company.id) }}"
+           data-rendered-basis-id="{{ nav_basis.confirmed.id if nav_basis and nav_basis.confirmed else '' }}"
+           data-rendered-comparison-ready="{{ 'true' if nav_basis and nav_basis.comparison_ready else ('false' if nav_basis else '') }}"
+           data-initial-state="{{ 'initial' if nav_basis and nav_basis.initializing else ('candidate' if nav_basis and nav_basis.candidate else ('idle' if nav_basis else 'unknown')) }}">
+        <button type="button"
+                class="basis-progress__trigger"
+                aria-expanded="false"
+                aria-haspopup="dialog"
+                aria-controls="basis-progress-panel"
+                data-basis-progress>
+          <span data-basis-progress-summary>
+            {% if nav_basis and nav_basis.initializing %}
+              기존 결과 준비 중
+            {% elif nav_basis and nav_basis.candidate %}
+              새 기준으로 계산 중
+            {% else %}
+              계산 상태
+            {% endif %}
+          </span>
+        </button>
+        <section id="basis-progress-panel"
+                 class="basis-progress__panel"
+                 role="dialog"
+                 aria-labelledby="basis-progress-title"
+                 tabindex="-1"
+                 hidden
+                 data-basis-progress-panel>
+          <div class="basis-progress__heading">
+            <strong id="basis-progress-title">계산 상태</strong>
+            <span class="muted" data-basis-progress-scope></span>
+          </div>
+          <p class="basis-progress__status"
+             data-basis-progress-status>열면 최신 상태를 확인합니다.</p>
+          <p class="visually-hidden"
+             role="status"
+             aria-live="polite"
+             aria-atomic="true"
+             data-basis-progress-announcement></p>
+          <div class="basis-progress__details" data-basis-progress-details hidden>
+            <p data-basis-progress-counts hidden></p>
+            <div data-basis-progress-failures hidden>
+              <strong>처리 불가 사유</strong>
+              <ul data-basis-progress-failure-list></ul>
+            </div>
+            <p data-basis-progress-cutover hidden></p>
+          </div>
+          <div class="basis-progress__freshness">
+            <p data-basis-progress-last-success>마지막 정상 조회: 없음</p>
+            <p data-basis-progress-last-change hidden></p>
+          </div>
+          <div class="basis-progress__refresh notice"
+               data-basis-progress-refresh-notice
+               hidden>
+            <p data-basis-progress-refresh-message></p>
+            <a class="button secondary"
+               href=""
+               data-basis-progress-refresh>페이지 갱신</a>
+          </div>
+        </section>
+      </div>
       <label class="company-picker">
         <span class="visually-hidden">회사 선택</span>
         <select id="company-select" aria-label="회사 선택" data-navigate>
@@ -107,5 +171,6 @@
     });
   </script>
   <script src="{{ url_for('static', filename='operator-menu.js') }}" defer></script>
+  <script src="{{ url_for('static', filename='basis-progress.js') }}" defer></script>
 </body>
 </html>

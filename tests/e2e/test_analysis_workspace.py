@@ -1,5 +1,6 @@
 from datetime import datetime, timedelta
 from threading import Thread
+from urllib.parse import urljoin
 import math
 import re
 
@@ -8,9 +9,9 @@ from playwright.sync_api import expect, sync_playwright
 from werkzeug.serving import make_server
 
 from indexcal import basis_worker, create_app
-from indexcal.basis_rollout import seed_initial_rollout
+from indexcal.basis_rollout import begin_candidate_rollout, enumerate_rollout_page, seed_initial_rollout
 from indexcal.db import write_session
-from indexcal.models import CompanyBasisState
+from indexcal.models import Batch, BatchItem, Company, CompanyBasisState
 
 
 @pytest.fixture
@@ -71,7 +72,7 @@ def confirm_alpha_basis(page, app, server):
     )
     assert cycle.cutovers == 1
     page.goto(f"{server}/companies/1/analysis")
-    expect(page.locator("#basis-status")).to_contain_text("확정 기준 사용 중")
+    expect(page.locator("[data-basis-progress-summary]")).to_contain_text("계산 상태")
 
 
 def assert_responsive_pair(first, second, *, stacked):
@@ -102,7 +103,7 @@ def test_initial_backfill_upload_transmits_reserved_file(analysis_server):
         expect(page.locator("#upload-form")).to_have_attribute(
             "data-ready", "true"
         )
-        expect(page.locator("#basis-status")).to_contain_text("초기 비교 미준비")
+        expect(page.locator("[data-basis-progress-summary]")).to_contain_text("기존 결과 준비 중")
         expect(page.locator("#dashboard")).to_have_count(0)
 
         upload_notebook = page.locator('[data-notebook-editor="upload"]')
@@ -141,6 +142,184 @@ def test_initial_backfill_upload_transmits_reserved_file(analysis_server):
             backfill_row.get_by_role("link", name="원본 CSV")
         ).to_be_visible()
         assert not errors, errors
+        browser.close()
+
+
+@pytest.mark.parametrize("width", [1280, 390])
+def test_basis_progress_popup_preserves_comparison_selection(analysis_server, tmp_path, width):
+    app, server = analysis_server
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        page = browser.new_page(viewport={"width": width, "height": 750})
+        register(page, server, f"계산 진행 {width}")
+        page.locator('[data-notebook-editor="upload"] [data-notebook-analyte]').select_option("TnI")
+        page.locator("#log-files").set_input_files({
+            "name": "LOG_1_CH1_20261208_170000.csv",
+            "mimeType": "text/csv",
+            "buffer": synthetic_log(),
+        })
+        page.locator('#file-options [data-option="concentration"]').fill("1")
+        page.locator("#concentration-unit").fill("ng/mL")
+        page.locator("#analysis-submit").click()
+        expect(page.locator("#upload-status")).to_contain_text("성공 1개")
+        run_link = page.get_by_role("link", name="LOG_1_CH1_20261208_170000.csv", exact=True).get_attribute("href")
+        assert run_link
+        with app.app_context(), write_session() as db:
+            candidate_id = begin_candidate_rollout(
+                db, company_id=1, actor="browser-regression", gamma=.4,
+            ).target_basis_id
+
+        comparison_url = server + "/companies/1/comparison#comparison-workspace"
+        page.goto(comparison_url)
+        row = page.locator("tr[data-selection-key]")
+        expect(row).to_have_count(1)
+        row.get_by_role("checkbox").uncheck()
+        selection = row.get_attribute("data-selection-key")
+        summary = page.locator("[data-basis-progress-summary]")
+        trigger = page.locator("[data-basis-progress]")
+        expect(summary).to_have_count(1)
+        expect(summary).to_contain_text("새 기준으로 계산 중")
+        assert trigger.evaluate("node => Boolean(node.compareDocumentPosition(document.querySelector('#company-select')) & Node.DOCUMENT_POSITION_FOLLOWING)")
+        trigger.focus()
+        page.keyboard.press("Enter")
+        panel = page.locator("[data-basis-progress-panel]")
+        expect(panel).to_be_visible()
+        expect(panel).to_contain_text("이력 확인 중")
+        popup = panel.bounding_box()
+        assert popup and popup["x"] >= 0 and popup["x"] + popup["width"] <= width + 1
+        assert popup["y"] + popup["height"] <= 751
+        export = page.locator("#comparison-export-xlsx").bounding_box()
+        assert export and export["x"] + export["width"] <= width
+        page.screenshot(path=tmp_path / f"basis-progress-{width}.png")
+        assert page.locator("body").evaluate("() => document.documentElement.scrollWidth <= innerWidth + 1")
+
+        stalled = []
+        page.route("**/basis-progress", lambda route: stalled.append(route), times=1)
+        expect(panel).to_contain_text("상태를 확인하지 못했습니다", timeout=12000)
+        assert stalled
+        expect(panel.locator("[data-basis-progress-counts]")).to_be_hidden()
+        before_scroll = page.evaluate("scrollY")
+
+        for _ in range(4):
+            cycle = basis_worker.run_basis_worker_cycle(app.extensions["indexcal_engine"], owner="popup-ui", company_id=1)
+            if cycle.cutovers == 1:
+                break
+        assert cycle.cutovers == 1
+        expect(panel).to_contain_text("결과가 갱신되었습니다", timeout=12000)
+        assert row.get_attribute("data-selection-key") == selection
+        assert page.evaluate("scrollY") == before_scroll
+        expect(row.get_by_role("checkbox")).not_to_be_checked()
+        page.route("**/basis-progress", lambda route: route.abort(), times=1)
+        expect(panel).to_contain_text("상태를 확인하지 못했습니다", timeout=10000)
+        expect(panel.locator("[data-basis-progress-refresh-notice]")).to_be_hidden()
+        expect(panel.locator("[data-basis-progress-last-change]")).to_be_hidden()
+        page.keyboard.press("Escape")
+        expect(panel).to_be_hidden()
+        expect(trigger).to_be_focused()
+        expect(summary).to_have_text("계산 상태")
+
+        trigger.click()
+        expect(panel).to_contain_text("결과가 갱신되었습니다")
+        with page.expect_navigation():
+            panel.locator("[data-basis-progress-refresh]").click()
+        expect(page.locator("[data-basis-progress-root]")).to_have_attribute(
+            "data-rendered-basis-id", str(candidate_id),
+        )
+        assert page.url == comparison_url
+        trigger.click()
+        expect(panel).to_contain_text("현재 수정 권한 범위")
+        page.keyboard.press("Escape")
+        with app.app_context(), write_session() as db:
+            db.get(Company, 1).credential_epoch += 1
+        with page.expect_request("**/basis-progress"):
+            page.route("**/basis-progress", lambda route: route.abort(), times=1)
+            trigger.click()
+        expect(panel).not_to_contain_text("현재 수정 권한 범위")
+        expect(panel.locator("[data-basis-progress-counts]")).to_be_hidden()
+        expect(panel).to_contain_text("현재 공개 범위", timeout=10000)
+        expect(panel.locator("[data-basis-progress-last-change]")).to_contain_text("아직 없음")
+        operator = page.locator("[data-operator-menu]")
+        operator.locator("summary").click()
+        expect(panel).to_be_hidden()
+        trigger.click()
+        expect(panel).to_be_visible()
+        expect(operator).not_to_have_attribute("open", "")
+
+        for path in ("/shared", run_link):
+            page.goto(urljoin(server, path))
+            expect(summary).to_have_count(1)
+            trigger.click()
+            expect(panel).to_be_visible()
+            expect(panel).to_contain_text("현재 공개 범위")
+        page.evaluate("""() => {
+            window.dispatchEvent(new PageTransitionEvent('pagehide', {persisted: true}));
+            window.dispatchEvent(new PageTransitionEvent('pageshow', {persisted: true}));
+        }""")
+        expect(panel).to_be_hidden()
+        expect(panel).not_to_contain_text("현재 공개 범위")
+        trigger.click()
+        expect(panel).to_contain_text("현재 공개 범위")
+        browser.close()
+
+
+def test_basis_progress_notices_initial_cutover_without_a_new_basis_id(analysis_server):
+    app, server = analysis_server
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        page = browser.new_page()
+        register(page, server, "초기 상태 전환")
+        with app.app_context(), write_session() as db:
+            state = db.get(CompanyBasisState, 1)
+            state.comparison_ready = 0
+            basis_id = state.confirmed_basis_id
+            db.flush()
+            seed_initial_rollout(db, company_id=1)
+        page.goto(server + "/companies/1/comparison")
+        trigger = page.locator("[data-basis-progress]")
+        panel = page.locator("[data-basis-progress-panel]")
+        trigger.click()
+        expect(panel).to_contain_text("이력 확인 중")
+        cycle = basis_worker.run_basis_worker_cycle(
+            app.extensions["indexcal_engine"], owner="popup-initial", company_id=1,
+        )
+        assert cycle.cutovers == 1
+        assert page.request.get(server + "/companies/1/basis-progress").json()["confirmed_basis_id"] == basis_id
+        expect(panel).to_contain_text("결과가 갱신되었습니다", timeout=10000)
+        expect(page.locator("#comparison-workspace")).to_have_count(0)
+        browser.close()
+
+
+def test_basis_progress_reopen_clears_previous_hidden_announcement(analysis_server):
+    app, server = analysis_server
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        page = browser.new_page()
+        register(page, server, "권한별 진행 안내")
+        with app.app_context(), write_session() as db:
+            for visibility in ("public", "hidden"):
+                batch = Batch(company_id=1, visibility=visibility)
+                db.add(batch)
+                db.flush()
+                db.add(BatchItem(batch_id=batch.id, filename=f"{visibility}.csv", status="failed"))
+            db.flush()
+            rollout = begin_candidate_rollout(db, company_id=1, actor="scope-regression", gamma=.4)
+            enumerate_rollout_page(db, company_id=1, target_basis_id=rollout.target_basis_id)
+        page.reload()
+        trigger = page.locator("[data-basis-progress]")
+        announcement = page.locator("[data-basis-progress-announcement]")
+        trigger.click()
+        expect(announcement).to_contain_text("전체 2건")
+        page.keyboard.press("Escape")
+        with app.app_context(), write_session() as db:
+            db.get(Company, 1).credential_epoch += 1
+        held = []
+        page.route("**/basis-progress", lambda route: held.append(route), times=1)
+        with page.expect_request("**/basis-progress"):
+            trigger.click()
+        expect(announcement).to_have_text("")
+        assert held
+        held[0].continue_()
+        expect(announcement).to_contain_text("전체 1건")
         browser.close()
 
 

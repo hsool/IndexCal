@@ -3,7 +3,6 @@ import io
 import re
 
 import pytest
-from sqlalchemy import select
 
 from indexcal import basis_worker, create_app
 from indexcal.basis_rollout import enumerate_rollout_page, seed_initial_rollout
@@ -13,12 +12,12 @@ from indexcal.models import (
     Batch,
     BatchItem,
     BasisRevision,
-    BasisWorkItem,
     CalibrationRevision,
+    Company,
     CompanyBasisState,
     SourceLog,
 )
-from test_manifest_http import analysis_log
+from test_manifest_http import accept, analysis_log, fill, manifest, retry, slot
 
 
 @pytest.fixture
@@ -82,6 +81,107 @@ def _add_legacy_failure(app, company_id, *, visibility="public", error=None):
             return item.id
 
 
+def test_progress_counts_source_only_failure_without_counting_hidden_history(app):
+    owner = app.test_client()
+    reader = app.test_client()
+    company_id = _create(owner, "source-and-visibility")
+    public_id = _add_legacy_failure(app, company_id)
+    _add_legacy_failure(app, company_id, visibility="hidden")
+    other_owner = app.test_client()
+    other = _create(other_owner, "other-progress-company")
+    _add_legacy_failure(app, other)
+    assert _post(other_owner, f"/companies/{other}/basis-parameters", {"gamma": "0.4", "soft_lambda": "2"}).status_code == 302
+    other_basis = _basis_ids(app, other)[1]
+    with app.app_context(), write_session() as db:
+        enumerate_rollout_page(db, company_id=other, target_basis_id=other_basis)
+        item = db.get(BatchItem, public_id)
+        raw = b"retained raw bytes"
+        source = SourceLog(company_id=company_id, batch_id=item.batch_id, filename=item.filename,
+                           serial="12", channel="CH1", sha256=hashlib.sha256(raw).hexdigest(), raw_bytes=raw)
+        db.add(source)
+        db.flush()
+        source_id = item.source_id = source.id
+        state = db.get(CompanyBasisState, company_id)
+        state.comparison_ready = 0
+        db.flush()
+        rollout = seed_initial_rollout(db, company_id=company_id)
+        basis_id = rollout.target_basis_id
+        first_page = enumerate_rollout_page(db, company_id=company_id, target_basis_id=basis_id, limit=1)
+        assert not first_page.enumeration_complete
+
+    path = f"/companies/{company_id}/basis-progress"
+    partial = reader.get(path).json
+    assert partial["phase"] == "enumerating"
+    assert partial["discovered"] == 1
+    assert all(partial[key] is None for key in ("total", "completed", "remaining", "failed"))
+    assert partial["failure_counts"] == []
+    with app.app_context(), write_session() as db:
+        second_page = enumerate_rollout_page(db, company_id=company_id, target_basis_id=basis_id, limit=1)
+        assert second_page.enumeration_complete
+    before_cutover = reader.get(path).json
+    assert before_cutover["phase"] == "finalizing"
+    assert before_cutover["comparison_ready"] is False
+    assert before_cutover["total"] == before_cutover["completed"] == before_cutover["failed"] == 1
+    assert before_cutover["remaining"] == 0
+    assert [item["code"] for item in before_cutover["failure_counts"]] == ["source_only_failure"]
+    assert owner.get(path).json["total"] == 2
+    with app.app_context(), write_session() as db:
+        # The stored grant is now stale; re-reading must drop hidden data.
+        db.get(Company, company_id).credential_epoch += 1
+    expired = owner.get(path).json
+    assert expired["scope"] == "public"
+    assert expired["total"] == 1
+    # Independent foreign keys allow a historical source with the wrong
+    # owning company; it must not contribute to the visible progress.
+    with app.app_context(), write_session() as db:
+        db.get(SourceLog, source_id).company_id = other
+    mismatched = reader.get(path).json
+    assert mismatched["total"] == mismatched["failed"] == 0
+    assert mismatched["failure_counts"] == []
+    with app.app_context(), write_session() as db:
+        db.get(SourceLog, source_id).company_id = company_id
+    cycle = basis_worker.run_basis_worker_cycle(app.extensions["indexcal_engine"], owner="source-only-test", company_id=company_id)
+    assert cycle.cutovers == 1
+    done = reader.get(path).json
+    assert done["confirmed_basis_id"] == basis_id
+    assert done["comparison_ready"] is True
+    assert done["phase"] == "idle"
+    assert done["cutover_at"]
+
+
+def test_progress_denominator_tracks_new_slots_without_counting_replaced_generation(app):
+    owner = app.test_client()
+    company_id = _create(owner, "dynamic-progress")
+    good_raw = analysis_log()
+    bad_raw = b"not a LOG\n"
+    slots = [slot(f"sample-{n}", f"LOG_{n + 10}_CH1_20261208_172500.csv", good_raw if n != 1 else bad_raw, n)
+             for n in range(5)]
+    intake = accept(owner, company_id, manifest("progress-samples", slots))
+    assert intake.status_code == 201, intake.json
+    receipt = intake.json
+    assert fill(owner, receipt["batch_id"], receipt["slots"][0], good_raw).status_code == 201
+    assert fill(owner, receipt["batch_id"], receipt["slots"][1], bad_raw).status_code == 201
+    failed = owner.get(receipt["manifest_url"]).json["slots"][1]
+    assert failed["status"] == "failed"
+    candidate = _post(owner, f"/companies/{company_id}/basis-parameters", {"gamma": "0.4", "soft_lambda": "2"})
+    assert candidate.status_code == 302
+    path = f"/companies/{company_id}/basis-progress"
+    for _ in range(4):
+        basis_worker.run_basis_worker_cycle(app.extensions["indexcal_engine"], owner="dynamic-progress-test", company_id=company_id)
+        progress = owner.get(path).json
+        if progress["completed"] == 2:
+            break
+    assert (progress["total"], progress["completed"], progress["remaining"], progress["failed"]) == (5, 2, 3, 1)
+    response = retry(owner, receipt["batch_id"], failed, "progress-retry")
+    assert response.status_code == 201, response.json
+    replaced = owner.get(path).json
+    assert (replaced["total"], replaced["completed"], replaced["remaining"], replaced["failed"]) == (5, 1, 4, 0)
+    extra = accept(owner, company_id, manifest("progress-more", [slot("sample-extra", "LOG_99_CH1_20261208_172500.csv", good_raw, 8)]))
+    assert extra.status_code == 201
+    expanded = owner.get(path).json
+    assert (expanded["total"], expanded["completed"], expanded["remaining"], expanded["failed"]) == (6, 1, 5, 0)
+
+
 def test_basis_parameter_http_contract_and_worker_cutover(app):
     owner = app.test_client()
     reader = app.test_client()
@@ -134,8 +234,8 @@ def test_basis_parameter_http_contract_and_worker_cutover(app):
     assert f"활성 확정 판본 #{confirmed_id}" in settings
     assert f"진행 후보 판본 #{candidate_id}" in settings
     assert "γ 0.42 · λ 2.25" in settings
-    assert "legacy_failure" in settings
-    assert "레거시 실패" in settings
+    assert "legacy_failure" not in settings
+    assert "레거시 실패" not in settings
     assert "stored detail must not be exposed" not in settings
     assert "추가 설정 등록이 잠겨 있습니다" in settings
 
@@ -155,12 +255,10 @@ def test_basis_parameter_http_contract_and_worker_cutover(app):
         f"/companies/{company_id}/comparison",
     ):
         body = owner.get(page_path).get_data(as_text=True)
-        assert f"활성 확정 판본 #{confirmed_id}" in body
-        assert f"진행 후보 판본 #{candidate_id}" in body
-        assert "legacy_failure" in body
+        assert f'data-rendered-basis-id="{confirmed_id}"' in body
+        assert "새 기준으로 계산 중" in body
+        assert 'id="basis-status"' not in body
         assert "stored detail must not be exposed" not in body
-        assert "새 분석 업로드" in body or "새 업로드" in body
-        assert "연구실 설정" in body
 
     cycle = basis_worker.run_basis_worker_cycle(
         app.extensions["indexcal_engine"],
@@ -175,18 +273,16 @@ def test_basis_parameter_http_contract_and_worker_cutover(app):
             confirmed = db.get(BasisRevision, candidate_id)
             assert confirmed.gamma == pytest.approx(0.42)
             assert confirmed.soft_lambda == pytest.approx(2.25)
-    for page_path in (
-        f"/companies/{company_id}",
-        f"/companies/{company_id}/analysis",
-        f"/companies/{company_id}/comparison",
-    ):
-        body = owner.get(page_path).get_data(as_text=True)
-        assert f"활성 확정 판본 #{candidate_id}" in body
-        assert "진행 후보 없음" in body
-        assert f"진행 후보 판본 #{candidate_id}" not in body
-        assert "활성 확정 판본 처리 불가" in body
-        assert "legacy_failure" in body
-        assert "stored detail must not be exposed" not in body
+    settings = owner.get(f"/companies/{company_id}").get_data(as_text=True)
+    assert f"활성 확정 판본 #{candidate_id}" in settings
+    assert "진행 후보 없음" in settings
+    assert "활성 확정 판본 처리 불가" not in settings
+    assert "legacy_failure" not in settings
+    assert "stored detail must not be exposed" not in settings
+    status = owner.get(f"/companies/{company_id}/basis-progress").json
+    assert status["confirmed_basis_id"] == candidate_id
+    assert status["target_basis_id"] is None
+    assert status["phase"] == "idle"
 
 
 def test_rollout_counts_follow_each_viewers_batch_visibility(app):
@@ -196,7 +292,7 @@ def test_rollout_counts_follow_each_viewers_batch_visibility(app):
     _add_legacy_failure(app, company_id, visibility="public")
     _add_legacy_failure(app, company_id, visibility="hidden")
     _add_legacy_failure(app, company_id, visibility="deleted")
-    superseded_item_id = _add_legacy_failure(
+    _add_legacy_failure(
         app,
         company_id,
         visibility="public",
@@ -218,16 +314,18 @@ def test_rollout_counts_follow_each_viewers_batch_visibility(app):
                 target_basis_id=candidate_id,
             )
             assert enumeration.enumeration_complete
-    owner_progress = owner.get(
-        f"/companies/{company_id}/analysis"
-    ).get_data(as_text=True)
-    reader_progress = reader.get(
-        f"/companies/{company_id}/analysis"
-    ).get_data(as_text=True)
-    assert "legacy_failure</code> · 3건" in owner_progress
-    assert "legacy_failure</code> · 2건" in reader_progress
-    assert "스캔 커서" not in owner_progress
-    assert "스캔 상한" not in owner_progress
+    progress_path = f"/companies/{company_id}/basis-progress"
+    for viewer, expected, scope in ((owner, 3, "editable"), (reader, 2, "public")):
+        response = viewer.get(progress_path)
+        assert response.headers["Cache-Control"] == "no-store"
+        body = response.json
+        assert body["scope"] == scope
+        assert body["phase"] == "finalizing"
+        assert body["total"] == body["completed"] == body["failed"] == expected
+        assert body["remaining"] == 0
+        assert body["failure_counts"] == [{"code": "legacy_failure", "label": "레거시 실패", "count": expected}]
+        assert "cursor" not in response.get_data(as_text=True)
+        assert "must not be exposed" not in response.get_data(as_text=True)
 
     cycle = basis_worker.run_basis_worker_cycle(
         app.extensions["indexcal_engine"],
@@ -235,33 +333,18 @@ def test_rollout_counts_follow_each_viewers_batch_visibility(app):
         company_id=company_id,
     )
     assert cycle.cutovers == 1
-    with app.app_context():
-        with write_session() as db:
-            superseded = db.scalar(
-                select(BasisWorkItem).where(
-                    BasisWorkItem.basis_id == candidate_id,
-                    BasisWorkItem.batch_item_id == superseded_item_id,
-                )
-            )
-            superseded.status = "superseded"
-            superseded.failure_category = "superseded"
-
-    for path in (
-        f"/companies/{company_id}",
-        f"/companies/{company_id}/analysis",
-        f"/companies/{company_id}/comparison",
-    ):
-        owner_body = owner.get(path).get_data(as_text=True)
-        reader_body = reader.get(path).get_data(as_text=True)
-        assert "활성 확정 판본 처리 불가" in owner_body
-        assert "활성 확정 판본 처리 불가" in reader_body
-        assert "legacy_failure</code> · 2건" in owner_body
-        assert "legacy_failure</code> · 1건" in reader_body
-        assert "deleted detail must not be exposed" not in owner_body
-        assert "hidden detail must not be exposed" not in reader_body
-        assert "<code>superseded</code>" not in owner_body
-        assert "스캔 커서" not in owner_body
-        assert "스캔 상한" not in owner_body
+    path = f"/companies/{company_id}"
+    owner_body = owner.get(path).get_data(as_text=True)
+    reader_body = reader.get(path).get_data(as_text=True)
+    assert "활성 확정 판본 처리 불가" not in owner_body
+    assert "활성 확정 판본 처리 불가" not in reader_body
+    assert "legacy_failure" not in owner_body
+    assert "legacy_failure" not in reader_body
+    assert "deleted detail must not be exposed" not in owner_body
+    assert "hidden detail must not be exposed" not in reader_body
+    assert "<code>superseded</code>" not in owner_body
+    assert "스캔 커서" not in owner_body
+    assert "스캔 상한" not in owner_body
 
 
 def test_manual_and_blank_calibration_forms_return_to_settings_history(app):
@@ -465,16 +548,17 @@ def test_initial_backfill_lock_is_not_presented_as_current_confirmed(app):
             rollout = seed_initial_rollout(db, company_id=company_id)
             initial_basis_id = rollout.target_basis_id
 
-    for page_path in (
-        f"/companies/{company_id}",
-        f"/companies/{company_id}/analysis",
-        f"/companies/{company_id}/comparison",
-    ):
-        body = client.get(page_path).get_data(as_text=True)
-        assert f"초기 판본 #{initial_basis_id}" in body
-        assert "초기 비교 미준비" in body
+    status = client.get(f"/companies/{company_id}/basis-progress").json
+    assert status["confirmed_basis_id"] == initial_basis_id
+    assert status["comparison_ready"] is False
+    assert status["kind"] == "initial"
+    assert status["phase"] == "enumerating"
+    assert status["total"] is None
+    for workspace in ("analysis", "comparison"):
+        body = client.get(f"/companies/{company_id}/{workspace}").get_data(as_text=True)
+        assert "기존 결과 준비 중" in body
+        assert 'id="basis-status"' not in body
         assert "활성 확정 판본" not in body
-        assert "종전 저장 수치" in body
 
     comparison = client.get(
         f"/companies/{company_id}/comparison"
@@ -482,6 +566,7 @@ def test_initial_backfill_lock_is_not_presented_as_current_confirmed(app):
     assert "현재 비교값 준비 중" in comparison
     assert "export-selected-csv" not in comparison
     settings = client.get(f"/companies/{company_id}").get_data(as_text=True)
+    assert f"초기 판본 #{initial_basis_id}" in settings
     assert "초기 판본 적용 · 비교 미준비" in settings
     assert '<span class="chip">활성 확정</span>' not in settings
 

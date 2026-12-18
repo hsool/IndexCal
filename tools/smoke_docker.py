@@ -23,16 +23,99 @@ METRIC_FIELDS = (
     'index_soft_k',
     'index_t50',
 )
-IDLE_WORKER_CYCLE = {
-    'claimed': False,
-    'cutovers': 0,
-    'enumerated': 0,
-    'expired_attempts': 0,
-    'expired_lease_takeovers': 0,
-    'oldest_pending_seconds': None,
-    'rollout_pages': 0,
-    'work_outcome': None,
-}
+WORK_STATUS = """
+import sqlite3, sys
+with sqlite3.connect('file:/data/indexcal.sqlite3?mode=ro', uri=True) as db:
+    row = db.execute('''
+        SELECT status FROM basis_work_items
+        WHERE basis_id = ? AND slot_id = ? AND representative_generation = ?
+    ''', tuple(map(int, sys.argv[1:]))).fetchone()
+print(row[0] if row else 'missing')
+"""
+# Simulate the queue state directly after migration on the restored synthetic copy.
+SEED_INITIAL_BACKFILL = '''
+import sys
+from time import time
+from sqlalchemy import delete, select
+from sqlalchemy.orm import Session
+from indexcal.basis_rollout import claim_basis_work, enumerate_rollout_page, seed_initial_rollout
+from indexcal.basis_worker import create_worker_engine
+from indexcal.models import BasisRollout, BasisWorkItem, BasisWorkResult, CompanyBasisState
+
+engine = create_worker_engine('/data/indexcal.sqlite3')
+with Session(engine) as db, db.begin():
+    state = db.get(CompanyBasisState, int(sys.argv[1]))
+    assert state.comparison_ready and state.candidate_basis_id is None
+    basis_id = state.confirmed_basis_id
+    work_ids = select(BasisWorkItem.id).where(BasisWorkItem.basis_id == basis_id)
+    db.execute(delete(BasisWorkResult).where(BasisWorkResult.work_item_id.in_(work_ids)))
+    db.execute(delete(BasisWorkItem).where(BasisWorkItem.basis_id == basis_id))
+    db.execute(delete(BasisRollout).where(BasisRollout.target_basis_id == basis_id))
+    state.comparison_ready = 0
+    rollout = seed_initial_rollout(db, company_id=state.company_id)
+    if len(sys.argv) > 2:
+        enumerate_rollout_page(db, company_id=state.company_id, target_basis_id=rollout.target_basis_id)
+        lease = claim_basis_work(db, owner='stopped-smoke-worker', company_id=state.company_id,
+                                 now=time(), lease_seconds=20)
+        assert lease is not None
+        print(lease.work_item_id)
+'''
+COMPARISON_READY = '''
+import sqlite3, sys
+with sqlite3.connect('file:/data/indexcal.sqlite3?mode=ro', uri=True) as db:
+    print(db.execute('SELECT comparison_ready FROM company_basis_states WHERE company_id = ?',
+                     (int(sys.argv[1]),)).fetchone()[0])
+'''
+WORK_LEASE_GENERATION = '''
+import json, sqlite3, sys
+with sqlite3.connect('file:/data/indexcal.sqlite3?mode=ro', uri=True) as db:
+    print(json.dumps(db.execute('SELECT status, lease_generation FROM basis_work_items WHERE id = ?',
+                               (int(sys.argv[1]),)).fetchone()))
+'''
+VERIFY_STALE_HEALTH_STATE = '''
+import json, subprocess, sys
+from pathlib import Path
+from indexcal.admin import _SUPERVISOR_STATE, _web_status
+
+health = [sys.executable, '-m', 'indexcal.admin', 'healthcheck']
+original = _SUPERVISOR_STATE.read_bytes()
+stale = json.loads(original)
+stale['worker_start_ticks'] += 1
+try:
+    assert _web_status() == 200
+    replacement = Path(str(_SUPERVISOR_STATE) + '.smoke')
+    replacement.write_text(json.dumps(stale))
+    replacement.replace(_SUPERVISOR_STATE)
+    failed = subprocess.run(health, capture_output=True, text=True, check=False)
+    assert failed.returncode and 'Stale worker process state' in failed.stderr, failed
+finally:
+    replacement.write_bytes(original)
+    replacement.replace(_SUPERVISOR_STATE)
+subprocess.run(health, check=True)
+'''
+ORPHAN_GUNICORN_WORKER = '''
+import os, signal, sys
+from pathlib import Path
+
+master = int(sys.argv[1])
+children = Path(f'/proc/{master}/task/{master}/children').read_text().split()
+assert children, 'Gunicorn must have started a web worker'
+for pid in children:
+    os.kill(int(pid), signal.SIGSTOP)
+os.kill(master, signal.SIGKILL)
+'''
+# Only the isolated probe container uses this interpreter startup hook. It
+# pauses the real worker before it can write to the supervisor's ready pipe.
+INSTALL_READY_PROBE = '''
+from pathlib import Path
+directory = Path('/data/smoke-readiness')
+directory.mkdir()
+(directory / 'sitecustomize.py').write_text("""
+import os, signal, sys
+if 'basis-worker' in sys.orig_argv and '--ready-fd' in sys.orig_argv:
+    os.kill(os.getpid(), signal.SIGSTOP)
+""")
+'''
 
 
 def synthetic_log():
@@ -49,8 +132,19 @@ def synthetic_log():
     return ('\n'.join(lines) + '\n').encode()
 
 
-def docker(*args):
-    return subprocess.check_output(['docker', *args], text=True).strip()
+def docker(*args, timeout=None):
+    return subprocess.check_output(['docker', *args], text=True, timeout=timeout).strip()
+
+
+def container_logs(name):
+    return subprocess.check_output(
+        ['docker', 'logs', name], text=True, stderr=subprocess.STDOUT,
+    )
+
+
+def supervisor_events(name):
+    records = (json.loads(line) for line in container_logs(name).splitlines() if line.startswith('{'))
+    return [record for record in records if 'event' in record]
 
 
 def wait_ready(name):
@@ -79,11 +173,52 @@ def wait_healthy(name):
     raise RuntimeError(f'Docker health check failed for {name}: {state}')
 
 
-def parse_worker_cycle(output):
-    lines = [line for line in output.splitlines() if line.strip()]
-    if not lines:
-        raise AssertionError('basis-worker --once produced no status')
-    return json.loads(lines[-1])
+def wait_for_slot_work(name, manifest):
+    slot = manifest['slots'][0]
+    ids = (manifest['basis_id'], slot['slot_id'], slot['attempt_generation'])
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        status = docker('exec', name, 'python', '-c', WORK_STATUS, *map(str, ids))
+        if status == 'succeeded':
+            return
+        if status in ('terminal', 'superseded'):
+            break
+        time.sleep(.5)
+    raise AssertionError(f'Work {ids} did not succeed in {name}: {status}')
+
+
+def wait_for_comparison(name, company_id):
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        if docker('exec', name, 'python', '-c', COMPARISON_READY, company_id) == '1':
+            return
+        time.sleep(.5)
+    raise AssertionError(f'Initial backfill did not publish comparison readiness in {name}')
+
+
+def retained_lease(name, work_id):
+    return json.loads(docker('exec', name, 'python', '-c', WORK_LEASE_GENERATION, work_id))
+
+
+def signal_child(name, role, signal_name, events):
+    ready = next(event for event in reversed(events) if event['event'] == 'supervisor.ready')
+    pid = ready['worker_pid' if role == 'basis-worker' else 'gunicorn_pid']
+    docker('exec', name, 'python', '-c',
+           'import os, signal, sys; os.kill(int(sys.argv[1]), getattr(signal, sys.argv[2]))',
+           str(pid), signal_name)
+
+
+def verify_child_exit(name, role):
+    events = supervisor_events(name)
+    started = time.monotonic()
+    signal_child(name, role, 'SIGTERM', events)
+    assert docker('wait', name, timeout=10) == '1', f'{role} exit was not treated as a container failure'
+    assert time.monotonic() - started < 10
+    new_events = supervisor_events(name)[len(events):]
+    assert any(event['event'] == 'supervisor.child_exited' and event['role'] == role
+               and event['returncode'] == 0 for event in new_events), new_events
+    assert any(event['event'] == 'supervisor.cleanup' and event['outcome'] == 'graceful'
+               for event in new_events), new_events
 
 
 def main():
@@ -108,12 +243,11 @@ def main():
     expected_hash = hashlib.sha256(sample_bytes).hexdigest()
     tag = 'indexcal-smoke-' + uuid4().hex[:12]
     volume, restored = tag + '-data', tag + '-restored'
-    worker = tag + '-worker'
     secret = secrets.token_hex(32)
     containers = set()
     volumes = set()
 
-    def start_web(name, data):
+    def launch_web(name, data, *, explicit=False, env=()):
         docker(
             'run',
             '-d',
@@ -125,51 +259,23 @@ def main():
             f'SECRET_KEY={secret}',
             '-e',
             'COOKIE_SECURE=0',
+            *[argument for value in env for argument in ('-e', value)],
             '-v',
             f'{data}:/data',
             args.image,
-            'web',
+            *(['web'] if explicit else []),
         )
         containers.add(name)
+
+    def start_web(name, data, *, explicit=False):
+        launch_web(name, data, explicit=explicit)
         url = wait_ready(name)
         wait_healthy(name)
         return url
 
-    def start_worker(name, data):
-        docker(
-            'run',
-            '-d',
-            '--name',
-            name,
-            '-v',
-            f'{data}:/data',
-            args.image,
-            'basis-worker',
-            '--owner',
-            name,
-            '--idle-seconds',
-            '0.25',
-        )
-        containers.add(name)
-        wait_healthy(name)
-
     def remove(name):
         docker('rm', '-f', name)
         containers.discard(name)
-
-    def run_worker_once(data, owner):
-        output = docker(
-            'run',
-            '--rm',
-            '-v',
-            f'{data}:/data',
-            args.image,
-            'basis-worker',
-            '--once',
-            '--owner',
-            owner,
-        )
-        return parse_worker_cycle(output)
 
     def check_database(data):
         output = docker(
@@ -229,6 +335,7 @@ def main():
             assert slot['concentration'] == 0
             assert slot['unit'] == 'ng/mL'
             assert slot['status'] == 'succeeded'
+            wait_for_slot_work(tag, manifest_snapshot)
 
             page.get_by_role('link', name=sample_name, exact=True).click()
             run_path = page.url.removeprefix(url)
@@ -261,37 +368,20 @@ def main():
                 )
 
             verify_no_loss(url)
-            worker_cycle = run_worker_once(volume, tag + '-once')
-            oldest_pending_seconds = worker_cycle.get('oldest_pending_seconds')
-            assert (
-                isinstance(oldest_pending_seconds, (int, float))
-                and not isinstance(oldest_pending_seconds, bool)
-                and math.isfinite(oldest_pending_seconds)
-                and oldest_pending_seconds >= 0
-            ), worker_cycle
-            assert worker_cycle == {
-                **IDLE_WORKER_CYCLE,
-                'claimed': True,
-                'oldest_pending_seconds': oldest_pending_seconds,
-                'work_outcome': 'succeeded',
-            }, worker_cycle
-            assert run_worker_once(volume, tag + '-idle') == IDLE_WORKER_CYCLE
-            start_worker(worker, volume)
-            docker('restart', worker)
-            wait_healthy(worker)
+            before_stop = len(supervisor_events(tag))
+            started = time.monotonic()
+            docker('stop', tag)
+            assert docker('inspect', '--format', '{{.State.ExitCode}}', tag) in ('0', '143')
+            assert time.monotonic() - started < 10, 'Normal shutdown exceeded Docker stop timeout'
+            assert any(event['event'] == 'supervisor.cleanup' and event['outcome'] == 'graceful'
+                       for event in supervisor_events(tag)[before_stop:])
+            docker('start', tag)
+            url = wait_ready(tag)
+            wait_healthy(tag)
             page.goto(url + analysis_path)
             submit_sample('1')
-            assert page.url.removeprefix(url) != batch_path
-            deadline = time.monotonic() + 30
-            while True:
-                logs = docker('logs', worker)
-                if any(parse_worker_cycle(line)['work_outcome'] == 'succeeded'
-                       for line in logs.splitlines() if line.startswith('{')):
-                    break
-                if time.monotonic() >= deadline:
-                    raise AssertionError(f'Worker did not finish new work after restart: {logs}')
-                time.sleep(.5)
-            remove(worker)
+            assert page.url != url + batch_path
+            wait_for_slot_work(tag, page.request.get(page.url + '/manifest').json())
 
             check_database(volume)
             docker('exec', tag, 'python', '-m', 'indexcal.admin', 'backup', '/data/smoke-backup.sqlite3')
@@ -318,15 +408,149 @@ def main():
                 '&& chmod 600 /data/indexcal.sqlite3',
             )
             check_database(restored)
-            assert run_worker_once(restored, tag + '-restored-once') == IDLE_WORKER_CYCLE
-            restored_url = start_web(tag + '-restore', restored)
+            # Rehearse retiring a separately deployed worker before the
+            # replacement web container takes over this same Appdata.
+            standalone = tag + '-old-worker'
+            docker('run', '-d', '--name', standalone, '--restart=always', '-v', f'{restored}:/data',
+                   args.image, 'basis-worker')
+            containers.add(standalone)
+            wait_healthy(standalone)
+            docker('update', '--restart=no', standalone)
+            docker('stop', standalone)
+            assert docker('inspect', '--format', '{{.State.Running}}', standalone) == 'false'
+            company_id = str(manifest_snapshot['company_id'])
+            docker('run', '--rm', '-v', f'{restored}:/data', '--entrypoint', 'python',
+                   args.image, '-c', SEED_INITIAL_BACKFILL, company_id)
+            restored_url = start_web(tag + '-restore', restored, explicit=True)
+            wait_for_slot_work(tag + '-restore', manifest_snapshot)
+            wait_for_comparison(tag + '-restore', company_id)
+            docker('exec', tag + '-restore', 'python', '-c', VERIFY_STALE_HEALTH_STATE)
             verify_no_loss(restored_url)
             page.goto(restored_url + run_path)
             expect(page.locator('#raw-plot svg.main-svg').first).to_be_visible(timeout=15000)
+            for role in ('basis-worker', 'gunicorn'):
+                verify_child_exit(tag + '-restore', role)
+                docker('start', tag + '-restore')
+                restored_url = wait_ready(tag + '-restore')
+                wait_healthy(tag + '-restore')
+                verify_no_loss(restored_url)
+            # Seed an exact, still-valid lease on the disposable copy. The
+            # first startup must leave it alone; after restart and expiry the
+            # same work row must be claimed at the next lease generation.
+            docker('stop', tag + '-restore')
+            work_id = docker('run', '--rm', '-v', f'{restored}:/data', '--entrypoint', 'python',
+                             args.image, '-c', SEED_INITIAL_BACKFILL, company_id, 'lease')
+            docker('start', tag + '-restore')
+            wait_ready(tag + '-restore')
+            assert retained_lease(tag + '-restore', work_id) == ['leased', 1]
+            docker('restart', tag + '-restore')
+            restored_url = wait_ready(tag + '-restore')
+            assert retained_lease(tag + '-restore', work_id) == ['leased', 1]
+            wait_for_comparison(tag + '-restore', company_id)
+            assert retained_lease(tag + '-restore', work_id) == ['succeeded', 2]
+            verify_no_loss(restored_url)
             browser.close()
+
+        restore_name = tag + '-restore'
+        before_orphan = supervisor_events(restore_name)
+        ready = next(event for event in reversed(before_orphan) if event['event'] == 'supervisor.ready')
+        started = time.monotonic()
+        docker('exec', restore_name, 'python', '-c', ORPHAN_GUNICORN_WORKER, str(ready['gunicorn_pid']))
+        assert docker('wait', restore_name, timeout=10) == '1'
+        assert time.monotonic() - started < 10
+        orphan_events = supervisor_events(restore_name)[len(before_orphan):]
+        assert any(event['event'] == 'supervisor.children_killed' and 'gunicorn' in event['roles']
+                   for event in orphan_events), orphan_events
+        assert any(event['event'] == 'supervisor.cleanup' and event['outcome'] == 'forced'
+                   for event in orphan_events), orphan_events
+        docker('start', restore_name)
+        wait_ready(restore_name)
+        wait_healthy(restore_name)
+        before_stop = supervisor_events(restore_name)
+        signal_child(restore_name, 'basis-worker', 'SIGSTOP', before_stop)
+        started = time.monotonic()
+        docker('stop', restore_name)
+        assert time.monotonic() - started < 10
+        assert docker('inspect', '--format', '{{.State.ExitCode}}', restore_name) == '1'
+        assert any(event['event'] == 'supervisor.children_killed' and 'basis-worker' in event['roles']
+                   for event in supervisor_events(restore_name)[len(before_stop):])
+
+        ready_probe = tag + '-ready-probe'
+        docker('run', '--rm', '-v', f'{restored}:/data', '--entrypoint', 'python',
+               args.image, '-c', INSTALL_READY_PROBE)
+        launch_web(ready_probe, restored, explicit=True, env=('PYTHONPATH=/data/smoke-readiness',))
+        wait_ready(ready_probe)
+        deadline = time.monotonic() + 10
+        while True:
+            events = supervisor_events(ready_probe)
+            worker = next((event for event in events if event['event'] == 'supervisor.child_started'
+                           and event['role'] == 'basis-worker'), None)
+            if worker is not None and docker(
+                'exec', ready_probe, 'python', '-c',
+                'import pathlib,sys; print(pathlib.Path(f"/proc/{sys.argv[1]}/stat").read_text().rsplit(")",1)[1].split()[0])',
+                str(worker['pid']),
+            ) == 'T':
+                break
+            if time.monotonic() >= deadline:
+                raise AssertionError(container_logs(ready_probe))
+            time.sleep(.1)
+        not_ready = subprocess.run(
+            ['docker', 'exec', ready_probe, 'python', '-m', 'indexcal.admin', 'healthcheck'],
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+        assert not_ready.returncode and 'indexcal-supervisor.json' in not_ready.stderr, not_ready
+        assert not any(event['event'] == 'supervisor.ready' for event in supervisor_events(ready_probe))
+        docker('exec', ready_probe, 'python', '-c',
+               'import os, signal, sys; os.kill(int(sys.argv[1]), signal.SIGCONT)', str(worker['pid']))
+        wait_healthy(ready_probe)
+        docker('stop', ready_probe)
+        remove(ready_probe)
+
+        # The HTTP server starts here, but its readiness request deliberately
+        # fails the configured host check. Stop while the worker is not ready.
+        boot_stop = tag + '-boot-stop'
+        launch_web(boot_stop, restored, explicit=True, env=('TRUSTED_HOSTS=smoke.invalid',))
+        deadline = time.monotonic() + 15
+        while not any(event.get('event') == 'supervisor.child_started' and event.get('role') == 'gunicorn'
+                      for event in supervisor_events(boot_stop)):
+            if time.monotonic() >= deadline:
+                raise AssertionError(container_logs(boot_stop))
+            time.sleep(.1)
+        started = time.monotonic()
+        docker('stop', boot_stop)
+        assert time.monotonic() - started < 10
+        events = supervisor_events(boot_stop)
+        assert not any(event.get('event') == 'supervisor.ready' for event in events), events
+        assert docker('inspect', '--format', '{{.State.ExitCode}}', boot_stop) in ('0', '143')
+        remove(boot_stop)
+
+        boot_fail = tag + '-boot-fail'
+        launch_web(boot_fail, restored, explicit=True, env=('SECRET_KEY=',))
+        assert int(docker('wait', boot_fail, timeout=30)) != 0
+        events = supervisor_events(boot_fail)
+        assert any(event.get('event') == 'supervisor.startup_failed' for event in events), events
+        assert not any(event.get('role') == 'basis-worker' for event in events), events
+        remove(boot_fail)
+
+        legacy_version = '''
+import sqlite3
+with sqlite3.connect('/data/indexcal.sqlite3') as db:
+    db.execute('UPDATE indexcal_schema_version SET version = 8 WHERE singleton = 1')
+'''
+        docker('run', '--rm', '-v', f'{restored}:/data', '--entrypoint', 'python',
+               args.image, '-c', legacy_version)
+        old_events = len(supervisor_events(tag + '-restore'))
+        docker('start', tag + '-restore')
+        assert int(docker('wait', tag + '-restore', timeout=30)) != 0
+        assert 'schema version 8 is not the required version 12' in container_logs(tag + '-restore')
+        assert not any(event.get('role') in ('gunicorn', 'basis-worker')
+                       for event in supervisor_events(tag + '-restore')[old_events:])
+        old_version = docker('run', '--rm', '-v', f'{restored}:/data:ro', '--entrypoint', 'python',
+                             args.image, '-c', "import sqlite3; db = sqlite3.connect('file:/data/indexcal.sqlite3?mode=ro', uri=True); print(db.execute('SELECT version FROM indexcal_schema_version').fetchone()[0])")
+        assert old_version == '8'
         print(
-            'PASS: isolated manifest intake, worker one-shot and post-restart progress/health, '
-            'database check/backup, web restart/health, and no-loss '
+            'PASS: single-container manifest intake and exact-slot post-restart work, '
+            'database check/backup, supervised failures, explicit schema gate, and initial backfill after no-loss '
             f'new-volume restore; sha256={expected_hash} '
             f'metrics={json.dumps(metrics, sort_keys=True)}'
         )
