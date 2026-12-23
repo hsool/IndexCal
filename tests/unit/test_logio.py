@@ -5,6 +5,7 @@ from datetime import datetime, timedelta
 import numpy as np
 import pytest
 
+from indexcal.calc.indices import analyze
 from indexcal.calc.logio import ParsedLog, parse_log
 
 
@@ -136,6 +137,48 @@ def test_midnight_transition_is_preserved_without_repair() -> None:
     assert parsed.observed_end == "2026-12-09T00:00:02"
     assert parsed.repairs == []
     np.testing.assert_array_equal(parsed.t, np.arange(5, dtype=float))
+
+
+def test_nine_hour_jump_and_repeated_second_recover_without_losing_samples():
+    start = datetime(2026, 12, 23, 17, 9, 58)
+    elapsed = [i for i in range(505) if i not in {68, 233, 411}]
+    expected = [start + timedelta(seconds=i) for i in elapsed]
+    observed = expected.copy()
+    jump = elapsed.index(97)  # 17:11:35
+    slip = elapsed.index(407)  # 17:16:45
+    observed[jump] -= timedelta(hours=9)
+    observed[slip] += timedelta(seconds=1)
+    test = (1 + 50000 / (1 + np.exp(-.03 * (np.asarray(elapsed) - 190)))).tolist()
+    ref = (1 + 49000 / (1 + np.exp(-.03 * (np.asarray(elapsed) - 195)))).tolist()
+    raw = _csv(observed, test=test, ref=ref).replace(b',08:11:35,', b',8:11:35,')
+
+    parsed = parse_log(FILENAME, raw)
+    np.testing.assert_array_equal(parsed.t, elapsed)
+    np.testing.assert_array_equal(parsed.test, test)
+    np.testing.assert_array_equal(parsed.ref, ref)
+    assert [(row['row'], row['offset_seconds']) for row in parsed.repairs] == [(jump + 2, 32400), (slip + 2, -1)]
+    assert parsed.repairs[1]['corrected'] == '2026-12-23T17:16:45'
+    assert parsed.repairs[1]['original'] == '2026-12-23T17:16:46'
+    baseline = analyze(parse_log(FILENAME, _csv(expected, test=test, ref=ref)))
+    actual = analyze(parsed)
+    for key in ('index_original', 'index_t50', 'index_auc'):
+        assert np.isfinite(actual[key])
+        assert actual[key] == baseline[key]
+
+
+def test_repeated_second_before_an_empty_second_moves_only_the_later_row():
+    start = datetime(2026, 12, 23, 17)
+    parsed = parse_log(FILENAME, _csv([start + timedelta(seconds=i) for i in [0, 1, 2, 2, 4, 5]]))
+    np.testing.assert_array_equal(parsed.t, np.arange(6))
+    assert [(row['row'], row['offset_seconds']) for row in parsed.repairs] == [(5, 1)]
+
+
+@pytest.mark.parametrize('seconds', [[0, 1, 3, 3, 5, 6], [0, 1, 3, 3, 3, 4, 5]])
+def test_ambiguous_duplicate_seconds_are_not_silently_shifted(seconds):
+    start = datetime(2026, 12, 23, 17)
+    parsed = parse_log(FILENAME, _csv([start + timedelta(seconds=i) for i in seconds]))
+    np.testing.assert_array_equal(parsed.t, seconds)
+    assert parsed.repairs == []
 
 
 def test_large_valid_gap_not_changed_to_another_large_gap():

@@ -46,6 +46,8 @@ def _folded_nominal_interval(deltas: Sequence[float]) -> float:
     """Estimate cadence after allowing only differences of nine-hour offsets."""
     folded: list[float] = []
     for delta in deltas:
+        if delta == 0.0:
+            continue
         possible = [
             delta + multiple * _NINE_HOURS_SECONDS
             for multiple in range(-2, 3)
@@ -134,9 +136,13 @@ def _repair_order_violation(deltas: Sequence[float]) -> list[int]:
                 if previous is None:
                     continue
                 corrected_delta = raw_delta + current_offset - previous_offset
-                if corrected_delta <= 0.0:
+                if corrected_delta == 0.0 and raw_delta == 0.0:
+                    # An existing tie provides no evidence for changing offsets.
+                    candidate_score = previous[0]
+                elif corrected_delta <= 0.0 or raw_delta == 0.0:
                     continue
-                candidate_score = previous[0] + _interval_cost(corrected_delta, nominal)
+                else:
+                    candidate_score = previous[0] + _interval_cost(corrected_delta, nominal)
                 candidate_repairs = previous[1] + int(current_offset != 0)
                 incumbent = next_states[current_index]
                 if incumbent is None or (
@@ -218,9 +224,9 @@ def _repair_order_violation(deltas: Sequence[float]) -> list[int]:
         while end + 1 < len(offsets) and offsets[end + 1] == offsets[start]:
             end += 1
         supported = (
-            start > 0 and deltas[start - 1] <= 0.0
+            start > 0 and deltas[start - 1] < 0.0
         ) or (
-            end < len(deltas) and deltas[end] <= 0.0
+            end < len(deltas) and deltas[end] < 0.0
         )
         if not supported:
             raise ValueError(
@@ -235,7 +241,7 @@ def repair_timestamps(
     *,
     row_numbers: Sequence[int] | None = None,
 ) -> tuple[list[datetime], list[dict[str, object]]]:
-    """Repair uniquely identifiable ±9-hour timestamp offsets.
+    """Repair supported ±9-hour offsets and isolated one-second clock slips.
 
     Values are never sorted or removed. ``row_numbers`` identifies source-file
     rows for the repair audit; when omitted, data starts on CSV line 2.
@@ -261,11 +267,10 @@ def repair_timestamps(
         for previous, current in zip(original[:-1], original[1:], strict=True)
     ]
 
-    if all(delta >= 0.0 for delta in deltas) and any(delta == 0.0 for delta in deltas):
-        return original.copy(), []
-
     if all(delta > 0.0 for delta in deltas):
         offsets = _repair_ordered_endpoints(deltas)
+    elif all(delta >= 0.0 for delta in deltas):
+        offsets = [0] * len(original)
     else:
         offsets = _repair_order_violation(deltas)
 
@@ -277,7 +282,7 @@ def repair_timestamps(
         (current - previous).total_seconds()
         for previous, current in zip(corrected[:-1], corrected[1:], strict=True)
     ]
-    if any(delta <= 0.0 for delta in corrected_deltas):
+    if any(delta < 0.0 for delta in corrected_deltas):
         raise ValueError("timestamps remain out of order after 9-hour repair")
     # A changed interval must agree with independent raw positive intervals
     # whose endpoints share an offset. Two fabricated intervals must never
@@ -313,6 +318,21 @@ def repair_timestamps(
             reasons[index] = reason
         start = end + 1
 
+    # Restore the one-second grid only when a single adjacent empty second
+    # explains the pair and independent one-second intervals bracket it.
+    for index in range(2, len(corrected_deltas) - 2):
+        window = corrected_deltas[index - 2:index + 3]
+        if window == [1, 2, 0, 1, 1]:
+            row_index, shift = index, -1
+        elif window == [1, 1, 0, 2, 1]:
+            row_index, shift = index + 1, 1
+        else:
+            continue
+        corrected[row_index] += timedelta(seconds=shift)
+        offsets[row_index] += shift
+        reason = "isolated 1-second timestamp slip inferred from local cadence"
+        reasons[row_index] = f"{reasons[row_index]}; {reason}" if reasons[row_index] else reason
+
     repairs = [
         {
             "row": rows[index],
@@ -340,7 +360,7 @@ _BASENAME_RE = re.compile(
 
 _DATE_RE = re.compile(r"\A\d{4}-\d{2}-\d{2}\Z")
 
-_TIME_RE = re.compile(r"\A\d{2}:\d{2}:\d{2}\Z")
+_TIME_RE = re.compile(r"\A\d{1,2}:\d{2}:\d{2}\Z")
 
 @dataclass(slots=True)
 class ParsedLog:
@@ -377,7 +397,7 @@ def _parse_timestamp(date_text: str, time_text: str, row_number: int) -> datetim
     if _DATE_RE.fullmatch(date_text) is None or _TIME_RE.fullmatch(time_text) is None:
         raise ValueError(
             f"row {row_number} has an invalid DATE or TIME format; "
-            "expected YYYY-MM-DD and HH:MM:SS"
+            "expected YYYY-MM-DD and H:MM:SS or HH:MM:SS"
         )
     try:
         return datetime.strptime(f"{date_text} {time_text}", "%Y-%m-%d %H:%M:%S")

@@ -19,7 +19,7 @@ _BASENAME_RE = re.compile(
     r"(?P<date>\d{8})_(?P<time>\d{6})\.csv\Z"
 )
 _DATE_RE = re.compile(r"\A\d{4}-\d{2}-\d{2}\Z")
-_TIME_RE = re.compile(r"\A\d{2}:\d{2}:\d{2}\Z")
+_TIME_RE = re.compile(r"\A\d{1,2}:\d{2}:\d{2}\Z")
 
 
 @dataclass(slots=True)
@@ -59,7 +59,7 @@ def _parse_timestamp(date_text: str, time_text: str, row_number: int) -> datetim
     if _DATE_RE.fullmatch(date_text) is None or _TIME_RE.fullmatch(time_text) is None:
         raise ValueError(
             f"row {row_number} has an invalid DATE or TIME format; "
-            "expected YYYY-MM-DD and HH:MM:SS"
+            "expected YYYY-MM-DD and H:MM:SS or HH:MM:SS"
         )
     try:
         return datetime.strptime(f"{date_text} {time_text}", "%Y-%m-%d %H:%M:%S")
